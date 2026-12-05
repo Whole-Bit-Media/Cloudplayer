@@ -1,0 +1,55 @@
+name: Release CloudPlay Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-crates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cloudplay-import unit tests
+        run: cargo test --manifest-path cloudplay-import/Cargo.toml
+
+  build-desktop:
+    needs: verify-crates
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ''
+          - platform: macos-latest
+            args: '--target aarch64-apple-darwin'
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install frontend dependencies
+        working-directory: cloudplay/source
+        run: npm install
+      - name: Typecheck frontend
+        working-directory: cloudplay/source
+        run: npm run typecheck
+      - name: Build & Upload Tauri Installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: cloudplay/source
+          tagName: v__VERSION__
+          releaseName: 'CloudPlay v__VERSION__'
+          releaseBody: 'Native desktop installers for Windows (.msi / .exe) and macOS (.dmg).'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

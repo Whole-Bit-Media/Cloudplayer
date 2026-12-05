@@ -1,0 +1,409 @@
+import { IAudioEngine } from './audio/types';
+import { YouTubeDeckController } from './audio/youtubeDeck';
+import { PlayMode, PlayQueue, QueueSnapshot } from './queue/queue';
+import { findAlternateCopies } from './sources/match';
+import { MusicSourceProvider, Track } from './sources/types';
+import { HistoryStore } from './storage/stores';
+
+export interface PlayerNotice {
+  id: number;
+  message: string;
+  tone: 'info' | 'warning' | 'error';
+}
+
+/**
+ * High-level Player orchestrator.
+ * Strictly decoupled from HTMLAudioElement/AudioContext via IAudioEngine,
+ * and coordinates seamless crossfades + commercial fade-outs with YouTubeDeckController.
+ */
+export class CloudPlayer {
+  private providers = new Map<string, MusicSourceProvider>();
+  private enabledSourceIds = new Set<string>([
+    'local',
+    'studio',
+    'youtube',
+    'audius',
+    'radio',
+    'subsonic',
+    'jellyfin',
+    'podcasts',
+  ]);
+  private allTracks: Track[] = [];
+  readonly queue = new PlayQueue();
+  readonly youtube = new YouTubeDeckController();
+  private listeners = new Set<() => void>();
+  private noticeListeners = new Set<(notice: PlayerNotice) => void>();
+  private noticeSeq = 0;
+
+  constructor(
+    readonly audio: IAudioEngine,
+    readonly history: HistoryStore
+  ) {
+    this.audio.on('crossfadeTrigger', () => {
+      if (this.queue.hasNext()) {
+        void this.next(true);
+      }
+    });
+
+    this.audio.on('ended', () => {
+      if (this.queue.hasNext()) {
+        void this.next(false);
+      }
+    });
+
+    this.youtube.setCallbacks({
+      onEnded: () => {
+        if (this.queue.hasNext()) {
+          void this.next(false);
+        }
+      },
+      onCrossfadeTrigger: () => {
+        if (this.queue.hasNext()) {
+          void this.next(true);
+        }
+      },
+      onCommercialFadeToNext: () => {
+        if (this.queue.hasNext()) {
+          void this.next(true);
+        } else {
+          // No upcoming track in queue: smoothly fade out the commercial
+          const fadeSec = Math.max(1.5, Math.min(4, this.audio.getSnapshot().crossfadeSeconds));
+          this.youtube.fadeOutAndStop(fadeSec);
+        }
+      },
+      onNotice: (msg, tone) => this.emitNotice(msg, tone),
+    });
+
+    this.youtube.subscribe(() => this.notify());
+  }
+
+  registerProvider(provider: MusicSourceProvider): void {
+    this.providers.set(provider.descriptor.id, provider);
+    if (provider.authState() === 'connected') {
+      this.enabledSourceIds.add(provider.descriptor.id);
+    }
+    this.notify();
+  }
+
+  getProviders(): MusicSourceProvider[] {
+    return Array.from(this.providers.values());
+  }
+
+  getProvider<T extends MusicSourceProvider>(id: string): T | undefined {
+    return this.providers.get(id) as T | undefined;
+  }
+
+  isSourceEnabled(sourceId: string): boolean {
+    return this.enabledSourceIds.has(sourceId);
+  }
+
+  toggleSourceEnabled(sourceId: string): void {
+    if (this.enabledSourceIds.has(sourceId)) {
+      this.enabledSourceIds.delete(sourceId);
+    } else {
+      this.enabledSourceIds.add(sourceId);
+    }
+    this.queue.rebuildUpNext(this.getActivePool());
+    this.notify();
+  }
+
+  async refreshCatalog(): Promise<Track[]> {
+    const lists = await Promise.all(
+      Array.from(this.providers.values()).map(async (p) => {
+        if (p.authState() !== 'connected') return [];
+        try {
+          return await p.listTracks();
+        } catch {
+          return [];
+        }
+      })
+    );
+    this.allTracks = lists.flat();
+    this.queue.rebuildUpNext(this.getActivePool());
+    this.notify();
+    return this.allTracks;
+  }
+
+  getCatalog(): Track[] {
+    return this.allTracks;
+  }
+
+  getActivePool(): Track[] {
+    if (this.queue.getMode() === 'sources') {
+      return this.allTracks.filter((t) => this.enabledSourceIds.has(t.sourceId));
+    }
+    return this.allTracks;
+  }
+
+  /**
+   * Resolves your listening history entries back into playable Track objects
+   * (matching current catalog or reconstructing YouTube video/playlist links directly).
+   */
+  getHistoryTracks(): Track[] {
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const entry of this.history.list()) {
+      if (seen.has(entry.trackId)) continue;
+      seen.add(entry.trackId);
+
+      const inCatalog = this.allTracks.find((t) => t.id === entry.trackId);
+      if (inCatalog) {
+        out.push(inCatalog);
+        continue;
+      }
+
+      if (entry.trackId.startsWith('youtube:')) {
+        const vid = entry.trackId.slice('youtube:'.length);
+        out.push({
+          id: entry.trackId,
+          sourceId: 'youtube',
+          sourceName: 'YouTube',
+          title: entry.title,
+          artist: entry.artist,
+          album: entry.album || 'Listening History',
+          artworkUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          format: 'YT VIDEO',
+          youtubeVideoId: vid,
+          streamHint: vid,
+        });
+      } else if (entry.trackId.startsWith('youtube-pl:')) {
+        const pl = entry.trackId.slice('youtube-pl:'.length);
+        out.push({
+          id: entry.trackId,
+          sourceId: 'youtube',
+          sourceName: 'YouTube',
+          title: entry.title,
+          artist: entry.artist,
+          album: entry.album || 'YouTube Playlist Link',
+          format: 'YT PLAYLIST',
+          youtubePlaylistId: pl,
+          streamHint: pl,
+        });
+      }
+    }
+    return out;
+  }
+
+  queueUpNext(track: Track): void {
+    this.queue.enqueueNext(track);
+    this.notify();
+  }
+
+  async searchAllSources(query: string): Promise<Track[]> {
+    const q = query.trim();
+    if (!q) return this.allTracks;
+    const results = await Promise.all(
+      Array.from(this.providers.values()).map(async (p) => {
+        if (p.authState() !== 'connected') return [];
+        try {
+          return await p.search(q);
+        } catch {
+          return [];
+        }
+      })
+    );
+    const seen = new Set<string>();
+    const merged: Track[] = [];
+    for (const track of results.flat()) {
+      if (!seen.has(track.id)) {
+        seen.add(track.id);
+        merged.push(track);
+      }
+    }
+    return merged;
+  }
+
+  setMode(mode: PlayMode): void {
+    this.queue.setMode(mode, this.getActivePool());
+    this.notify();
+  }
+
+  setVolume(val: number): void {
+    this.audio.setVolume(val);
+    this.youtube.setVolume(val);
+  }
+
+  setMuted(muted: boolean): void {
+    this.audio.setMuted(muted);
+    this.youtube.setMuted(muted);
+  }
+
+  setCrossfadeEnabled(enabled: boolean): void {
+    this.audio.setCrossfadeEnabled(enabled);
+    this.youtube.setCrossfadeConfig(enabled, this.audio.getSnapshot().crossfadeSeconds);
+  }
+
+  setCrossfadeSeconds(seconds: number): void {
+    this.audio.setCrossfadeSeconds(seconds);
+    this.youtube.setCrossfadeConfig(this.audio.getSnapshot().crossfadeEnabled, seconds);
+  }
+
+  async togglePlayPause(): Promise<void> {
+    if (this.youtube.getSnapshot().active) {
+      this.youtube.togglePlayPause();
+      return;
+    }
+    await this.audio.togglePlayPause();
+  }
+
+  seek(seconds: number): void {
+    if (this.youtube.getSnapshot().active) {
+      this.youtube.seek(seconds);
+      return;
+    }
+    this.audio.seek(seconds);
+  }
+
+  async playTrack(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
+    this.queue.playNow(track, this.getActivePool());
+    this.notify();
+    await this.playWithFallback(track, options?.crossfade, options?.startAt);
+  }
+
+  async playTrackList(tracks: Track[], startIndex = 0): Promise<void> {
+    if (tracks.length === 0) return;
+    this.queue.setManualQueue(tracks);
+    this.queue.setMode('playlist', tracks);
+    const target = tracks[Math.max(0, Math.min(startIndex, tracks.length - 1))];
+    this.queue.playNow(target, tracks);
+    this.notify();
+    await this.playWithFallback(target, false);
+  }
+
+  async next(useCrossfade?: boolean): Promise<void> {
+    const nextTrack = this.queue.advance(this.getActivePool());
+    this.notify();
+    if (!nextTrack) return;
+    await this.playWithFallback(nextTrack, useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled);
+  }
+
+  async prev(): Promise<void> {
+    const curTime = this.youtube.getSnapshot().active
+      ? this.youtube.getSnapshot().currentTime
+      : this.audio.getSnapshot().currentTime;
+    if (curTime > 4) {
+      this.seek(0);
+      return;
+    }
+    const prevTrack = this.queue.back();
+    this.notify();
+    if (!prevTrack) return;
+    await this.playWithFallback(prevTrack, false);
+  }
+
+  private async playWithFallback(
+    primary: Track,
+    crossfade?: boolean,
+    startAt = 0
+  ): Promise<void> {
+    const audioSnap = this.audio.getSnapshot();
+    const shouldFade = Boolean(crossfade ?? audioSnap.crossfadeEnabled);
+    const fadeSec = shouldFade ? audioSnap.crossfadeSeconds : 0;
+
+    // YouTube video or selected YouTube playlist track
+    if (primary.youtubeVideoId || primary.youtubePlaylistId) {
+      if (audioSnap.playing) {
+        if (fadeSec > 0) this.audio.fadeOutAndStop(fadeSec);
+        else this.audio.stop();
+      }
+      this.youtube.setCrossfadeConfig(audioSnap.crossfadeEnabled, audioSnap.crossfadeSeconds);
+      this.youtube.setVolume(audioSnap.volume);
+      this.youtube.setMuted(audioSnap.muted);
+
+      try {
+        if (primary.youtubePlaylistId) {
+          await this.youtube.playPlaylist(primary.youtubePlaylistId, {
+            title: primary.title,
+            fadeInSec: fadeSec,
+          });
+        } else if (primary.youtubeVideoId) {
+          await this.youtube.playVideo(primary.youtubeVideoId, {
+            title: primary.title,
+            startAt,
+            fadeInSec: fadeSec,
+          });
+        }
+        this.history.record(primary);
+        this.notify();
+        return;
+      } catch {
+        this.emitNotice(`Unable to load YouTube item "${primary.title}"`, 'error');
+        this.notify();
+        return;
+      }
+    }
+
+    // Switching from YouTube deck to Web Audio track: smoothly fade out YouTube!
+    if (this.youtube.getSnapshot().active) {
+      if (fadeSec > 0) this.youtube.fadeOutAndStop(fadeSec);
+      else this.youtube.hardStop();
+    }
+
+    const alternates = findAlternateCopies(primary, this.allTracks);
+    const candidates = [primary, ...alternates];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      if (candidate.youtubeVideoId || candidate.youtubePlaylistId) continue;
+
+      const provider = this.providers.get(candidate.sourceId);
+      if (!provider || provider.authState() !== 'connected') continue;
+
+      try {
+        const res = await provider.getStreamUrl(candidate);
+        await this.audio.play(res.url, {
+          crossfade,
+          startAt,
+          revokeOnCleanup: res.revokeOnCleanup,
+          isLiveStream: res.isLiveStream ?? candidate.isLiveStream,
+        });
+
+        this.history.record(candidate);
+        if (i > 0) {
+          this.emitNotice(
+            `Switched seamlessly to fallback copy on ${candidate.sourceName}`,
+            'info'
+          );
+        }
+        this.notify();
+        return;
+      } catch {
+        if (i < candidates.length - 1) {
+          this.emitNotice(
+            `${candidate.sourceName} unavailable for "${candidate.title}" — trying alternate source…`,
+            'warning'
+          );
+        }
+      }
+    }
+
+    this.emitNotice(
+      `Unable to play "${primary.title}" from any connected source.`,
+      'error'
+    );
+    this.notify();
+  }
+
+  getQueueSnapshot(): QueueSnapshot {
+    return this.queue.getSnapshot();
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  onNotice(fn: (notice: PlayerNotice) => void): () => void {
+    this.noticeListeners.add(fn);
+    return () => this.noticeListeners.delete(fn);
+  }
+
+  emitNotice(message: string, tone: PlayerNotice['tone'] = 'info'): void {
+    const notice: PlayerNotice = { id: ++this.noticeSeq, message, tone };
+    for (const fn of this.noticeListeners) fn(notice);
+  }
+
+  private notify(): void {
+    for (const fn of this.listeners) fn();
+  }
+}

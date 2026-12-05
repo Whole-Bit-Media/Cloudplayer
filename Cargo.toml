@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = [
+  "cloudplay-import",
+  "cloudplay/source/src-tauri",
+]

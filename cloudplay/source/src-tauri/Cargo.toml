@@ -1,0 +1,25 @@
+[package]
+name = "cloudplay-desktop"
+version = "0.4.0"
+edition = "2021"
+
+[lib]
+name = "cloudplay_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "native-tls"] }
+keyring = "3"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+cloudplay-import = { path = "../../../cloudplay-import" }

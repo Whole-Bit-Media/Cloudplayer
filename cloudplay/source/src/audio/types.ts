@@ -1,0 +1,94 @@
+export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
+
+export type EqPresetName =
+  | 'flat'
+  | 'bass'
+  | 'vocal'
+  | 'treble'
+  | 'warm'
+  | 'lateNight'
+  | 'electronic';
+
+export const EQ_PRESETS: Record<EqPresetName, { label: string; gains: number[] }> = {
+  flat: { label: 'Flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  bass: { label: 'Bass Boost', gains: [6.5, 5.5, 3.5, 1.5, 0, 0, 0.5, 1, 1.5, 1.5] },
+  vocal: { label: 'Vocal', gains: [-2, -1, 0, 2.5, 4.5, 4.5, 3, 1.5, 0, -1] },
+  treble: { label: 'Treble', gains: [0, 0, 0, 0, 0.5, 1.5, 3.5, 5, 6, 6.5] },
+  warm: { label: 'Studio Warm', gains: [3, 2.5, 1.5, 0.5, 0, -0.5, -0.5, 0.5, 1, 0] },
+  lateNight: { label: 'Late Night', gains: [-4, -2.5, -1, 1, 2, 1.5, 0.5, -1, -2.5, -3.5] },
+  electronic: { label: 'Electronic', gains: [5.5, 4, 1, -1, -1.5, 0.5, 2.5, 4, 5, 4.5] },
+};
+
+export interface AudioStateSnapshot {
+  playing: boolean;
+  loading: boolean;
+  currentTime: number;
+  duration: number;
+  volume: number;
+  muted: boolean;
+  crossfadeEnabled: boolean;
+  crossfadeSeconds: number;
+  isCrossfading: boolean;
+  activeDeck: 'A' | 'B';
+  eqGains: number[];
+}
+
+export type AudioEngineEventMap = {
+  state: AudioStateSnapshot;
+  timeupdate: { currentTime: number; duration: number };
+  ended: void;
+  crossfadeTrigger: void;
+  error: { message: string; recoverable: boolean };
+};
+
+export type AudioEngineListener<K extends keyof AudioEngineEventMap> = (
+  payload: AudioEngineEventMap[K]
+) => void;
+
+export interface AudioAnalysisData {
+  freq: Uint8Array<ArrayBuffer>;
+  wave: Uint8Array<ArrayBuffer>;
+  rms: number;
+  peak: number;
+  hasSignal: boolean;
+}
+
+/**
+ * Portability boundary from CloudPlay v0.3 handoff:
+ * Player depends ONLY on IAudioEngine, never HTMLAudioElement or AudioContext directly.
+ * Allows swapping Web Audio on Desktop with native Media3 / AVPlayer on mobile ports.
+ */
+export interface IAudioEngine {
+  play(
+    url: string,
+    options?: {
+      startAt?: number;
+      crossfade?: boolean;
+      revokeOnCleanup?: boolean;
+      isLiveStream?: boolean;
+    }
+  ): Promise<void>;
+  pause(): void;
+  resume(): Promise<void>;
+  togglePlayPause(): Promise<void>;
+  stop(): void;
+  fadeOutAndStop(fadeSeconds: number): void;
+  seek(seconds: number): void;
+  setVolume(value: number): void;
+  setMuted(muted: boolean): void;
+  setCrossfadeEnabled(enabled: boolean): void;
+  setCrossfadeSeconds(seconds: number): void;
+  setEqBand(index: number, gainDb: number): void;
+  setEqGains(gains: number[]): void;
+  getSnapshot(): AudioStateSnapshot;
+  getAnalysis(freqOut: Uint8Array<ArrayBuffer>, waveOut: Uint8Array<ArrayBuffer>): {
+    rms: number;
+    peak: number;
+    hasSignal: boolean;
+  };
+  on<K extends keyof AudioEngineEventMap>(
+    event: K,
+    listener: AudioEngineListener<K>
+  ): () => void;
+  dispose(): void;
+}
