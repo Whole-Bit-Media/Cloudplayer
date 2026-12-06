@@ -3,8 +3,8 @@ set -euo pipefail
 
 git init
 git add .
-git commit -m "CloudPlay v0.4 — Tauri 2.0 desktop player, Rust loopback proxy, 3D visualizers"
+git commit -m "CloudPlay v0.5.0 — 5 Math/Chaos 3D Journey Visualizers, IndexedDB Local Persistence"
 gh repo create cloudplay-desktop --public --source=. --push
-git tag v0.4.0
-git push origin v0.4.0
-echo "GitHub Actions is now building Windows (.msi/.exe) and macOS (.dmg) installers!"
+git tag v0.5.0
+git push origin v0.5.0
+echo "GitHub Actions is now building Windows (.msi/.exe) installers!"

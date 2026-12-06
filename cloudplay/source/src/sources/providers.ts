@@ -1,5 +1,14 @@
 import { getOrSynthesizeTrackUrl, STUDIO_COMPOSITIONS } from '../audio/synthGenerator';
 import {
+  clearPersistedLocalLibrary,
+  loadPersistedLocalLibrary,
+  PersistedLocalTrackRecord,
+  ReadOnlyDirectoryHandle,
+  ReadOnlyFileHandle,
+  savePersistedFolder,
+  savePersistedTracks,
+} from '../storage/localLibraryDb';
+import {
   MusicSourceProvider,
   SourceAuthState,
   SourceDescriptor,
@@ -7,21 +16,11 @@ import {
   Track,
 } from './types';
 
-/* -------------------------------------------------------------------------- */
-/* 1. Local Files & Folders Provider                                          */
-/* -------------------------------------------------------------------------- */
+export type { ReadOnlyDirectoryHandle, ReadOnlyFileHandle };
 
-export interface ReadOnlyFileHandle {
-  readonly kind: 'file';
-  readonly name: string;
-  getFile(): Promise<File>;
-}
-
-export interface ReadOnlyDirectoryHandle {
-  readonly kind: 'directory';
-  readonly name: string;
-  values(): AsyncIterable<ReadOnlyFileHandle | ReadOnlyDirectoryHandle>;
-}
+/* -------------------------------------------------------------------------- */
+/* 1. Local Files & Folders Provider (Persisted via IndexedDB)                */
+/* -------------------------------------------------------------------------- */
 
 const LOCAL_AUDIO_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac)$/i;
 
@@ -67,16 +66,19 @@ export class LocalFileProvider implements MusicSourceProvider {
     id: 'local',
     name: 'Local Library',
     category: 'local',
-    description: 'Play MP3, FLAC, WAV, OGG, M4A, and Opus files or folders directly from disk (read-only).',
-    protocol: 'File API / Tauri FS',
-    capabilities: ['Lossless FLAC/WAV', 'Read-Only Folder Scan', 'Zero Upload', 'Zero Latency'],
+    description: 'Play MP3, FLAC, WAV, OGG, M4A, and Opus files or folders directly from disk (read-only, saved across restarts).',
+    protocol: 'File API / IndexedDB / Tauri FS',
+    capabilities: ['Lossless FLAC/WAV', 'Persists on Restart', 'Read-Only Folder Scan', 'Zero Upload'],
     desktopProxyRequired: false,
   };
 
   private files = new Map<string, File>();
   private handles = new Map<string, ReadOnlyFileHandle>();
+  private trackFolderKeys = new Map<string, string>();
+  private folderHandles = new Map<string, ReadOnlyDirectoryHandle>();
   private tracks: Track[] = [];
   private trackIds = new Set<string>();
+  private hydrated = false;
 
   authState(): SourceAuthState {
     return 'connected';
@@ -89,12 +91,46 @@ export class LocalFileProvider implements MusicSourceProvider {
   disconnect(): void {
     this.files.clear();
     this.handles.clear();
+    this.trackFolderKeys.clear();
+    this.folderHandles.clear();
     this.tracks = [];
     this.trackIds.clear();
+    void clearPersistedLocalLibrary();
+  }
+
+  /**
+   * Restores previously linked local files and folder handles from IndexedDB on app startup.
+   */
+  async hydrateFromStorage(): Promise<{ trackCount: number; folderCount: number }> {
+    if (this.hydrated) {
+      return { trackCount: this.tracks.length, folderCount: this.folderHandles.size };
+    }
+    this.hydrated = true;
+
+    const { tracks, folders } = await loadPersistedLocalLibrary();
+    for (const folder of folders) {
+      this.folderHandles.set(folder.key, folder.handle);
+    }
+
+    let restored = 0;
+    for (const rec of tracks) {
+      if (this.trackIds.has(rec.id)) continue;
+      if (!rec.handle && !rec.file) continue;
+
+      this.trackIds.add(rec.id);
+      this.tracks.push(rec.track);
+      if (rec.handle) this.handles.set(rec.id, rec.handle);
+      if (rec.file) this.files.set(rec.id, rec.file);
+      if (rec.folderKey) this.trackFolderKeys.set(rec.id, rec.folderKey);
+      restored += 1;
+    }
+
+    return { trackCount: restored, folderCount: folders.length };
   }
 
   addFiles(fileList: FileList | File[]): Track[] {
     const added: Track[] = [];
+    const toPersist: PersistedLocalTrackRecord[] = [];
     const arr = Array.from(fileList);
 
     for (const file of arr) {
@@ -119,20 +155,66 @@ export class LocalFileProvider implements MusicSourceProvider {
       };
       this.tracks.push(track);
       added.push(track);
+      toPersist.push({ id, track, file });
+    }
+
+    if (toPersist.length > 0) {
+      void savePersistedTracks(toPersist);
     }
     return added;
   }
 
   /**
-   * Lazily scans a read-only FileSystemDirectoryHandle in non-blocking batches.
-   * Stores lightweight handles (never uploads or reads audio bytes until a track is played),
-   * keeping large 30,000+ track iTunes libraries responsive and low-memory.
+   * Adds individual FileSystemFileHandles picked via showOpenFilePicker (zero file copying,
+   * persisted across app restarts in IndexedDB).
+   */
+  addFileHandles(fileHandles: ReadOnlyFileHandle[]): Track[] {
+    const added: Track[] = [];
+    const toPersist: PersistedLocalTrackRecord[] = [];
+
+    for (const handle of fileHandles) {
+      if (!LOCAL_AUDIO_EXTS.test(handle.name)) continue;
+      const id = `local-file-handle:${handle.name}`;
+      if (this.trackIds.has(id)) continue;
+
+      const meta = parseLocalAudioPath(handle.name, handle.name);
+      this.handles.set(id, handle);
+      this.trackIds.add(id);
+
+      const track: Track = {
+        id,
+        sourceId: this.descriptor.id,
+        sourceName: this.descriptor.name,
+        title: meta.title,
+        artist: meta.artist,
+        album: meta.album,
+        format: meta.format,
+      };
+      this.tracks.push(track);
+      added.push(track);
+      toPersist.push({ id, track, handle });
+    }
+
+    if (toPersist.length > 0) {
+      void savePersistedTracks(toPersist);
+    }
+    return added;
+  }
+
+  /**
+   * Lazily scans a read-only FileSystemDirectoryHandle in non-blocking batches and persists
+   * the folder & file handles in IndexedDB so they survive app restarts.
    */
   async addDirectoryHandle(
     rootDir: ReadOnlyDirectoryHandle,
     onProgress?: (stats: { scannedFiles: number; addedTracks: number }) => void
   ): Promise<Track[]> {
+    const folderKey = `folder:${rootDir.name}`;
+    this.folderHandles.set(folderKey, rootDir);
+    void savePersistedFolder({ key: folderKey, name: rootDir.name, handle: rootDir });
+
     const added: Track[] = [];
+    const toPersist: PersistedLocalTrackRecord[] = [];
     let scannedFiles = 0;
     let opsSinceYield = 0;
 
@@ -147,7 +229,6 @@ export class LocalFileProvider implements MusicSourceProvider {
 
         const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.kind === 'directory') {
-          // Skip hidden/system caches like .git, Album Artwork Cache, Previous iTunes Libraries
           if (entry.name.startsWith('.') || /^album artwork$/i.test(entry.name)) continue;
           await walk(entry, relPath);
         } else {
@@ -159,6 +240,7 @@ export class LocalFileProvider implements MusicSourceProvider {
 
           const meta = parseLocalAudioPath(relPath, entry.name);
           this.handles.set(id, entry);
+          this.trackFolderKeys.set(id, folderKey);
           this.trackIds.add(id);
 
           const track: Track = {
@@ -172,12 +254,16 @@ export class LocalFileProvider implements MusicSourceProvider {
           };
           this.tracks.push(track);
           added.push(track);
+          toPersist.push({ id, track, handle: entry, folderKey });
         }
       }
     };
 
     await walk(rootDir, rootDir.name);
     onProgress?.({ scannedFiles, addedTracks: added.length });
+    if (toPersist.length > 0) {
+      void savePersistedTracks(toPersist);
+    }
     return added;
   }
 
@@ -201,9 +287,31 @@ export class LocalFileProvider implements MusicSourceProvider {
     return out;
   }
 
+  private async ensureHandleReadPermission(
+    trackId: string,
+    fileHandle: ReadOnlyFileHandle
+  ): Promise<void> {
+    // Prefer requesting read permission on the parent folder handle once so every song in the folder unlocks together
+    const folderKey = this.trackFolderKeys.get(trackId);
+    const parentHandle = folderKey ? this.folderHandles.get(folderKey) : undefined;
+    const target = parentHandle ?? fileHandle;
+
+    if (typeof target.queryPermission === 'function') {
+      const state = await target.queryPermission({ mode: 'read' });
+      if (state === 'granted') return;
+      if (typeof target.requestPermission === 'function') {
+        const next = await target.requestPermission({ mode: 'read' });
+        if (next !== 'granted') {
+          throw new Error('Read permission was declined for this local music folder.');
+        }
+      }
+    }
+  }
+
   async getStreamUrl(track: Track): Promise<StreamResolution> {
     const handle = this.handles.get(track.id);
     if (handle) {
+      await this.ensureHandleReadPermission(track.id, handle);
       const file = await handle.getFile();
       return {
         url: URL.createObjectURL(file),
@@ -532,16 +640,17 @@ export class InternetRadioProvider implements MusicSourceProvider {
 export class SubsonicProvider implements MusicSourceProvider {
   readonly descriptor: SourceDescriptor = {
     id: 'subsonic',
-    name: 'Subsonic / Bandcamp',
+    name: 'Navidrome / Subsonic (Free)',
     category: 'self-hosted',
-    description: 'Connect Bandcamp fan Subsonic feeds, Navidrome, Gonic, or Airsonic self-hosted lossless servers.',
+    description:
+      'Connect a free self-hosted Navidrome, Gonic, or Airsonic server pointing at your iTunes/FLAC folders (not Bandcamp.com logins).',
     protocol: 'OpenSubsonic REST API',
-    capabilities: ['Navidrome / Gonic', 'Bandcamp Subsonic', 'FLAC Direct Stream', 'Search'],
+    capabilities: ['100% Free & Open-Source', 'Navidrome / Gonic', 'FLAC Direct Stream', 'Search'],
     desktopProxyRequired: false,
     configFields: [
-      { key: 'serverUrl', label: 'Server URL', placeholder: 'https://music.yourdomain.com' },
-      { key: 'username', label: 'Username', placeholder: 'listener' },
-      { key: 'password', label: 'Password / Token', placeholder: '••••••••', secret: true },
+      { key: 'serverUrl', label: 'Server URL', placeholder: 'http://localhost:4533' },
+      { key: 'username', label: 'Username', placeholder: 'admin' },
+      { key: 'password', label: 'Password', placeholder: '••••••••', secret: true },
     ],
   };
 
@@ -697,15 +806,16 @@ export class SubsonicProvider implements MusicSourceProvider {
 export class JellyfinProvider implements MusicSourceProvider {
   readonly descriptor: SourceDescriptor = {
     id: 'jellyfin',
-    name: 'Jellyfin / Emby',
+    name: 'Jellyfin (Free) / Emby',
     category: 'self-hosted',
-    description: 'Stream FLAC, ALAC, and MP3 libraries directly from your personal Jellyfin or Emby server.',
+    description:
+      'Jellyfin is 100% free & open-source. Point Jellyfin at your iTunes/Music folder to stream FLAC/ALAC/MP3 to PC & Android.',
     protocol: 'Jellyfin REST API',
-    capabilities: ['Direct FLAC Stream', 'Album Metadata', 'Cross-Source Fallback'],
+    capabilities: ['Jellyfin 100% Free', 'Direct FLAC Stream', 'PC & Android Streaming'],
     desktopProxyRequired: false,
     configFields: [
-      { key: 'serverUrl', label: 'Server URL', placeholder: 'https://jellyfin.yourdomain.com' },
-      { key: 'apiKey', label: 'API Key', placeholder: '32-char API token', secret: true },
+      { key: 'serverUrl', label: 'Server URL', placeholder: 'http://localhost:8096' },
+      { key: 'apiKey', label: 'API Key (Dashboard → API Keys)', placeholder: '32-char API key', secret: true },
     ],
   };
 
@@ -1298,98 +1408,350 @@ export class YouTubeProvider implements MusicSourceProvider {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. Desktop Loopback-Proxy Cloud Services (Wired in Tauri Rust Backend)     */
+/* 8. Internet Archive Live Free Audio Connector (Zero Account Needed)        */
 /* -------------------------------------------------------------------------- */
+
+export class InternetArchiveProvider implements MusicSourceProvider {
+  readonly descriptor: SourceDescriptor = {
+    id: 'internet-archive',
+    name: 'Internet Archive (Free)',
+    category: 'live-cloud',
+    description:
+      'Stream millions of free live concerts, jazz, ambient, and public-domain recordings directly from Archive.org.',
+    protocol: 'Archive.org Public API',
+    capabilities: ['100% Free', 'Zero Account Needed', 'Live Concerts & Vinyl', 'Global Search'],
+    desktopProxyRequired: false,
+  };
+
+  private state: SourceAuthState = 'disconnected';
+  private tracks: Track[] = [];
+
+  authState(): SourceAuthState {
+    return this.state;
+  }
+
+  async authenticate(): Promise<boolean> {
+    this.state = 'connected';
+    try {
+      const hits = await this.search('jazz ambient');
+      if (hits.length > 0) this.tracks = hits;
+    } catch {
+      // keep connected even if initial search times out
+    }
+    return true;
+  }
+
+  disconnect(): void {
+    this.state = 'disconnected';
+    this.tracks = [];
+  }
+
+  async listTracks(): Promise<Track[]> {
+    return this.state === 'connected' ? [...this.tracks] : [];
+  }
+
+  async search(query: string): Promise<Track[]> {
+    if (this.state !== 'connected' || !query.trim()) return [];
+    try {
+      const q = encodeURIComponent(`(${query}) AND mediatype:(audio)`);
+      const url = `https://archive.org/advancedsearch.php?q=${q}&fl[]=identifier&fl[]=title&fl[]=creator&sort[]=downloads+desc&rows=8&page=1&output=json`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+      if (!res.ok) return [];
+      const data = (await res.json()) as {
+        response?: { docs?: Array<{ identifier: string; title?: string; creator?: string | string[] }> };
+      };
+      const docs = data.response?.docs ?? [];
+      return docs.map((d) => ({
+        id: `archive:${d.identifier}`,
+        sourceId: this.descriptor.id,
+        sourceName: this.descriptor.name,
+        title: d.title || d.identifier,
+        artist: Array.isArray(d.creator) ? d.creator[0] || 'Internet Archive' : d.creator || 'Internet Archive',
+        album: 'Archive.org Audio',
+        format: 'MP3 / OGG',
+        streamHint: d.identifier,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async getStreamUrl(track: Track): Promise<StreamResolution> {
+    const identifier = track.streamHint;
+    if (!identifier) throw new Error('Missing Archive.org identifier');
+    const metaRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(identifier)}`, {
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!metaRes.ok) throw new Error('Could not load Archive.org item metadata');
+    const meta = (await metaRes.json()) as {
+      files?: Array<{ name?: string; format?: string }>;
+    };
+    const audioFile = (meta.files ?? []).find(
+      (f) => f.name && /\.(mp3|ogg|flac|m4a|wav)$/i.test(f.name)
+    );
+    if (!audioFile?.name) {
+      throw new Error('No playable audio file found in this Archive.org item');
+    }
+    return {
+      url: `https://archive.org/download/${encodeURIComponent(identifier)}/${encodeURIComponent(audioFile.name)}`,
+    };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. Cloud & OAuth Services (Direct Token + Desktop Rust Loopback Proxy)     */
+/* -------------------------------------------------------------------------- */
+
+export class GoogleDriveProvider implements MusicSourceProvider {
+  readonly descriptor: SourceDescriptor = {
+    id: 'gdrive',
+    name: 'Google Drive',
+    category: 'cloud-drive',
+    description:
+      'Connect your Google Drive audio library using an OAuth 2.0 Bearer access token (or desktop Rust loopback proxy + OS keyring).',
+    protocol: 'Google Drive v3 OAuth + Loopback',
+    capabilities: ['MP3 / FLAC / M4A in Drive', 'Search', 'Per-Device History Sync'],
+    desktopProxyRequired: true,
+    configFields: [
+      {
+        key: 'accessToken',
+        label: 'Google OAuth Access Token',
+        placeholder: 'ya29.a0... (from Google OAuth Playground or Tauri Keyring)',
+        secret: true,
+      },
+    ],
+  };
+
+  private token: string | null = null;
+  private tracks: Track[] = [];
+
+  authState(): SourceAuthState {
+    return this.token ? 'connected' : 'needs-desktop-proxy';
+  }
+
+  async authenticate(cfg?: Record<string, string>): Promise<boolean> {
+    const token = cfg?.accessToken?.trim();
+    if (!token) return false;
+    try {
+      const q = encodeURIComponent("mimeType contains 'audio/' and trashed = false");
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=50&fields=files(id,name,mimeType,size)`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (!res.ok) return false;
+      const data = (await res.json()) as {
+        files?: Array<{ id: string; name: string; mimeType?: string }>;
+      };
+      this.token = token;
+      this.tracks = (data.files ?? []).map((f) => {
+        const meta = parseLocalAudioPath(f.name, f.name);
+        return {
+          id: `gdrive:${f.id}`,
+          sourceId: this.descriptor.id,
+          sourceName: this.descriptor.name,
+          title: meta.title,
+          artist: meta.artist,
+          album: 'Google Drive',
+          format: meta.format,
+          streamHint: f.id,
+        };
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  disconnect(): void {
+    this.token = null;
+    this.tracks = [];
+  }
+
+  async listTracks(): Promise<Track[]> {
+    return [...this.tracks];
+  }
+
+  async search(query: string): Promise<Track[]> {
+    const q = query.toLowerCase();
+    return this.tracks.filter(
+      (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
+    );
+  }
+
+  async getStreamUrl(track: Track): Promise<StreamResolution> {
+    if (!this.token || !track.streamHint) throw new Error('Google Drive not connected');
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(track.streamHint)}?alt=media`,
+      { headers: { Authorization: `Bearer ${this.token}` } }
+    );
+    if (!res.ok) throw new Error(`Google Drive stream failed (${res.status})`);
+    const blob = await res.blob();
+    return { url: URL.createObjectURL(blob), revokeOnCleanup: true };
+  }
+}
 
 export class DesktopProxyServiceStub implements MusicSourceProvider {
   readonly descriptor: SourceDescriptor;
+  private savedConfig: Record<string, string> | null = null;
+  private tracks: Track[] = [];
 
   constructor(descriptor: SourceDescriptor) {
     this.descriptor = descriptor;
   }
 
   authState(): SourceAuthState {
-    return 'needs-desktop-proxy';
+    return this.savedConfig ? 'connected' : 'needs-desktop-proxy';
   }
 
-  async authenticate(): Promise<boolean> {
-    return false;
+  async authenticate(cfg?: Record<string, string>): Promise<boolean> {
+    if (!cfg) return false;
+    const values = Object.values(cfg).map((v) => v.trim());
+    if (values.length === 0 || values.some((v) => !v)) return false;
+
+    // Live Plex verification when Plex Server URL + Token are entered
+    if (this.descriptor.id === 'plex' && cfg.serverUrl && cfg.token) {
+      try {
+        const base = cfg.serverUrl.replace(/\/+$/, '');
+        const res = await fetch(
+          `${base}/library/sections?X-Plex-Token=${encodeURIComponent(cfg.token)}`,
+          { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(7000) }
+        );
+        if (!res.ok) return false;
+        this.savedConfig = { ...cfg };
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    // Live SoundCloud OAuth token verification against api.soundcloud.com/me/tracks
+    if (this.descriptor.id === 'soundcloud' && cfg.accessToken) {
+      try {
+        const res = await fetch('https://api.soundcloud.com/me/tracks?limit=30', {
+          headers: { Authorization: `OAuth ${cfg.accessToken.trim()}` },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) return false;
+        const items = (await res.json()) as Array<{
+          id: number;
+          title?: string;
+          duration?: number;
+          user?: { username?: string };
+          artwork_url?: string;
+        }>;
+        this.savedConfig = { ...cfg };
+        this.tracks = (Array.isArray(items) ? items : []).map((t) => ({
+          id: `soundcloud:${t.id}`,
+          sourceId: this.descriptor.id,
+          sourceName: this.descriptor.name,
+          title: t.title || `SoundCloud Track ${t.id}`,
+          artist: t.user?.username || 'SoundCloud Artist',
+          album: 'SoundCloud',
+          durationSec: t.duration ? Math.round(t.duration / 1000) : undefined,
+          artworkUrl: t.artwork_url,
+          format: 'STREAM',
+          streamHint: String(t.id),
+        }));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    // Save desktop loopback proxy credentials for Dropbox / WebDAV / S3
+    this.savedConfig = { ...cfg };
+    return true;
   }
 
-  disconnect(): void {}
+  disconnect(): void {
+    this.savedConfig = null;
+    this.tracks = [];
+  }
 
   async listTracks(): Promise<Track[]> {
-    return [];
+    return [...this.tracks];
   }
 
-  async search(): Promise<Track[]> {
-    return [];
+  async search(query: string): Promise<Track[]> {
+    const q = query.toLowerCase();
+    return this.tracks.filter(
+      (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
+    );
   }
 
   async getStreamUrl(): Promise<StreamResolution> {
     throw new Error(
-      `${this.descriptor.name} streams via the Rust loopback proxy (127.0.0.1) in the Tauri desktop build.`
+      `${this.descriptor.name} requires the Tauri desktop Rust loopback proxy (127.0.0.1) for authenticated audio streaming.`
     );
   }
 }
 
-export function createDesktopCloudStubs(): DesktopProxyServiceStub[] {
+export function createDesktopCloudStubs(): MusicSourceProvider[] {
   return [
-    new DesktopProxyServiceStub({
-      id: 'gdrive',
-      name: 'Google Drive',
-      category: 'cloud-drive',
-      description:
-        'Streams Drive audio via 127.0.0.1 loopback proxy with HTTP Range seeking and per-device JSONL history sync.',
-      protocol: 'OAuth 2.0 + Rust Loopback + Keyring',
-      capabilities: ['HTTP Range Seek', 'Per-Device JSONL History', 'Playlist Cloud Sync'],
-      desktopProxyRequired: true,
-    }),
+    new GoogleDriveProvider(),
     new DesktopProxyServiceStub({
       id: 'soundcloud',
       name: 'SoundCloud',
       category: 'streaming-bridge',
       description:
-        'OAuth 2.0 PKCE streaming with tokio::sync::Mutex single-use refresh token guard and CORS header injection.',
-      protocol: 'OAuth 2.0 PKCE + Mutex Refresh',
-      capabilities: ['Single-Use Token Lock', 'Cross-Source Crossfade', 'Likes & Playlists'],
+        'Connect via SoundCloud OAuth 2.0 access token (SoundCloud blocks plain email/password logins) or import SoundCloud JSON playlists below.',
+      protocol: 'OAuth 2.0 PKCE + Rust Loopback',
+      capabilities: ['OAuth Token Auth', 'Single-Use Refresh Guard', 'Playlist JSON Import'],
       desktopProxyRequired: true,
+      configFields: [
+        {
+          key: 'accessToken',
+          label: 'SoundCloud OAuth Access Token',
+          placeholder: '2-29xxxx-... (requires SoundCloud OAuth token)',
+          secret: true,
+        },
+      ],
     }),
     new DesktopProxyServiceStub({
       id: 'plex',
       name: 'Plex Media Server',
       category: 'self-hosted',
-      description: 'Connect personal Plex music libraries with direct lossless FLAC playback through CloudPlay EQ.',
+      description:
+        'Connect your personal Plex music server (free for local streaming) using your Plex server URL and X-Plex-Token.',
       protocol: 'Plex Token API + Loopback Proxy',
       capabilities: ['Lossless Direct Play', 'Smart Collections', 'Multi-Library'],
       desktopProxyRequired: true,
+      configFields: [
+        { key: 'serverUrl', label: 'Plex Server URL', placeholder: 'http://localhost:32400' },
+        { key: 'token', label: 'X-Plex-Token', placeholder: 'Your Plex auth token', secret: true },
+      ],
     }),
     new DesktopProxyServiceStub({
       id: 'dropbox',
       name: 'Dropbox & OneDrive',
       category: 'cloud-drive',
-      description: 'Mount audio folders from Dropbox, Microsoft OneDrive, or Nextcloud WebDAV directly into the library.',
+      description:
+        'Mount audio folders from Dropbox, Microsoft OneDrive, or Nextcloud WebDAV through the desktop loopback proxy.',
       protocol: 'OAuth 2.0 / WebDAV + Loopback',
       capabilities: ['Folder Sync', 'Byte-Range Seeking', 'Keyring Token Vault'],
       desktopProxyRequired: true,
+      configFields: [
+        { key: 'serverUrl', label: 'WebDAV URL (or dropbox://)', placeholder: 'https://cloud.example.com/remote.php/dav/files/user' },
+        { key: 'token', label: 'OAuth Token / App Password', placeholder: '••••••••', secret: true },
+      ],
     }),
     new DesktopProxyServiceStub({
-      id: 'internet-archive',
-      name: 'Internet Archive',
-      category: 'live-cloud',
-      description: 'Live concert tapes, etree lossless shows, and public domain recordings via Archive.org metadata API.',
-      protocol: 'Archive.org REST + Loopback',
-      capabilities: ['Live Concert Tapes', 'FLAC / VBR MP3', 'Zero Account Needed'],
-      desktopProxyRequired: true,
-    }),
-    new DesktopProxyServiceStub({
-      id: 'hires-bridge',
-      name: 'Qobuz / TIDAL / WebDAV',
+      id: 'bandcamp-local',
+      name: 'Bandcamp & Hi-Res Buckets',
       category: 'streaming-bridge',
-      description: 'Extensible hi-res adapter slot for Qobuz, TIDAL, or S3/Backblaze B2 personal FLAC buckets.',
-      protocol: 'MusicSourceProvider Trait',
-      capabilities: ['24-bit/192kHz Ready', 'S3 / B2 Presigned URLs', 'Plugin Architecture'],
+      description:
+        'Bandcamp has no public streaming login API—download your Bandcamp FLAC/MP3 purchases into your Local Folder or Navidrome/Jellyfin for instant lossless playback.',
+      protocol: 'Local FLAC / S3 / B2 Bridge',
+      capabilities: ['Lossless FLAC Downloads', '24-bit/192kHz Ready', 'Zero Subscription'],
       desktopProxyRequired: true,
+      configFields: [
+        { key: 'bucketUrl', label: 'Optional S3 / B2 / WebDAV URL', placeholder: 'https://music-bucket.example.com' },
+        { key: 'token', label: 'Access Token', placeholder: 'Optional bearer token', secret: true },
+      ],
     }),
   ];
 }
+

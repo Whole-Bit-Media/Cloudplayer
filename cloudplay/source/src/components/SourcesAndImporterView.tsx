@@ -254,29 +254,106 @@ export function SourcesAndImporterView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {desktopProxyProviders.map(({ descriptor }) => (
-              <div
-                key={descriptor.id}
-                className="rounded-xl bg-[#111318] border border-white/[0.07] p-5 space-y-2.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-display font-semibold text-[#F3F4F6]">
-                    {descriptor.name}
-                  </h3>
-                  <Radio className="w-3.5 h-3.5 text-[#6B7280] shrink-0" />
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {desktopProxyProviders.map((provider) => {
+              const { descriptor } = provider;
+              const state = provider.authState();
+              const isConnected = state === 'connected';
+              const isExpanded = expandedConfigId === descriptor.id;
+              const count = catalog.filter((t) => t.sourceId === descriptor.id).length;
+
+              return (
+                <div
+                  key={descriptor.id}
+                  className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-3.5"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-display font-semibold text-[#F3F4F6]">
+                          {descriptor.name}
+                        </h3>
+                        <div className="text-[11px] font-mono text-[#E08E45] mt-0.5">
+                          {isConnected ? (
+                            <span className="text-emerald-400">
+                              Connected{count > 0 ? ` (${count} tracks)` : ''}
+                            </span>
+                          ) : (
+                            descriptor.protocol
+                          )}
+                        </div>
+                      </div>
+
+                      {isConnected ? (
+                        <button
+                          type="button"
+                          onClick={() => onDisconnectProvider(descriptor.id)}
+                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-[#1B1F27] text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                        >
+                          Disconnect
+                        </button>
+                      ) : descriptor.configFields ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedConfigId(isExpanded ? null : descriptor.id)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Plug className="w-3 h-3 text-[#E08E45]" />
+                          <span>Configure</span>
+                        </button>
+                      ) : (
+                        <Radio className="w-3.5 h-3.5 text-[#6B7280] shrink-0" />
+                      )}
+                    </div>
+
+                    <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                      {descriptor.description}
+                    </p>
+                    <div className="text-[11px] text-[#6B7280] pt-1">
+                      {descriptor.capabilities.join(' · ')}
+                    </div>
+                  </div>
+
+                  {isExpanded && descriptor.configFields && (
+                    <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
+                      {descriptor.configFields.map((field) => (
+                        <label key={field.key} className="block space-y-1">
+                          <span className="text-[11px] text-[#9CA3AF]">{field.label}</span>
+                          <input
+                            type={field.secret ? 'password' : 'text'}
+                            placeholder={field.placeholder}
+                            value={formValues[descriptor.id]?.[field.key] ?? ''}
+                            onChange={(e) =>
+                              handleFieldChange(descriptor.id, field.key, e.target.value)
+                            }
+                            className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+                          />
+                        </label>
+                      ))}
+                      <div className="flex justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedConfigId(null)}
+                          className="px-2.5 py-1 text-xs text-[#9CA3AF] hover:text-[#F3F4F6]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={connectingId === descriptor.id}
+                          onClick={() => void handleConnectSubmit(provider)}
+                          className="px-3 py-1 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
+                        >
+                          {connectingId === descriptor.id ? 'Connecting…' : 'Connect'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="text-[11px] font-mono text-[#E08E45]">
-                  {descriptor.protocol}
-                </div>
-                <p className="text-xs text-[#9CA3AF] leading-relaxed">
-                  {descriptor.description}
-                </p>
-                <div className="text-[11px] text-[#6B7280] pt-1">
-                  {descriptor.capabilities.join(' · ')}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 

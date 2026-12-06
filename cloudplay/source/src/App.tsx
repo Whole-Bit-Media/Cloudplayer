@@ -34,11 +34,13 @@ import { downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
 import {
   AudiusProvider,
   createDesktopCloudStubs,
+  InternetArchiveProvider,
   InternetRadioProvider,
   JellyfinProvider,
   LocalFileProvider,
   PodcastRssProvider,
   ReadOnlyDirectoryHandle,
+  ReadOnlyFileHandle,
   StudioDeckProvider,
   SubsonicProvider,
   YouTubeProvider,
@@ -93,6 +95,7 @@ export default function App() {
     player.registerProvider(youtubeProvider);
     player.registerProvider(new AudiusProvider());
     player.registerProvider(new InternetRadioProvider());
+    player.registerProvider(new InternetArchiveProvider());
     player.registerProvider(new SubsonicProvider());
     player.registerProvider(new JellyfinProvider());
     player.registerProvider(new PodcastRssProvider());
@@ -136,7 +139,7 @@ export default function App() {
   const [searching, setSearching] = useState(false);
 
   const [visualizerId, setVisualizerId] = useState<string>(
-    savedInit.visualizerId || '3d-monolith'
+    savedInit.visualizerId || '3d-hyperbolic-tunnel'
   );
   const [visualizerQuality, setVisualizerQuality] = useState<VisualizerQuality>(
     savedInit.visualizerQuality || 'high'
@@ -199,7 +202,15 @@ export default function App() {
       setNotice(n);
     });
 
-    void player.refreshCatalog();
+    void (async () => {
+      const restored = await localProvider.hydrateFromStorage();
+      await player.refreshCatalog();
+      if (restored.trackCount > 0) {
+        player.emitNotice(
+          `Restored ${restored.trackCount.toLocaleString()} saved local ${restored.trackCount === 1 ? 'track' : 'tracks'} from your library`
+        );
+      }
+    })();
 
     return () => {
       unsubState();
@@ -207,7 +218,7 @@ export default function App() {
       unsubPlayer();
       unsubNotice();
     };
-  }, [engine, player, history]);
+  }, [engine, player, history, localProvider]);
 
   // Auto-dismiss toast notice
   useEffect(() => {
@@ -399,6 +410,57 @@ export default function App() {
     },
     [localProvider, youtubeProvider, player, playlists, showNotice]
   );
+
+  // Use persistent FileSystemFileHandles via showOpenFilePicker when available so added files
+  // survive restarts without copying audio bytes; gracefully fall back to <input type="file">.
+  const handlePickFiles = useCallback(async () => {
+    const pickerWin = window as Window & {
+      showOpenFilePicker?: (opts?: {
+        multiple?: boolean;
+        types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+      }) => Promise<ReadOnlyFileHandle[]>;
+    };
+    if (typeof pickerWin.showOpenFilePicker === 'function') {
+      try {
+        const handles = await pickerWin.showOpenFilePicker({
+          multiple: true,
+          types: [
+            {
+              description: 'Audio & Playlists',
+              accept: {
+                'audio/*': ['.mp3', '.flac', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.webm', '.aiff'],
+                'text/plain': ['.m3u', '.m3u8', '.xml', '.wpl', '.ram', '.rmp', '.opml', '.json', '.html'],
+              },
+            },
+          ],
+        });
+        const audioHandles: ReadOnlyFileHandle[] = [];
+        const otherFiles: File[] = [];
+        for (const h of handles) {
+          if (/\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac)$/i.test(h.name)) {
+            audioHandles.push(h);
+          } else {
+            otherFiles.push(await h.getFile());
+          }
+        }
+        if (audioHandles.length > 0) {
+          const added = localProvider.addFileHandles(audioHandles);
+          await player.refreshCatalog();
+          if (added.length > 0) {
+            showNotice(`Added ${added.length} local ${added.length === 1 ? 'file' : 'files'} (saved across restarts)`);
+          }
+        }
+        if (otherFiles.length > 0) {
+          await handleAddFiles(otherFiles);
+        }
+        return;
+      } catch (err) {
+        const domErr = err as { name?: string };
+        if (domErr?.name === 'AbortError') return;
+      }
+    }
+    addFilesInputRef.current?.click();
+  }, [localProvider, player, handleAddFiles, showNotice]);
 
   // Use modern read-only File System Access API when available (avoids Edge/Chrome's scary
   // "Upload X files" webkitdirectory warning and streams 30,000+ track iTunes folders lazily).
@@ -632,9 +694,10 @@ export default function App() {
             setViewingHistory(false);
             setSourceFilterId(null);
           }}
-          className="text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-white transition-colors"
+          className="flex items-baseline gap-1.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-white transition-colors"
         >
-          CloudPlay
+          <span>CloudPlay</span>
+          <span className="text-[11px] font-mono font-normal text-[#6B7280]">v0.5</span>
         </button>
 
         {/* Zone 2: 5 Concise Single-Line Text Nav Links */}
@@ -755,7 +818,7 @@ export default function App() {
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => addFilesInputRef.current?.click()}
+                onClick={() => void handlePickFiles()}
                 className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap"
               >
                 <FilePlus className="w-3.5 h-3.5 text-[#E08E45]" />

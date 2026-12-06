@@ -3,7 +3,9 @@ import { Check, Copy, Download, FileCode2, FolderGit2, Terminal } from 'lucide-r
 import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from '../repo/tauriRepoBundle';
 
 export function DesktopRepoView() {
-  const [selectedPath, setSelectedPath] = useState(CLOUDPLAY_REPO_FILES[6].path); // loopback.rs
+  const [selectedPath, setSelectedPath] = useState(
+    CLOUDPLAY_REPO_FILES[6]?.path ?? CLOUDPLAY_REPO_FILES[0]?.path ?? ''
+  );
   const [downloading, setDownloading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 

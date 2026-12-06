@@ -154,10 +154,15 @@ export function VisualizerStage({
           <span className="mx-1.5 text-[#6B7280]" aria-hidden="true">·</span>
           <span>{activeMeta.subtitle}</span>
         </div>
+        {activeMeta.orbitable && (
+          <div className="text-[11px] text-[#9CA3AF]/85 mt-1 font-mono">
+            Drag to orbit · Scroll to zoom · Double-click to reset view
+          </div>
+        )}
       </div>
 
       {/* Unified Collapsible Bottom Dock — unobstructed center viewport */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(920px,calc(100%-32px))] flex flex-col items-center">
+      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 w-[min(980px,calc(100%-32px))] flex flex-col items-center">
         <button
           type="button"
           onClick={() => setDockOpen((v) => !v)}
@@ -170,14 +175,14 @@ export function VisualizerStage({
         {dockOpen && (
           <div className="w-full rounded-xl bg-[#111318]/95 border border-white/10 px-4 py-3.5 shadow-2xl">
             {/* Row 1: Visualizer Plugin & Quality Selector */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.07]">
-              <div className="flex items-center gap-1 bg-[#0B0C0E] p-1 rounded-lg border border-white/[0.06]">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3 border-b border-white/[0.07]">
+              <div className="flex flex-wrap items-center gap-1 bg-[#0B0C0E] p-1 rounded-lg border border-white/[0.06]">
                 {VISUALIZER_PLUGINS.map((viz) => (
                   <button
                     key={viz.id}
                     type="button"
                     onClick={() => onSelectVisualizer(viz.id)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                       visualizerId === viz.id
                         ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
                         : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
@@ -188,7 +193,7 @@ export function VisualizerStage({
                 ))}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <span className="text-xs text-[#6B7280]">Quality</span>
                 <div className="flex items-center gap-1 bg-[#0B0C0E] p-1 rounded-lg border border-white/[0.06]">
                   {(['low', 'med', 'high'] as VisualizerQuality[]).map((q) => (
