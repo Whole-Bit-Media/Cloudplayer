@@ -1,21 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Calendar,
+  Check,
   CheckCircle2,
   Disc3,
   ExternalLink,
   Film,
   Globe,
+  GripVertical,
   Headphones,
   Heart,
   HelpCircle,
   Image as ImageIcon,
   ImagePlus,
   ListMusic,
+  ListPlus,
+  Lock,
   MoreHorizontal,
   Music2,
+  Pencil,
   Play,
+  Plus,
   Repeat,
   Repeat1,
   Search,
@@ -28,6 +35,14 @@ import {
   X,
 } from 'lucide-react';
 import { RepeatMode } from '../queue/queue';
+import {
+  clearActiveDraggedTrack,
+  getActiveDraggedTrack,
+  parseDraggedTrack,
+  serializeDraggedTrack,
+  setActiveDraggedTrack,
+  TRACK_DRAG_MIME,
+} from '../social/playlistAi';
 import { FazeShareTarget } from '../social/types';
 import { Track } from '../sources/types';
 import {
@@ -46,6 +61,7 @@ import {
   makeArtistNoteKey,
   makeTrackNoteKey,
   NativeLikeSyncRecord,
+  PlaylistVisibility,
   SavedPlaylist,
 } from '../storage/stores';
 import { NoteEditorTarget } from './NoteEditorModal';
@@ -86,9 +102,18 @@ interface LibraryViewProps {
   onSelectPlaylist: (playlistId: string) => void;
   onVisitArtist: (artistName: string, albumName?: string | null) => void;
   onClearArtistSelection: () => void;
-  onPlayTrack: (track: Track) => void;
+  onPlayTrack: (track: Track, contextList?: Track[]) => void;
   onPlayAll: (tracks: Track[]) => void;
   onDeletePlaylist: (playlistId: string) => void;
+  onCreatePlaylistTab: (name: string) => SavedPlaylist;
+  onRenamePlaylistTab: (playlistId: string, name: string) => void;
+  onAddTrackToPlaylist: (playlistId: string, track: Track, options?: { triggerAi?: boolean }) => void;
+  onRemoveTrackFromPlaylist: (playlistId: string, trackId: string) => void;
+  onUsePlaylistAsQueue: (playlist: SavedPlaylist) => void;
+  onTogglePlaylistVisibility?: (playlistId: string, visibility: PlaylistVisibility) => void;
+  checkedSourcesCount: number;
+  activeQueuePlaylistId?: string | null;
+  aiMatchingTrackId?: string | null;
   onToggleFavorite: (track: Track) => void;
   onOpenAddToMenu: (track: Track, rect: DOMRect) => void;
   onOpenNoteEditor: (target: NoteEditorTarget) => void;
@@ -103,8 +128,11 @@ interface LibraryViewProps {
   forcedSubtab?: LibrarySubtab;
   activeAccountName?: string | null;
   repeatMode?: RepeatMode;
+  loopCount?: number;
+  loopsRemaining?: number | null;
   inActiveJam?: boolean;
   onSetRepeatMode?: (mode: RepeatMode) => void;
+  onSetLoopCount?: (count: number) => void;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -226,6 +254,15 @@ export function LibraryView({
   onPlayTrack,
   onPlayAll,
   onDeletePlaylist,
+  onCreatePlaylistTab,
+  onRenamePlaylistTab,
+  onAddTrackToPlaylist,
+  onRemoveTrackFromPlaylist,
+  onUsePlaylistAsQueue,
+  onTogglePlaylistVisibility,
+  checkedSourcesCount,
+  activeQueuePlaylistId = null,
+  aiMatchingTrackId = null,
   onToggleFavorite,
   onOpenAddToMenu,
   onOpenNoteEditor,
@@ -240,10 +277,21 @@ export function LibraryView({
   forcedSubtab,
   activeAccountName,
   repeatMode = 'all',
+  loopCount = 0,
+  loopsRemaining = null,
   inActiveJam = false,
   onSetRepeatMode,
+  onSetLoopCount,
 }: LibraryViewProps) {
-  const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'all');
+  const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
+  const [selectedPlaylistTabId, setSelectedPlaylistTabId] = useState<string>(
+    () => allPlaylists[0]?.id ?? 'favorites'
+  );
+  const [creatingTab, setCreatingTab] = useState(false);
+  const [newTabName, setNewTabName] = useState('');
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [renameTabDraft, setRenameTabDraft] = useState('');
+  const [dragOverPlaylistId, setDragOverPlaylistId] = useState<string | null>(null);
   const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
   const [noteFilter, setNoteFilter] = useState<'all' | 'track' | 'album' | 'artist'>('all');
   const [dateSort, setDateSort] = useState<DateSortMode>('added-desc');
@@ -262,6 +310,13 @@ export function LibraryView({
       setSubtab(forcedSubtab);
     }
   }, [forcedSubtab]);
+
+  // Keep selected playlist tab valid if a playlist is deleted or added
+  useEffect(() => {
+    if (allPlaylists.length > 0 && !allPlaylists.some((p) => p.id === selectedPlaylistTabId)) {
+      setSelectedPlaylistTabId(allPlaylists[0].id);
+    }
+  }, [allPlaylists, selectedPlaylistTabId]);
 
   useEffect(() => {
     setVisibleCount(200);
@@ -553,10 +608,10 @@ export function LibraryView({
   };
 
   const subtabs: Array<{ id: LibrarySubtab; label: string; count?: number }> = [
+    { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
     { id: 'all', label: 'All', count: tracks.length },
     { id: 'artists', label: 'Artists', count: artistEntries.length },
     { id: 'albums', label: 'Albums', count: allAlbums.length },
-    { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
     { id: 'music', label: 'Music', count: Math.max(0, tracks.length - videoCount - imageCount) },
     { id: 'video', label: 'Video', count: videoCount },
     { id: 'images', label: 'Images', count: imageCount },
@@ -565,6 +620,67 @@ export function LibraryView({
     { id: 'untitled', label: 'Untitled / Various', count: untitledVariousCount },
     { id: 'notes', label: 'Notes', count: totalNotesCount },
   ];
+
+  const activeTabPlaylist =
+    allPlaylists.find((p) => p.id === selectedPlaylistTabId) ?? allPlaylists[0] ?? null;
+
+  const playableCatalogTracks = useMemo(
+    () => tracks.filter((t) => !isImageTrack(t)),
+    [tracks]
+  );
+
+  const handleTrackDragStart = (
+    e: React.DragEvent,
+    track: Track,
+    source: 'library' | 'playlist'
+  ) => {
+    setActiveDraggedTrack(track, source);
+    const payload = serializeDraggedTrack({ trackId: track.id, source });
+    try {
+      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+      e.dataTransfer.setData('text/plain', payload);
+      e.dataTransfer.effectAllowed = 'copyMove';
+    } catch {
+      // Some WebViews restrict setData; activeDraggedTrack handles drop reliably
+    }
+  };
+
+  const handleTrackDragEnd = () => {
+    clearActiveDraggedTrack();
+    setDragOverPlaylistId(null);
+  };
+
+  const handleDropOntoPlaylist = (e: React.DragEvent, targetPlaylistId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOverPlaylistId(null);
+    const parsed = parseDraggedTrack(e.dataTransfer);
+    const active = getActiveDraggedTrack();
+    clearActiveDraggedTrack();
+    const targetId = parsed?.trackId ?? active?.track.id;
+    if (!targetId) return;
+    const found =
+      active?.track ??
+      catalogPool.find((t) => t.id === targetId) ??
+      allPlaylists.flatMap((p) => p.tracks).find((t) => t.id === targetId);
+    if (!found) return;
+    onAddTrackToPlaylist(targetPlaylistId, found, { triggerAi: true });
+  };
+
+  const handleConfirmCreateTab = () => {
+    const created = onCreatePlaylistTab(newTabName);
+    setSelectedPlaylistTabId(created.id);
+    setNewTabName('');
+    setCreatingTab(false);
+  };
+
+  const handleConfirmRenameTab = (playlistId: string) => {
+    if (renameTabDraft.trim()) {
+      onRenamePlaylistTab(playlistId, renameTabDraft.trim());
+    }
+    setRenamingTabId(null);
+    setRenameTabDraft('');
+  };
 
   const showArtistGrid = subtab === 'artists' && !selectedArtist && !activePlaylist;
   const showAlbumGrid = subtab === 'albums' && !selectedArtist && !activePlaylist;
@@ -832,6 +948,33 @@ export function LibraryView({
                       {label}
                     </button>
                   ))}
+                  {repeatMode !== 'off' && onSetLoopCount && (
+                    <label
+                      className="inline-flex items-center gap-1 pl-1.5 pr-1.5 ml-0.5 border-l border-white/10 text-[11px] text-[#9CA3AF]"
+                      title="Loop times (0 = infinite)"
+                    >
+                      <span className="font-mono text-[10px] text-[#6B7280]">×</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={999}
+                        value={loopCount}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          onSetLoopCount(Number.isFinite(raw) ? Math.max(0, Math.min(999, Math.floor(raw))) : 0);
+                        }}
+                        className="w-11 bg-[#0B0C0E] border border-white/15 rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none focus:border-[#E08E45]"
+                        aria-label="Loop times (0 for infinite)"
+                      />
+                      <span className="font-mono text-[10px] text-[#E08E45] whitespace-nowrap">
+                        {loopCount === 0
+                          ? '∞'
+                          : loopsRemaining !== null
+                            ? `${loopsRemaining} left`
+                            : `${loopCount}×`}
+                      </span>
+                    </label>
+                  )}
                 </div>
               ) : (
                 <span className="text-[11px] text-[#6B7280] whitespace-nowrap">
@@ -1524,55 +1667,462 @@ export function LibraryView({
             )}
           </div>
         ) : showPlaylistGrid ? (
-          <div className="px-7 py-6 space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {allPlaylists.map((pl) => {
-                const sources = Array.from(new Set(pl.tracks.map((t) => t.sourceName))).slice(0, 3);
-                return (
-                  <div
-                    key={pl.id}
-                    className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-4 hover:border-white/20 transition-colors"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2.5">
-                        <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
-                        <h3 className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
-                          {pl.name}
-                        </h3>
-                      </div>
-                      <div className="text-xs font-mono tabular-nums text-[#6B7280] mt-1">
-                        {pl.tracks.length} {pl.tracks.length === 1 ? 'track' : 'tracks'}
-                        {pl.builtIn ? ' · Built-in' : ''}
-                      </div>
-                      {sources.length > 0 && (
-                        <div className="text-[11px] text-[#9CA3AF] mt-1 truncate">
-                          Sources: {sources.join(' · ')}
+          <div className="px-7 py-5 space-y-6">
+            {/* Multi-Tab Playlist Strip with '+' Button (New playlists always start empty) */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.07] pb-3">
+                {allPlaylists.map((pl) => {
+                  const isTabActive = activeTabPlaylist?.id === pl.id;
+                  const isDragTarget = dragOverPlaylistId === pl.id;
+                  const isQueueBound = activeQueuePlaylistId === pl.id;
+                  const isRenaming = renamingTabId === pl.id;
+
+                  return (
+                    <div
+                      key={pl.id}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
+                      }}
+                      onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
+                        isDragTarget
+                          ? 'bg-[#E08E45]/20 border-[#E08E45] text-[#F3F4F6]'
+                          : isTabActive
+                            ? 'bg-[#1D212B] border-[#E08E45]/60 text-[#F3F4F6] font-medium'
+                            : 'bg-[#111318] border-white/[0.07] text-[#9CA3AF] hover:text-[#F3F4F6] hover:border-white/15'
+                      }`}
+                    >
+                      {isRenaming ? (
+                        <div className="inline-flex items-center gap-1">
+                          <input
+                            type="text"
+                            autoFocus
+                            value={renameTabDraft}
+                            onChange={(e) => setRenameTabDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleConfirmRenameTab(pl.id);
+                              if (e.key === 'Escape') setRenamingTabId(null);
+                            }}
+                            onBlur={() => handleConfirmRenameTab(pl.id)}
+                            className="w-28 bg-[#0B0C0E] border border-[#E08E45] rounded px-1.5 py-0.5 text-xs text-[#F3F4F6] focus:outline-none"
+                          />
                         </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPlaylistTabId(pl.id)}
+                          onDoubleClick={() => {
+                            if (!pl.builtIn) {
+                              setRenamingTabId(pl.id);
+                              setRenameTabDraft(pl.name);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 min-w-0"
+                          title={pl.builtIn ? pl.name : 'Click to view · Double-click to rename · Drop tracks to add'}
+                        >
+                          {pl.builtIn ? (
+                            <Heart className="w-3 h-3 text-[#E08E45] shrink-0" />
+                          ) : (
+                            <ListMusic className="w-3 h-3 text-[#E08E45]/80 shrink-0" />
+                          )}
+                          <span className="truncate max-w-[140px]">{pl.name}</span>
+                          <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+                            {pl.tracks.length}
+                          </span>
+                          {pl.visibility === 'public' ? (
+                            <Globe
+                              className="w-3 h-3 text-emerald-400 shrink-0"
+                              aria-label="Public on Proxy Vine"
+                            />
+                          ) : (
+                            <Lock
+                              className="w-2.5 h-2.5 text-[#6B7280] shrink-0"
+                              aria-label="Private list"
+                            />
+                          )}
+                          {isQueueBound && (
+                            <span className="text-[10px] font-mono text-[#E08E45]">· Queue</span>
+                          )}
+                        </button>
+                      )}
+
+                      {!pl.builtIn && isTabActive && !isRenaming && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingTabId(pl.id);
+                              setRenameTabDraft(pl.name);
+                            }}
+                            className="p-0.5 text-[#6B7280] hover:text-[#F3F4F6]"
+                            title="Rename playlist tab"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeletePlaylist(pl.id)}
+                            className="p-0.5 text-[#6B7280] hover:text-red-400"
+                            title="Delete playlist tab"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* '+' Add Playlist Tab Control (name optional, always creates an empty playlist) */}
+                {creatingTab ? (
+                  <div className="inline-flex items-center gap-1.5 bg-[#12151C] border border-[#E08E45]/60 rounded-lg px-2 py-1">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={newTabName}
+                      onChange={(e) => setNewTabName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleConfirmCreateTab();
+                        if (e.key === 'Escape') {
+                          setCreatingTab(false);
+                          setNewTabName('');
+                        }
+                      }}
+                      placeholder="Name tab (optional)…"
+                      className="w-36 bg-transparent text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleConfirmCreateTab}
+                      className="px-2 py-0.5 rounded bg-[#E08E45] text-[#0B0C0E] text-[11px] font-semibold hover:bg-[#EB9F59]"
+                    >
+                      Create
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatingTab(false);
+                        setNewTabName('');
+                      }}
+                      className="p-0.5 text-[#6B7280] hover:text-[#F3F4F6]"
+                      aria-label="Cancel new playlist tab"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setCreatingTab(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-white/15 text-xs text-[#E08E45] hover:border-[#E08E45]/60 hover:bg-[#E08E45]/10 transition-colors"
+                    title="Add a new empty playlist tab (name optional)"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>New Tab</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Active Playlist Tab Panel (Dropzone + Tracks + Queue Setting Action) */}
+              {activeTabPlaylist && (
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverPlaylistId !== activeTabPlaylist.id) {
+                      setDragOverPlaylistId(activeTabPlaylist.id);
+                    }
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverPlaylistId === activeTabPlaylist.id) {
+                      setDragOverPlaylistId(null);
+                    }
+                  }}
+                  onDrop={(e) => handleDropOntoPlaylist(e, activeTabPlaylist.id)}
+                  className={`rounded-xl border transition-colors ${
+                    dragOverPlaylistId === activeTabPlaylist.id
+                      ? 'bg-[#E08E45]/[0.08] border-[#E08E45]'
+                      : 'bg-[#111318] border-white/[0.08]'
+                  }`}
+                >
+                  <div className="px-5 py-3.5 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h2 className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
+                          {activeTabPlaylist.name}
+                        </h2>
+                        <span className="text-xs font-mono tabular-nums text-[#6B7280]">
+                          {activeTabPlaylist.tracks.length}{' '}
+                          {activeTabPlaylist.tracks.length === 1 ? 'track' : 'tracks'}
+                        </span>
+                        {aiMatchingTrackId && (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[#E08E45]">
+                            <Sparkles className="w-3 h-3 animate-pulse" />
+                            <span>Finding similar songs for queue…</span>
+                          </span>
+                        )}
+                      </div>
+                      {activeTabPlaylist.vibeNote && activeTabPlaylist.tracks.length >= 2 && (
+                        <p className="text-xs text-[#E08E45]/90 mt-0.5 truncate">
+                          {activeTabPlaylist.vibeNote.personality}: &ldquo;{activeTabPlaylist.vibeNote.comment}&rdquo;
+                        </p>
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
-                      <button
-                        type="button"
-                        onClick={() => onSelectPlaylist(pl.id)}
-                        className="text-xs text-[#D1D5DB] hover:text-white transition-colors"
-                      >
-                        Open Playlist
-                      </button>
-                      {pl.tracks.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {onTogglePlaylistVisibility && (
                         <button
                           type="button"
-                          onClick={() => onPlayAll(pl.tracks)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                          onClick={() =>
+                            onTogglePlaylistVisibility(
+                              activeTabPlaylist.id,
+                              activeTabPlaylist.visibility === 'public' ? 'private' : 'public'
+                            )
+                          }
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                            activeTabPlaylist.visibility === 'public'
+                              ? 'bg-emerald-500/12 border-emerald-400/45 text-emerald-300 hover:bg-emerald-500/20'
+                              : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white hover:border-white/20'
+                          }`}
+                          title={
+                            activeTabPlaylist.visibility === 'public'
+                              ? 'Public — visible on the Proxy Vine. Click to make Private.'
+                              : 'Private — only visible to you. Click to publish on the Proxy Vine.'
+                          }
                         >
-                          <Play className="w-3 h-3 fill-current" />
-                          <span>Play</span>
+                          {activeTabPlaylist.visibility === 'public' ? (
+                            <>
+                              <Globe className="w-3.5 h-3.5" />
+                              <span>Public · Proxy Vine</span>
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="w-3.5 h-3.5" />
+                              <span>Private</span>
+                            </>
+                          )}
                         </button>
+                      )}
+                      {activeTabPlaylist.tracks.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onUsePlaylistAsQueue(activeTabPlaylist)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                              activeQueuePlaylistId === activeTabPlaylist.id
+                                ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#E08E45]'
+                                : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-white hover:border-white/20'
+                            }`}
+                          >
+                            {activeQueuePlaylistId === activeTabPlaylist.id
+                              ? 'Active Queue Setting'
+                              : 'Use as Queue'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUsePlaylistAsQueue(activeTabPlaylist);
+                              onPlayAll(activeTabPlaylist.tracks);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Play Mix</span>
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
-                );
-              })}
+
+                  {activeTabPlaylist.tracks.length === 0 ? (
+                    <div className="px-6 py-8 text-center space-y-2">
+                      {checkedSourcesCount === 0 || playableCatalogTracks.length === 0 ? (
+                        <div className="inline-flex flex-col items-center gap-2 max-w-md mx-auto">
+                          <AlertCircle className="w-5 h-5 text-[#E08E45]" />
+                          <p className="text-xs font-medium text-[#F3F4F6]">
+                            No sources have been checked or connected yet
+                          </p>
+                          <p className="text-xs text-[#9CA3AF]">
+                            Tick a source in the sidebar or connect a streaming/local source in the Sources tab to load tracks into this playlist.
+                          </p>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="text-xs font-medium text-[#D1D5DB]">
+                            {activeTabPlaylist.name} is empty
+                          </p>
+                          <p className="text-xs text-[#6B7280] max-w-md mx-auto">
+                            Drag any greyed-out track below (or from the small queue / playing bar) into this tab. Dragging a song makes this list your queue setting and lets AI sprinkle similar tracks randomly into the queue.
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/[0.04]">
+                      {activeTabPlaylist.tracks.map((track, idx) => {
+                        const isCurrent = currentTrack?.id === track.id;
+                        const origin = getTrackOriginLabel(track);
+                        return (
+                          <div
+                            key={`${activeTabPlaylist.id}-${track.id}-${idx}`}
+                            draggable
+                            onDragStart={(e) => handleTrackDragStart(e, track, 'playlist')}
+                            onDragEnd={handleTrackDragEnd}
+                            onDoubleClick={() => onPlayTrack(track, activeTabPlaylist.tracks)}
+                            className={`px-5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+                              isCurrent ? 'bg-[#E08E45]/[0.1]' : 'hover:bg-white/[0.03]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <GripVertical className="w-3.5 h-3.5 text-[#4B5563] cursor-grab shrink-0" />
+                              <button
+                                type="button"
+                                onClick={() => onPlayTrack(track, activeTabPlaylist.tracks)}
+                                className="w-6 h-6 rounded flex items-center justify-center text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/10 shrink-0"
+                                aria-label={`Play ${track.title}`}
+                              >
+                                {isCurrent && isPlaying ? (
+                                  <Volume2 className="w-3.5 h-3.5 text-[#E08E45]" />
+                                ) : (
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                )}
+                              </button>
+                              <div className="min-w-0">
+                                <div
+                                  className={`text-xs font-medium truncate ${
+                                    isCurrent ? 'text-[#E08E45]' : 'text-[#F3F4F6]'
+                                  }`}
+                                >
+                                  {track.title}
+                                </div>
+                                <div className="text-[11px] text-[#9CA3AF] truncate">
+                                  {track.artist} · {origin.primary} · {track.sourceName}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
+                                {formatDuration(track.durationSec, track.isLiveStream)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveTrackFromPlaylist(activeTabPlaylist.id, track.id)}
+                                className="p-1 rounded text-[#6B7280] hover:text-red-400 hover:bg-white/[0.06]"
+                                title={`Remove from ${activeTabPlaylist.name}`}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Greyed-Out Library Tracks Section (Drag into playlist tab to add + AI mix) */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-display font-semibold text-[#6B7280] uppercase tracking-wider">
+                    Library Tracks
+                  </h3>
+                  <span className="text-[11px] font-mono tabular-nums text-[#4B5563]">
+                    {playableCatalogTracks.length} available · drag to {activeTabPlaylist?.name ?? 'playlist'}
+                  </span>
+                </div>
+              </div>
+
+              {checkedSourcesCount === 0 || playableCatalogTracks.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-white/[0.08] px-5 py-6 text-center text-xs text-[#6B7280]">
+                  No sources have been checked or connected yet — enable a checked source in the sidebar or import local media to see tracks here.
+                </div>
+              ) : (
+                <div className="rounded-xl border border-white/[0.06] bg-[#0D0F14] divide-y divide-white/[0.04] overflow-hidden">
+                  {playableCatalogTracks.slice(0, 120).map((track, idx) => {
+                    const inActiveTab = Boolean(
+                      activeTabPlaylist?.tracks.some((t) => t.id === track.id)
+                    );
+                    const origin = getTrackOriginLabel(track);
+                    return (
+                      <div
+                        key={`grey-${track.id}-${idx}`}
+                        draggable
+                        onDragStart={(e) => handleTrackDragStart(e, track, 'library')}
+                        onDragEnd={handleTrackDragEnd}
+                        onDoubleClick={() => onPlayTrack(track, playableCatalogTracks)}
+                        className={`px-4 py-2 flex items-center justify-between gap-3 transition-opacity ${
+                          inActiveTab
+                            ? 'opacity-35 hover:opacity-70'
+                            : 'opacity-50 hover:opacity-95'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <GripVertical className="w-3.5 h-3.5 text-[#4B5563] cursor-grab shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => onPlayTrack(track, playableCatalogTracks)}
+                            className="w-6 h-6 rounded flex items-center justify-center text-[#6B7280] hover:text-[#F3F4F6] shrink-0"
+                            aria-label={`Play ${track.title}`}
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                          </button>
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-[#9CA3AF] truncate">
+                              {track.title}
+                            </div>
+                            <div className="text-[11px] text-[#6B7280] truncate">
+                              {track.artist} · {origin.primary} · {track.sourceName}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <span className="font-mono text-[11px] tabular-nums text-[#4B5563]">
+                            {formatDuration(track.durationSec, track.isLiveStream)}
+                          </span>
+                          {activeTabPlaylist && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onAddTrackToPlaylist(activeTabPlaylist.id, track, { triggerAi: false })
+                              }
+                              disabled={inActiveTab}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors ${
+                                inActiveTab
+                                  ? 'text-[#6B7280] cursor-default'
+                                  : 'text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06]'
+                              }`}
+                              title={
+                                inActiveTab
+                                  ? `Already in ${activeTabPlaylist.name}`
+                                  : `Add to ${activeTabPlaylist.name}`
+                              }
+                            >
+                              {inActiveTab ? (
+                                <>
+                                  <Check className="w-3 h-3" />
+                                  <span>In tab</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ListPlus className="w-3 h-3" />
+                                  <span>Add</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         ) : showImagesGrid ? (
@@ -1670,6 +2220,8 @@ export function LibraryView({
                                 sourceName: img.sourceName,
                                 sourceUrl: img.sourceUrl || img.streamHint,
                                 artworkUrl: img.artworkUrl,
+                                requiresLiveStream: img.sourceId === 'local',
+                                localTrackId: img.sourceId === 'local' ? img.id : '',
                               })
                             }
                             className="p-1 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10"
@@ -1879,43 +2431,72 @@ export function LibraryView({
                 const origin = getTrackOriginLabel(track);
                 const trackNote = notesMap[makeTrackNoteKey(track.id)];
                 const syncRec = nativeLikeSyncMap[track.id];
-                const openOrPlay = () => (image ? onOpenImage(track) : onPlayTrack(track));
+                const openOrPlay = () =>
+                  image ? onOpenImage(track) : onPlayTrack(track, filteredTracks);
                 return (
                   <tr
                     key={`${track.id}-${idx}`}
+                    draggable={!image}
+                    onDragStart={(e) => {
+                      if (!image) handleTrackDragStart(e, track, 'library');
+                    }}
+                    onDragEnd={handleTrackDragEnd}
                     onDoubleClick={openOrPlay}
                     className={`group transition-colors ${
-                      isCurrent ? 'bg-[#E08E45]/[0.09]' : 'hover:bg-white/[0.03]'
-                    }`}
+                      !image ? 'cursor-grab active:cursor-grabbing' : ''
+                    } ${isCurrent ? 'bg-[#E08E45]/[0.09]' : 'hover:bg-white/[0.03]'}`}
                   >
-                    <td className="py-2.5 pl-7 pr-2 font-mono text-xs tabular-nums text-[#6B7280]">
-                      <button
-                        type="button"
-                        onClick={openOrPlay}
-                        className="w-7 h-7 rounded flex items-center justify-center hover:bg-white/10 transition-colors"
-                        aria-label={image ? `View ${track.title}` : `Play ${track.title}`}
-                      >
-                        {isCurrent && isPlaying ? (
-                          <Volume2 className="w-3.5 h-3.5 text-[#E08E45]" />
-                        ) : image ? (
-                          <ImageIcon className="w-3.5 h-3.5 text-[#9CA3AF] group-hover:text-[#E08E45]" />
+                    <td className="py-2.5 pl-5 pr-2 font-mono text-xs tabular-nums text-[#6B7280]">
+                      <div className="flex items-center gap-1">
+                        {!image ? (
+                          <span
+                            draggable
+                            onDragStart={(e) => handleTrackDragStart(e, track, 'library')}
+                            onDragEnd={handleTrackDragEnd}
+                            className="p-0.5 text-[#4B5563] group-hover:text-[#9CA3AF] cursor-grab"
+                            title="Drag anywhere in window to add to queue & mix similar songs"
+                          >
+                            <GripVertical className="w-3.5 h-3.5" />
+                          </span>
                         ) : (
-                          <>
-                            <span className="group-hover:hidden">{idx + 1}</span>
-                            <Play className="w-3.5 h-3.5 hidden group-hover:block text-[#F3F4F6] fill-current" />
-                          </>
+                          <span className="w-4 shrink-0" />
                         )}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={openOrPlay}
+                          className="w-7 h-7 rounded flex items-center justify-center hover:bg-white/10 transition-colors"
+                          aria-label={image ? `View ${track.title}` : `Play ${track.title}`}
+                        >
+                          {isCurrent && isPlaying ? (
+                            <Volume2 className="w-3.5 h-3.5 text-[#E08E45]" />
+                          ) : image ? (
+                            <ImageIcon className="w-3.5 h-3.5 text-[#9CA3AF] group-hover:text-[#E08E45]" />
+                          ) : (
+                            <>
+                              <span className="group-hover:hidden">{idx + 1}</span>
+                              <Play className="w-3.5 h-3.5 hidden group-hover:block text-[#F3F4F6] fill-current" />
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </td>
 
                     <td className="py-2.5 px-3 max-w-[300px]">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-9 h-9 rounded bg-[#181B22] border border-white/[0.07] overflow-hidden shrink-0 flex items-center justify-center">
+                      <div
+                        draggable={!image}
+                        onDragStart={(e) => {
+                          if (!image) handleTrackDragStart(e, track, 'library');
+                        }}
+                        onDragEnd={handleTrackDragEnd}
+                        className="flex items-center gap-3 min-w-0 select-none"
+                      >
+                        <div className="w-9 h-9 rounded bg-[#181B22] border border-white/[0.07] overflow-hidden shrink-0 flex items-center justify-center pointer-events-none">
                           {track.artworkUrl || resolvedImageUrls[track.id] || artistPic ? (
                             <img
                               src={track.artworkUrl || resolvedImageUrls[track.id] || artistPic}
                               alt={track.album}
                               referrerPolicy="no-referrer"
+                              draggable={false}
                               className="w-full h-full object-cover"
                             />
                           ) : image ? (
@@ -1926,10 +2507,18 @@ export function LibraryView({
                             <Music2 className="w-4 h-4 text-[#4B5563]" />
                           )}
                         </div>
-                        <button
-                          type="button"
+                        <div
+                          role="button"
+                          tabIndex={0}
                           onClick={openOrPlay}
-                          className="text-left min-w-0"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              openOrPlay();
+                            }
+                          }}
+                          className="text-left min-w-0 flex-1 cursor-pointer"
+                          title={!image ? 'Click to play · Drag anywhere in window to mix similar songs' : `View ${track.title}`}
                         >
                           <div
                             className={`text-sm font-medium truncate ${
@@ -1948,7 +2537,7 @@ export function LibraryView({
                                 ? ' · Numbered'
                                 : ''}
                           </div>
-                        </button>
+                        </div>
                       </div>
                     </td>
 
@@ -2042,6 +2631,8 @@ export function LibraryView({
                               youtubeVideoId: track.youtubeVideoId,
                               youtubePlaylistId: track.youtubePlaylistId,
                               matchKey: track.matchKey,
+                              requiresLiveStream: track.sourceId === 'local',
+                              localTrackId: track.sourceId === 'local' ? track.id : '',
                             })
                           }
                           className="p-1.5 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"

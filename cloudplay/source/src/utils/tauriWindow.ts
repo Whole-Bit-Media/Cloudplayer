@@ -9,6 +9,39 @@ export function isRunningInTauri(): boolean {
 }
 
 /**
+ * Opens an external http(s) URL in the user's default system browser when
+ * running inside the Tauri Windows/macOS/Linux desktop app, or via a safe
+ * anchor click in standard web browsers (never blocked by WebView2 popups).
+ */
+export async function openExternalUrl(url: string): Promise<boolean> {
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (typeof window === 'undefined') return false;
+
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === 'function') {
+    try {
+      await internals.invoke('open_external_url', { url });
+      return true;
+    } catch {
+      // Fall through to anchor fallback below if running an older desktop binary
+    }
+  }
+
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Applies real OS-level Chameleon transparent window behavior when running inside
  * the Tauri 2.0 desktop build:
  * - transparent frameless surface so desktop/other apps shine through

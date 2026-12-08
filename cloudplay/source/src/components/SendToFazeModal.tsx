@@ -5,12 +5,16 @@ import {
   Image as ImageIcon,
   ListMusic,
   Music2,
+  Radio,
   Send,
   User,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   FazeShareTarget,
+  isProfileOnline,
   normalizeFazeHandle,
   PublicProfileDoc,
 } from '../social/types';
@@ -76,7 +80,9 @@ export function SendToFazeModal({
   const normalizedInput = normalizeFazeHandle(handleInput);
 
   const matchingProfiles = useMemo(() => {
-    const others = publicProfiles.filter((p) => p.uid !== myUid);
+    const others = publicProfiles
+      .filter((p) => p.uid !== myUid)
+      .sort((a, b) => Number(isProfileOnline(b)) - Number(isProfileOnline(a)));
     if (!normalizedInput) return others.slice(0, 8);
     return others
       .filter((p) => {
@@ -94,6 +100,8 @@ export function SendToFazeModal({
   const matchedRecipient = publicProfiles.find(
     (p) => normalizeFazeHandle(p.fazeHandle || p.displayName) === normalizedInput
   );
+  const recipientIsOnline = isProfileOnline(matchedRecipient);
+  const isLocalLiveItem = Boolean(target.requiresLiveStream);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,6 +168,7 @@ export function SendToFazeModal({
               <div className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45]">
                 {itemTypeLabel(target.itemType)}
                 {target.sourceName ? ` · ${target.sourceName}` : ''}
+                {isLocalLiveItem ? ' · Live Peer Stream' : ''}
               </div>
               <div className="text-sm font-medium text-[#F3F4F6] truncate">{target.title}</div>
               {(target.artist || target.album) && (
@@ -172,7 +181,7 @@ export function SendToFazeModal({
 
           {!myUid && (
             <div className="rounded-lg bg-[#1A1410] border border-[#E08E45]/35 p-3 text-xs text-[#F5CFA0] flex items-center justify-between gap-3">
-              <span>Sign in with Google to deliver live to another FAZE user&apos;s inbox.</span>
+              <span>Sign in with Google to alert another FAZE user &amp; stream live when both online.</span>
               <button
                 type="button"
                 onClick={() => void onSignInRequest()}
@@ -199,30 +208,94 @@ export function SendToFazeModal({
                 className="flex-1 bg-transparent text-sm text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none font-mono"
               />
             </div>
-            <div className="text-[11px] text-[#6B7280]">
-              Your FAZE handle: <span className="font-mono text-[#D1D5DB]">@{myHandle || 'sign-in-to-claim'}</span>
+            <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
+              <span>
+                Your FAZE handle:{' '}
+                <span className="font-mono text-[#D1D5DB]">@{myHandle || 'sign-in-to-claim'}</span>
+              </span>
+              {normalizedInput && (
+                <span
+                  className={`inline-flex items-center gap-1 font-medium ${
+                    recipientIsOnline ? 'text-emerald-400' : 'text-[#9CA3AF]'
+                  }`}
+                >
+                  {recipientIsOnline ? (
+                    <>
+                      <Wifi className="w-3 h-3" />
+                      <span>Online now</span>
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="w-3 h-3" />
+                      <span>Offline (queues alert)</span>
+                    </>
+                  )}
+                </span>
+              )}
             </div>
           </div>
 
-          {/* Quick-pick known FAZE users */}
+          {/* Both-Online Streaming & Notification Explanation */}
+          <div
+            className={`rounded-lg border px-3 py-2.5 text-[11px] leading-relaxed flex items-start gap-2 ${
+              recipientIsOnline
+                ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-200'
+                : 'bg-[#141822] border-white/[0.08] text-[#9CA3AF]'
+            }`}
+          >
+            <Radio
+              className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                recipientIsOnline ? 'text-emerald-400' : 'text-[#E08E45]'
+              }`}
+            />
+            <span>
+              {isLocalLiveItem ? (
+                recipientIsOnline ? (
+                  <>
+                    <strong className="text-emerald-300">Both online!</strong> Sending alerts{' '}
+                    <span className="font-mono">@{normalizedInput}</span> right now that you&apos;re online and ready to stream this local file directly.
+                  </>
+                ) : (
+                  <>
+                    This is a <strong className="text-[#F3F4F6]">local device file</strong> — both users must be online to stream it. We&apos;ll notify{' '}
+                    <span className="font-mono">@{normalizedInput || 'them'}</span> and alert both of you the moment you&apos;re online together.
+                  </>
+                )
+              ) : (
+                <>
+                  Sends an instant real-time notification to{' '}
+                  <span className="font-mono">@{normalizedInput || 'recipient'}</span> and shows your live online status.
+                </>
+              )}
+            </span>
+          </div>
+
+          {/* Quick-pick known FAZE users with Live Online Dots */}
           {matchingProfiles.length > 0 && (
             <div className="space-y-1.5">
-              <div className="text-[11px] text-[#9CA3AF]">Active FAZE Users</div>
+              <div className="text-[11px] text-[#9CA3AF]">FAZE Users (Live Presence)</div>
               <div className="flex flex-wrap gap-1.5">
                 {matchingProfiles.map((p) => {
                   const h = normalizeFazeHandle(p.fazeHandle || p.displayName);
+                  const online = isProfileOnline(p);
                   return (
                     <button
                       key={p.uid}
                       type="button"
                       onClick={() => setHandleInput(h)}
-                      className={`px-2.5 py-1 rounded-md text-xs border transition-colors ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs border transition-colors ${
                         normalizedInput === h
                           ? 'bg-[#E08E45]/20 border-[#E08E45] text-[#F3F4F6]'
                           : 'bg-[#171A21] border-white/[0.08] text-[#D1D5DB] hover:border-white/25'
                       }`}
                     >
-                      <span className="font-mono text-[#E08E45]">@{h}</span>{' '}
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          online ? 'bg-emerald-400' : 'bg-[#4B5563]'
+                        }`}
+                        title={online ? 'Online & ready to stream' : 'Offline'}
+                      />
+                      <span className="font-mono text-[#E08E45]">@{h}</span>
                       <span className="text-[#9CA3AF]">({p.displayName})</span>
                     </button>
                   );
@@ -266,7 +339,13 @@ export function SendToFazeModal({
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40"
             >
               <Send className="w-3.5 h-3.5" />
-              <span>{sending ? 'Sending…' : `Send to @${normalizedInput || 'user'}`}</span>
+              <span>
+                {sending
+                  ? 'Sending…'
+                  : isLocalLiveItem && !recipientIsOnline
+                    ? `Notify @${normalizedInput || 'user'} When Online`
+                    : `Alert & Send to @${normalizedInput || 'user'}`}
+              </span>
             </button>
           </div>
         </form>

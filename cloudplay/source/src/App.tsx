@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
+  Bell,
+  BellRing,
   Check,
   CheckCircle2,
   Clock,
@@ -11,21 +13,26 @@ import {
   FilePlus,
   FolderPlus,
   GripHorizontal,
+  GripVertical,
   Headphones,
   Heart,
   HelpCircle,
   Layers,
   ListMusic,
+  ListPlus,
   MoreHorizontal,
   Pause,
   Play,
   Plus,
+  Radio,
+  RefreshCw,
   Repeat,
   Repeat1,
   Send,
   Settings,
   SkipBack,
   SkipForward,
+  Sparkles,
   StickyNote,
   Tv2,
   Upload,
@@ -44,6 +51,7 @@ import { JamsAndSocialView } from './components/JamsAndSocialView';
 import { getTrackOriginLabel, LibraryView } from './components/LibraryView';
 import { MediaViewerDock } from './components/MediaViewerDock';
 import { NoteEditorModal, NoteEditorTarget } from './components/NoteEditorModal';
+import { ActiveTransferState, NotificationsDrawer } from './components/NotificationsDrawer';
 import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
@@ -72,12 +80,33 @@ import {
   signOutUser,
 } from './social/firebase';
 import {
+  acceptReceiverLiveStream,
+  LiveStreamController,
+  playNotificationChime,
+  sendDesktopAlert,
+  startSenderLiveStream,
+} from './social/p2pStream';
+import {
+  clearActiveDraggedTrack,
+  getActiveDraggedTrack,
+  isTrackDragEvent,
+  parseDraggedTrack,
+  PlaylistVibeNote,
+  requestPlaylistVibeNote,
+  requestSimilarTracksFromAi,
+  serializeDraggedTrack,
+  setActiveDraggedTrack,
+  TRACK_DRAG_MIME,
+} from './social/playlistAi';
+import {
   deleteFazeShare,
   ensurePublicProfile,
+  heartbeatPresence,
   loadLocalFazeShares,
   loadLocalFurniture,
   loadLocalSocialSettings,
   loadRehearsalJournal,
+  publishVinePlaylist,
   saveLocalFurniture,
   saveLocalSocialSettings,
   saveRehearsalJournal,
@@ -87,8 +116,11 @@ import {
   subscribeJamQueue,
   subscribePublicJams,
   subscribePublicProfiles,
+  subscribeVinePlaylists,
   subscribeWormsPool,
   syncUserSettingsToCloud,
+  unpublishVinePlaylist,
+  updateFazeShare,
   updateJamActiveTrack,
   updatePublicProfile,
 } from './social/socialService';
@@ -97,6 +129,7 @@ import {
   encodeFurnitureItem,
   FazeShareDoc,
   FazeShareTarget,
+  isProfileOnline,
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
@@ -106,6 +139,7 @@ import {
   RehearsalJournalNote,
   RoomFurnitureItem,
   SocialUserSettings,
+  VinePlaylistDoc,
   WormEntryDoc,
 } from './social/types';
 import {
@@ -134,6 +168,7 @@ import {
   NativeLikeSyncStore,
   NotesStore,
   PlaylistStore,
+  PlaylistVisibility,
   SavedPlaylist,
   saveSettings,
 } from './storage/stores';
@@ -214,6 +249,9 @@ export default function App() {
     if (saved.repeatMode) {
       player.setRepeatMode(saved.repeatMode);
     }
+    if (typeof saved.loopCount === 'number') {
+      player.setLoopCount(saved.loopCount);
+    }
 
     coreRef.current = {
       engine,
@@ -235,6 +273,8 @@ export default function App() {
   const [audioSnap, setAudioSnap] = useState<AudioStateSnapshot>(() => engine.getSnapshot());
   const [ytSnap, setYtSnap] = useState<YouTubeDeckSnapshot>(() => player.youtube.getSnapshot());
   const [timePos, setTimePos] = useState({ currentTime: 0, duration: 0 });
+  const [scrubValue, setScrubValue] = useState<number | null>(null);
+  const scrubValueRef = useRef<number | null>(null);
   const [catalog, setCatalog] = useState<Track[]>([]);
   const [queueSnap, setQueueSnap] = useState(() => player.getQueueSnapshot());
   const [savedPlaylists, setSavedPlaylists] = useState<SavedPlaylist[]>(() => playlists.list());
@@ -279,9 +319,29 @@ export default function App() {
   const [jamQueue, setJamQueue] = useState<JamQueueItemDoc[]>([]);
   const [jamMessages, setJamMessages] = useState<JamMessageDoc[]>([]);
   const [worms, setWorms] = useState<WormEntryDoc[]>([]);
+  const [vinePlaylists, setVinePlaylists] = useState<VinePlaylistDoc[]>([]);
   const [fazeInbox, setFazeInbox] = useState<FazeShareDoc[]>([]);
   const [fazeSent, setFazeSent] = useState<FazeShareDoc[]>(() => loadLocalFazeShares());
   const [fazeShareTarget, setFazeShareTarget] = useState<FazeShareTarget | null>(null);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [activeTransfers, setActiveTransfers] = useState<Record<string, ActiveTransferState>>({});
+  const [streamedBlobUrls, setStreamedBlobUrls] = useState<Record<string, string>>({});
+  const [liveAlertBanner, setLiveAlertBanner] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    share?: FazeShareDoc;
+    actionKind?: 'open-drawer' | 'stream-send' | 'request-stream';
+  } | null>(null);
+  const [desktopAlertPermission, setDesktopAlertPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => (typeof Notification === 'undefined' ? 'unsupported' : Notification.permission));
+  const transferControllersRef = useRef<Map<string, LiveStreamController>>(new Map());
+  const seenInboxIdsRef = useRef<Set<string>>(new Set());
+  const seenRequestedIdsRef = useRef<Set<string>>(new Set());
+  const seenOfferIdsRef = useRef<Set<string>>(new Set());
+  const prevOnlinePeersRef = useRef<Set<string>>(new Set());
+  const initialSharesLoadedRef = useRef(false);
   const [activeImage, setActiveImage] = useState<Track | null>(null);
   const [activeImageUrl, setActiveImageUrl] = useState<string | null>(null);
   const [rehearsalNotes, setRehearsalNotes] = useState<RehearsalJournalNote[]>(() =>
@@ -305,6 +365,18 @@ export default function App() {
   const [historyCount, setHistoryCount] = useState(() => history.list().length);
   const [notice, setNotice] = useState<PlayerNotice | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [draggingTrackTitle, setDraggingTrackTitle] = useState<string | null>(null);
+
+  // Active playlist bound to queue setting, AI similar-song matching, and hovering friend vibe note
+  const [activeQueuePlaylistId, setActiveQueuePlaylistId] = useState<string | null>(null);
+  const [aiMatchingTrackId, setAiMatchingTrackId] = useState<string | null>(null);
+  const [queueDragOver, setQueueDragOver] = useState(false);
+  const [vibeLoading, setVibeLoading] = useState(false);
+  const [hoverVibeBanner, setHoverVibeBanner] = useState<{
+    playlistId: string;
+    playlistName: string;
+    note: PlaylistVibeNote;
+  } | null>(null);
 
   // Inline new playlist input & iTunes location tooltip in sidebar
   const [creatingList, setCreatingList] = useState(false);
@@ -335,8 +407,11 @@ export default function App() {
     [player]
   );
 
+  const wasChameleonAppliedRef = useRef(false);
+
   // Subscribe to engine & player events
   useEffect(() => {
+    let lastTimeUiUpdate = 0;
     const unsubState = engine.on('state', (snap) => {
       setAudioSnap(snap);
       if (!player.youtube.getSnapshot().active) {
@@ -344,7 +419,11 @@ export default function App() {
       }
     });
     const unsubTime = engine.on('timeupdate', (t) => {
-      if (!player.youtube.getSnapshot().active) setTimePos(t);
+      if (player.youtube.getSnapshot().active) return;
+      const now = performance.now();
+      if (now - lastTimeUiUpdate < 240) return;
+      lastTimeUiUpdate = now;
+      setTimePos(t);
     });
     const unsubPlayer = player.subscribe(() => {
       setCatalog([...player.getCatalog()]);
@@ -361,12 +440,16 @@ export default function App() {
     });
 
     void (async () => {
-      const restored = await localProvider.hydrateFromStorage();
-      await player.refreshCatalog();
-      if (restored.trackCount > 0) {
-        player.emitNotice(
-          `Restored ${restored.trackCount.toLocaleString()} saved local ${restored.trackCount === 1 ? 'track' : 'tracks'} from your library`
-        );
+      try {
+        const restored = await localProvider.hydrateFromStorage();
+        await player.refreshCatalog();
+        if (restored.trackCount > 0) {
+          player.emitNotice(
+            `Restored ${restored.trackCount.toLocaleString()} saved local ${restored.trackCount === 1 ? 'track' : 'tracks'} from your library`
+          );
+        }
+      } catch (err) {
+        console.warn('[FAZER] Local library restore skipped:', err);
       }
     })();
 
@@ -386,16 +469,21 @@ export default function App() {
   }, [notice]);
 
   // Apply AI Style Atlas Theme & Native Tauri Chameleon Window Transparency/Layering
+  // Only touch native OS window flags when Chameleon is enabled or turning back off
+  // (avoids unnecessary DWM/WebView2 window mutations on startup).
   useEffect(() => {
     applyStudioThemeToDom(socialSettings.themeId, {
       enabled: socialSettings.chameleonEnabled,
       opacity: socialSettings.chameleonOpacity,
     });
-    void applyNativeChameleonWindow({
-      enabled: socialSettings.chameleonEnabled,
-      layer: socialSettings.chameleonLayer,
-      clickThrough: socialSettings.chameleonClickThrough,
-    });
+    if (socialSettings.chameleonEnabled || wasChameleonAppliedRef.current) {
+      wasChameleonAppliedRef.current = socialSettings.chameleonEnabled;
+      void applyNativeChameleonWindow({
+        enabled: socialSettings.chameleonEnabled,
+        layer: socialSettings.chameleonLayer,
+        clickThrough: socialSettings.chameleonClickThrough,
+      });
+    }
   }, [
     socialSettings.themeId,
     socialSettings.chameleonEnabled,
@@ -474,10 +562,15 @@ export default function App() {
       (list) => setWorms(list),
       () => {}
     );
+    const unsubVine = subscribeVinePlaylists(
+      (list) => setVinePlaylists(list),
+      () => {}
+    );
     return () => {
       unsubProfiles();
       unsubJams();
       unsubWorms();
+      unsubVine();
     };
   }, [authReady]);
 
@@ -513,6 +606,10 @@ export default function App() {
   // Live Firestore subscription for FAZE Direct Drops (Inbox + Sent)
   useEffect(() => {
     if (!user) {
+      initialSharesLoadedRef.current = false;
+      seenInboxIdsRef.current.clear();
+      seenRequestedIdsRef.current.clear();
+      seenOfferIdsRef.current.clear();
       setFazeInbox([]);
       setFazeSent(loadLocalFazeShares());
       return;
@@ -530,6 +627,271 @@ export default function App() {
     );
     return () => unsub();
   }, [user, myFazeHandle]);
+
+  // Keep live online presence heartbeat fresh so other FAZE users know when you're online & ready to stream
+  useEffect(() => {
+    if (!user) return;
+    void heartbeatPresence(user.uid, 'here');
+    const tick = () => {
+      if (document.visibilityState === 'visible') {
+        void heartbeatPresence(user.uid, 'here');
+      }
+    };
+    const intervalId = window.setInterval(tick, 50_000);
+    window.addEventListener('focus', tick);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', tick);
+    };
+  }, [user?.uid]);
+
+  // Cleanup active WebRTC controllers on unmount
+  useEffect(() => {
+    const controllers = transferControllersRef.current;
+    return () => {
+      for (const ctrl of controllers.values()) {
+        ctrl.cancel();
+      }
+      controllers.clear();
+    };
+  }, []);
+
+  const isPeerProfileOnline = useCallback(
+    (uid: string, handle: string): boolean => {
+      const byUid = uid ? publicProfiles.find((p) => p.uid === uid) : undefined;
+      if (byUid) return isProfileOnline(byUid);
+      const norm = normalizeFazeHandle(handle);
+      if (!norm) return false;
+      const byHandle = publicProfiles.find(
+        (p) => normalizeFazeHandle(p.fazeHandle || p.displayName) === norm
+      );
+      return isProfileOnline(byHandle);
+    },
+    [publicProfiles]
+  );
+
+  // Real-time notification detector: new incoming drops, peer stream requests, & auto WebRTC offer receive
+  useEffect(() => {
+    if (!user) return;
+    if (!initialSharesLoadedRef.current) {
+      if (fazeInbox.length > 0 || fazeSent.length > 0) {
+        initialSharesLoadedRef.current = true;
+        for (const item of fazeInbox) seenInboxIdsRef.current.add(item.id);
+        for (const item of fazeSent) {
+          if (item.streamStatus === 'requested') seenRequestedIdsRef.current.add(item.id);
+        }
+        // Alert immediately on load if there are unread drops from currently online senders
+        const onlineUnread = fazeInbox.find(
+          (i) => !i.acknowledged && isPeerProfileOnline(i.senderUid, i.senderHandle)
+        );
+        if (onlineUnread) {
+          setLiveAlertBanner({
+            id: `init:${onlineUnread.id}`,
+            title: `@${onlineUnread.senderHandle || onlineUnread.senderName} is online & sent "${onlineUnread.title}"`,
+            body: onlineUnread.requiresLiveStream
+              ? 'Both of you are online right now — request a live peer stream to play their local file.'
+              : 'Open FAZE Alerts to play or view this drop.',
+            share: onlineUnread,
+            actionKind: onlineUnread.requiresLiveStream ? 'request-stream' : 'open-drawer',
+          });
+        }
+      }
+      return;
+    }
+
+    // 1. Brand-new incoming drops
+    for (const item of fazeInbox) {
+      if (!seenInboxIdsRef.current.has(item.id)) {
+        seenInboxIdsRef.current.add(item.id);
+        const senderOnline = isPeerProfileOnline(item.senderUid, item.senderHandle);
+        const title = `@${item.senderHandle || item.senderName} sent "${item.title}"`;
+        const body = item.requiresLiveStream
+          ? senderOnline
+            ? `@${item.senderHandle || 'Sender'} is ONLINE right now and can stream their file to you!`
+            : `Local file drop queued — we'll alert you the moment @${item.senderHandle || 'sender'} is online to stream.`
+          : senderOnline
+            ? `@${item.senderHandle || 'Sender'} is online now — tap to play or open.`
+            : 'Tap to open or play in FAZER Studio.';
+        playNotificationChime();
+        sendDesktopAlert(title, body);
+        setLiveAlertBanner({
+          id: `drop:${item.id}`,
+          title,
+          body,
+          share: item,
+          actionKind: item.requiresLiveStream && senderOnline ? 'request-stream' : 'open-drawer',
+        });
+      }
+
+      // Auto-accept WebRTC offer when sender starts streaming a requested local file
+      if (
+        item.requiresLiveStream &&
+        item.streamStatus === 'offering' &&
+        item.webrtcOffer &&
+        !seenOfferIdsRef.current.has(item.id)
+      ) {
+        seenOfferIdsRef.current.add(item.id);
+        setActiveTransfers((prev) => ({
+          ...prev,
+          [item.id]: {
+            shareId: item.id,
+            role: 'receiver',
+            progress: 5,
+            statusText: `Connecting live to @${item.senderHandle || 'sender'}…`,
+          },
+        }));
+        const ctrl = acceptReceiverLiveStream({
+          shareId: item.id,
+          offerJson: item.webrtcOffer,
+          onProgress: (pct) => {
+            setActiveTransfers((prev) => ({
+              ...prev,
+              [item.id]: {
+                shareId: item.id,
+                role: 'receiver',
+                progress: pct,
+                statusText: pct >= 100 ? 'Stream complete!' : `Receiving live data…`,
+              },
+            }));
+          },
+          onReceived: (result) => {
+            transferControllersRef.current.delete(item.id);
+            setStreamedBlobUrls((prev) => ({ ...prev, [item.id]: result.blobUrl }));
+            setActiveTransfers((prev) => {
+              const copy = { ...prev };
+              delete copy[item.id];
+              return copy;
+            });
+            playNotificationChime();
+            showNotice(`Received live stream "${item.title}" from @${item.senderHandle} — playing now!`);
+            if (item.itemType === 'image' || result.mimeType.startsWith('image/')) {
+              handleOpenImage({
+                id: `faze-live-img:${item.id}`,
+                sourceId: 'podcasts',
+                sourceName: `Live Stream · @${item.senderHandle}`,
+                title: item.title,
+                artist: item.artist || item.senderName,
+                album: item.album || 'FAZE Live Stream',
+                mediaKind: 'image',
+                format: 'IMAGE',
+                artworkUrl: result.blobUrl,
+                streamHint: result.blobUrl,
+                sourceUrl: result.blobUrl,
+              });
+            } else {
+              const isVid =
+                item.itemType === 'video' || result.mimeType.startsWith('video/');
+              void player.playTrack({
+                id: `faze-live:${item.id}`,
+                sourceId: 'podcasts',
+                sourceName: `Live Stream · @${item.senderHandle}`,
+                title: item.title,
+                artist: item.artist || item.senderName,
+                album: item.album || 'FAZE Live Stream',
+                artworkUrl: item.artworkUrl || undefined,
+                mediaKind: isVid ? 'video' : 'music',
+                format: isVid ? 'VIDEO' : 'STREAM',
+                streamHint: result.blobUrl,
+                sourceUrl: result.blobUrl,
+              });
+            }
+          },
+          onError: (msg) => {
+            transferControllersRef.current.delete(item.id);
+            seenOfferIdsRef.current.delete(item.id);
+            setActiveTransfers((prev) => ({
+              ...prev,
+              [item.id]: {
+                shareId: item.id,
+                role: 'receiver',
+                progress: 0,
+                statusText: 'Stream failed',
+                error: msg,
+              },
+            }));
+          },
+        });
+        transferControllersRef.current.set(item.id, ctrl);
+      }
+    }
+
+    // 2. Outgoing drops where recipient just requested a live stream
+    for (const item of fazeSent) {
+      if (item.streamStatus === 'requested' && !seenRequestedIdsRef.current.has(item.id)) {
+        seenRequestedIdsRef.current.add(item.id);
+        const title = `@${item.recipientHandle} is online & requested "${item.title}"`;
+        const body = 'Click Stream Data Now to send your local file live peer-to-peer.';
+        playNotificationChime();
+        sendDesktopAlert(title, body);
+        setLiveAlertBanner({
+          id: `req:${item.id}`,
+          title,
+          body,
+          share: item,
+          actionKind: 'stream-send',
+        });
+      }
+    }
+  }, [user, fazeInbox, fazeSent, isPeerProfileOnline, player, showNotice]);
+
+  // Peer-came-online detector: alert when a sender or recipient with a pending local-file drop comes online!
+  useEffect(() => {
+    if (!user) {
+      prevOnlinePeersRef.current.clear();
+      return;
+    }
+    const currentOnlineUids = new Set<string>();
+    for (const p of publicProfiles) {
+      if (p.uid !== user.uid && isProfileOnline(p)) {
+        currentOnlineUids.add(p.uid);
+        if (!prevOnlinePeersRef.current.has(p.uid)) {
+          const handle = normalizeFazeHandle(p.fazeHandle || p.displayName);
+          // Did this newly-online peer send us a local file waiting to stream?
+          const waitingInbound = fazeInbox.find(
+            (s) =>
+              s.requiresLiveStream &&
+              !streamedBlobUrls[s.id] &&
+              (s.senderUid === p.uid || normalizeFazeHandle(s.senderHandle) === handle)
+          );
+          if (waitingInbound) {
+            const title = `@${handle || p.displayName} is now ONLINE!`;
+            const body = `They can stream "${waitingInbound.title}" to you right now.`;
+            playNotificationChime();
+            sendDesktopAlert(title, body);
+            setLiveAlertBanner({
+              id: `peer-in:${p.uid}:${waitingInbound.id}`,
+              title,
+              body,
+              share: waitingInbound,
+              actionKind: 'request-stream',
+            });
+          } else {
+            // Did WE send this newly-online peer a local file waiting to stream?
+            const waitingOutbound = fazeSent.find(
+              (s) =>
+                s.requiresLiveStream &&
+                s.streamStatus !== 'completed' &&
+                (s.recipientUid === p.uid || normalizeFazeHandle(s.recipientHandle) === handle)
+            );
+            if (waitingOutbound) {
+              const title = `@${handle || p.displayName} just came ONLINE!`;
+              const body = `Both of you are online — ready to stream "${waitingOutbound.title}" now.`;
+              playNotificationChime();
+              sendDesktopAlert(title, body);
+              setLiveAlertBanner({
+                id: `peer-out:${p.uid}:${waitingOutbound.id}`,
+                title,
+                body,
+                share: waitingOutbound,
+                actionKind: 'stream-send',
+              });
+            }
+          }
+        }
+      }
+    }
+    prevOnlinePeersRef.current = currentOnlineUids;
+  }, [user, publicProfiles, fazeInbox, fazeSent, streamedBlobUrls]);
 
   const activeAccount = useMemo(() => {
     if (activeAccountId) {
@@ -643,6 +1005,17 @@ export default function App() {
     [inActiveJam, player, showNotice]
   );
 
+  const handleSetLoopCount = useCallback(
+    (count: number) => {
+      const clean = Number.isFinite(count) ? Math.max(0, Math.min(999, Math.floor(count))) : 0;
+      player.setLoopCount(clean);
+      setQueueSnap(player.getQueueSnapshot());
+      saveSettings({ loopCount: clean });
+      showNotice(clean === 0 ? 'Loop times set to infinite (∞)' : `Loop set to ${clean} ${clean === 1 ? 'time' : 'times'}`);
+    },
+    [player, showNotice]
+  );
+
   const handleCycleRepeatMode = useCallback(() => {
     if (inActiveJam) return;
     const next = player.cycleRepeatMode();
@@ -687,11 +1060,14 @@ export default function App() {
   );
 
   const handleSignOut = useCallback(async () => {
+    if (user) {
+      await heartbeatPresence(user.uid, 'gone');
+    }
     await signOutUser();
     setAuthError(null);
     setActiveJamId(null);
     showNotice('Signed out — local Solo Rehearsal mode remains active');
-  }, [showNotice]);
+  }, [user, showNotice]);
 
   const handleSwitchAccount = useCallback(
     (account: StoredAccountProfile) => {
@@ -828,7 +1204,7 @@ export default function App() {
     handleOpenImage(imageCatalog[nextIdx]);
   }, [imageCatalog, activeImageIndex, handleOpenImage]);
 
-  // Direct FAZE User Sharing handlers
+  // Direct FAZE User Sharing & Live Streaming handlers
   const handleSendTrackToFaze = useCallback((track: Track) => {
     const isImg =
       track.mediaKind === 'image' ||
@@ -840,6 +1216,7 @@ export default function App() {
         /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|VOB|ASF|DIVX|RMVB|YOUTUBE|YT VIDEO|YT PLAYLIST)$/i.test(
           track.format ?? ''
         ));
+    const isLocalFile = track.sourceId === 'local';
     setFazeShareTarget({
       itemType: isImg ? 'image' : isVid ? 'video' : 'track',
       title: track.title,
@@ -851,6 +1228,8 @@ export default function App() {
       youtubeVideoId: track.youtubeVideoId,
       youtubePlaylistId: track.youtubePlaylistId,
       matchKey: track.matchKey,
+      requiresLiveStream: isLocalFile,
+      localTrackId: isLocalFile ? track.id : '',
     });
   }, []);
 
@@ -858,7 +1237,7 @@ export default function App() {
     async (recipientHandle: string, recipientUid: string, note: string) => {
       if (!fazeShareTarget) return;
       if (!user) {
-        throw new Error('Sign in with Google first to send live drops to another FAZE user.');
+        throw new Error('Sign in with Google first to alert and stream to another FAZE user.');
       }
       await sendFazeShare({
         senderUid: user.uid,
@@ -869,10 +1248,131 @@ export default function App() {
         target: fazeShareTarget,
         note,
       });
-      showNotice(`Sent "${fazeShareTarget.title}" to @${recipientHandle}`);
+      const recipientOnline = isPeerProfileOnline(recipientUid, recipientHandle);
+      if (fazeShareTarget.requiresLiveStream) {
+        showNotice(
+          recipientOnline
+            ? `Alerted @${recipientHandle} (online now) — open FAZE Alerts to stream "${fazeShareTarget.title}" live!`
+            : `Notification queued for @${recipientHandle} — both of you will be alerted when online together to stream.`
+        );
+      } else {
+        showNotice(`Alerted & sent "${fazeShareTarget.title}" to @${recipientHandle}`);
+      }
     },
-    [fazeShareTarget, user, myProfile?.displayName, myFazeHandle, showNotice]
+    [fazeShareTarget, user, myProfile?.displayName, myFazeHandle, isPeerProfileOnline, showNotice]
   );
+
+  const handleRequestLiveStream = useCallback(
+    (share: FazeShareDoc) => {
+      if (!user) return;
+      void updateFazeShare(share.id, {
+        streamStatus: 'requested',
+        acknowledged: true,
+        recipientUid: user.uid,
+      })
+        .then(() => {
+          showNotice(
+            `Pinged @${share.senderHandle || 'sender'} — they've been alerted that you're online & ready to stream!`
+          );
+        })
+        .catch(() => {
+          showNotice('Could not ping sender right now — check your connection.', 'warning');
+        });
+    },
+    [user, showNotice]
+  );
+
+  const handleStartSenderStream = useCallback(
+    (share: FazeShareDoc) => {
+      if (!user) return;
+      void (async () => {
+        const candidateId =
+          share.localTrackId ||
+          catalog.find(
+            (t) =>
+              t.sourceId === 'local' &&
+              t.title.toLowerCase() === share.title.toLowerCase()
+          )?.id ||
+          '';
+        const file = candidateId ? await localProvider.resolveRawFile(candidateId) : null;
+        if (!file) {
+          showNotice(
+            `Could not locate "${share.title}" on this device. Re-import the local file first to stream it live.`,
+            'warning'
+          );
+          return;
+        }
+        transferControllersRef.current.get(share.id)?.cancel();
+        setActiveTransfers((prev) => ({
+          ...prev,
+          [share.id]: {
+            shareId: share.id,
+            role: 'sender',
+            progress: 4,
+            statusText: `Sending live offer to @${share.recipientHandle}…`,
+          },
+        }));
+        const ctrl = startSenderLiveStream({
+          shareId: share.id,
+          file,
+          onProgress: (pct) => {
+            setActiveTransfers((prev) => ({
+              ...prev,
+              [share.id]: {
+                shareId: share.id,
+                role: 'sender',
+                progress: pct,
+                statusText: pct >= 100 ? 'Delivered live!' : `Streaming data to @${share.recipientHandle}…`,
+              },
+            }));
+          },
+          onComplete: () => {
+            transferControllersRef.current.delete(share.id);
+            setActiveTransfers((prev) => {
+              const copy = { ...prev };
+              delete copy[share.id];
+              return copy;
+            });
+            showNotice(`Finished streaming "${share.title}" live to @${share.recipientHandle}!`);
+          },
+          onError: (msg) => {
+            transferControllersRef.current.delete(share.id);
+            setActiveTransfers((prev) => ({
+              ...prev,
+              [share.id]: {
+                shareId: share.id,
+                role: 'sender',
+                progress: 0,
+                statusText: 'Stream failed',
+                error: msg,
+              },
+            }));
+          },
+        });
+        transferControllersRef.current.set(share.id, ctrl);
+      })();
+    },
+    [user, catalog, localProvider, showNotice]
+  );
+
+  const handleMarkShareAcknowledged = useCallback((share: FazeShareDoc) => {
+    void updateFazeShare(share.id, { acknowledged: true }).catch(() => {});
+  }, []);
+
+  const handleRequestDesktopAlerts = useCallback(() => {
+    if (typeof Notification === 'undefined') {
+      setDesktopAlertPermission('unsupported');
+      return;
+    }
+    void Notification.requestPermission()
+      .then((perm) => {
+        setDesktopAlertPermission(perm);
+        if (perm === 'granted') {
+          showNotice('Desktop notifications enabled for live drops & online stream alerts!');
+        }
+      })
+      .catch(() => {});
+  }, [showNotice]);
 
   const handleVisitArtist = useCallback((artistName: string, albumName: string | null = null) => {
     const cleanArtist = (artistName || 'Unknown Artist').trim();
@@ -887,6 +1387,43 @@ export default function App() {
 
   const handleOpenFazeShare = useCallback(
     (share: FazeShareDoc) => {
+      if (!share.acknowledged && user && share.senderUid !== user.uid) {
+        void updateFazeShare(share.id, { acknowledged: true }).catch(() => {});
+      }
+      // 1. If we already received this drop via live WebRTC P2P stream, play/open the streamed Blob!
+      const liveBlobUrl = streamedBlobUrls[share.id];
+      if (liveBlobUrl) {
+        if (share.itemType === 'image') {
+          handleOpenImage({
+            id: `faze-live-img:${share.id}`,
+            sourceId: 'podcasts',
+            sourceName: `Live Stream · @${share.senderHandle}`,
+            title: share.title,
+            artist: share.artist || share.senderName,
+            album: share.album || 'FAZE Live Stream',
+            mediaKind: 'image',
+            format: 'IMAGE',
+            artworkUrl: liveBlobUrl,
+            streamHint: liveBlobUrl,
+            sourceUrl: liveBlobUrl,
+          });
+        } else {
+          void player.playTrack({
+            id: `faze-live:${share.id}`,
+            sourceId: 'podcasts',
+            sourceName: `Live Stream · @${share.senderHandle}`,
+            title: share.title,
+            artist: share.artist || share.senderName,
+            album: share.album || 'FAZE Live Stream',
+            artworkUrl: share.artworkUrl || undefined,
+            mediaKind: share.itemType === 'video' ? 'video' : 'music',
+            format: share.itemType === 'video' ? 'VIDEO' : 'STREAM',
+            streamHint: liveBlobUrl,
+            sourceUrl: liveBlobUrl,
+          });
+        }
+        return;
+      }
       if (share.itemType === 'artist') {
         handleVisitArtist(share.artist || share.title, null);
         return;
@@ -920,7 +1457,15 @@ export default function App() {
           handleOpenImage(localMatch);
           return;
         }
-        showNotice(`Image "${share.title}" was a local file on @${share.senderHandle}'s device.`, 'warning');
+        if (share.requiresLiveStream && isPeerProfileOnline(share.senderUid, share.senderHandle)) {
+          handleRequestLiveStream(share);
+          setNotificationsOpen(true);
+          return;
+        }
+        showNotice(
+          `Image "${share.title}" is a local file on @${share.senderHandle}'s device — you'll be alerted when they're online to stream it.`,
+          'warning'
+        );
         return;
       }
       if (share.youtubeVideoId || share.youtubePlaylistId) {
@@ -979,11 +1524,34 @@ export default function App() {
         showNotice(`Streaming drop "${share.title}" from @${share.senderHandle}`);
         return;
       }
+      if (share.requiresLiveStream) {
+        if (isPeerProfileOnline(share.senderUid, share.senderHandle)) {
+          handleRequestLiveStream(share);
+          setNotificationsOpen(true);
+        } else {
+          showNotice(
+            `"${share.title}" is a local file on @${share.senderHandle}'s device — you'll be notified the moment they come online to stream it.`,
+            'warning'
+          );
+        }
+        return;
+      }
       setSearchQuery(share.title);
       setActiveTab('library');
       showNotice(`Searching your library & sources for "${share.title}"…`);
     },
-    [catalog, imageCatalog, handleOpenImage, handleVisitArtist, player, showNotice]
+    [
+      user,
+      streamedBlobUrls,
+      catalog,
+      imageCatalog,
+      handleOpenImage,
+      handleVisitArtist,
+      isPeerProfileOnline,
+      handleRequestLiveStream,
+      player,
+      showNotice,
+    ]
   );
 
   const handleDeleteFazeShare = useCallback(
@@ -1407,17 +1975,61 @@ export default function App() {
     addFolderInputRef.current?.click();
   }, [localProvider, player, showNotice]);
 
-  // Full-window drag & drop
+  // Full-window drag & drop: supports BOTH internal track drags (drop anywhere in window to mix)
+  // AND external OS file drops (audio/video/images/playlists) without overlapping!
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
-    if (!isDraggingFiles) setIsDraggingFiles(true);
+    if (isTrackDragEvent(e.dataTransfer)) {
+      if (isDraggingFiles) setIsDraggingFiles(false);
+      const active = getActiveDraggedTrack();
+      const title = active?.track.title ?? 'Track';
+      if (draggingTrackTitle !== title) setDraggingTrackTitle(title);
+      try {
+        e.dataTransfer.dropEffect = 'copy';
+      } catch {
+        // Ignore browser dropEffect restrictions
+      }
+      return;
+    }
+    const hasFiles = Array.from(e.dataTransfer.types ?? []).includes('Files');
+    if (hasFiles && !isDraggingFiles) {
+      setIsDraggingFiles(true);
+    }
   };
   const handleDragLeave = (e: React.DragEvent) => {
-    if (e.currentTarget === e.target) setIsDraggingFiles(false);
+    if (e.currentTarget === e.target) {
+      setIsDraggingFiles(false);
+      setDraggingTrackTitle(null);
+    }
   };
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingFiles(false);
+    setDraggingTrackTitle(null);
+
+    if (isTrackDragEvent(e.dataTransfer)) {
+      const parsed = parseDraggedTrack(e.dataTransfer);
+      const active = getActiveDraggedTrack();
+      clearActiveDraggedTrack();
+      const targetId = parsed?.trackId ?? active?.track.id;
+      if (targetId) {
+        const snap = player.getQueueSnapshot();
+        const found =
+          active?.track ??
+          catalog.find((t) => t.id === targetId) ??
+          [snap.current, ...snap.upNext, ...snap.past].find((t) => t?.id === targetId) ??
+          savedPlaylists.flatMap((p) => p.tracks).find((t) => t.id === targetId);
+        if (found && found.mediaKind !== 'image') {
+          // Keep the user's active queue & loop mode intact — never hijack or shrink it to a single-track list
+          player.queueUpNext(found);
+          setQueueSnap(player.getQueueSnapshot());
+          showNotice(`Added "${found.title}" up next — AI finding similar tracks…`);
+          void triggerAiSimilarQueueMix(found);
+        }
+      }
+      return;
+    }
+
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       void handleAddFiles(e.dataTransfer.files);
     }
@@ -1525,17 +2137,292 @@ export default function App() {
     [playlists, player, nativeLikes, showNotice]
   );
 
+  const refreshPlaylistVibeNote = useCallback(
+    async (playlistId: string, showError = false) => {
+      const pl = playlists.get(playlistId);
+      if (!pl || pl.tracks.length < 2) return;
+      setVibeLoading(true);
+      try {
+        const vibe = await requestPlaylistVibeNote(pl.name, pl.tracks);
+        setSavedPlaylists(playlists.setVibeNote(playlistId, vibe));
+        setHoverVibeBanner({
+          playlistId: pl.id,
+          playlistName: pl.name,
+          note: vibe,
+        });
+      } catch {
+        if (showError) {
+          showNotice('Playlist vibe refresh paused — try again in a moment', 'info');
+        }
+      } finally {
+        setVibeLoading(false);
+      }
+    },
+    [playlists, showNotice]
+  );
+
+  const triggerAiSimilarQueueMix = useCallback(
+    async (seedTrack: Track) => {
+      const checkedPool = player.getCheckedCatalog();
+      if (checkedPool.length <= 1) {
+        showNotice(
+          'No other tracks in checked sources yet — enable more sources for similar-track mixing',
+          'info'
+        );
+        return;
+      }
+      const snap = player.getQueueSnapshot();
+      const existingIds = [
+        ...(snap.current ? [snap.current.id] : []),
+        ...snap.upNext.map((t) => t.id),
+      ];
+      setAiMatchingTrackId(seedTrack.id);
+      try {
+        const res = await requestSimilarTracksFromAi(seedTrack, checkedPool, existingIds, 3);
+        if (res.tracks.length > 0) {
+          const inserted = player.insertSimilarTracksRandomly(res.tracks);
+          setQueueSnap(player.getQueueSnapshot());
+          if (inserted.length > 0) {
+            showNotice(
+              `Added ${inserted.length} similar ${inserted.length === 1 ? 'track' : 'tracks'} to your queue · ${res.vibeReason}`
+            );
+          }
+        }
+      } catch {
+        // Silent fallback — never display cryptic HTTP/JSON errors at the bottom of the player
+      } finally {
+        setAiMatchingTrackId((cur) => (cur === seedTrack.id ? null : cur));
+      }
+    },
+    [player, showNotice]
+  );
+
+  const syncPublicPlaylistToVine = useCallback(
+    (pl: SavedPlaylist | undefined) => {
+      if (!user || !pl || pl.visibility !== 'public') return;
+      void publishVinePlaylist({
+        ownerUid: user.uid,
+        ownerName: myProfile?.displayName || user.displayName || 'Listener',
+        ownerHandle: activeAccount?.fazeHandle || myFazeHandle || 'listener',
+        playlistId: pl.id,
+        name: pl.name,
+        tracks: pl.tracks,
+        vibeComment: pl.vibeNote?.comment,
+        genreTags: pl.vibeNote?.genreTags,
+      }).catch(() => {});
+    },
+    [user, myProfile?.displayName, activeAccount?.fazeHandle, myFazeHandle]
+  );
+
+  const handleTogglePlaylistVisibility = useCallback(
+    (playlistId: string, visibility: PlaylistVisibility) => {
+      const updatedList = playlists.setVisibility(playlistId, visibility);
+      setSavedPlaylists(updatedList);
+      const target = updatedList.find((p) => p.id === playlistId);
+      if (!target) return;
+
+      if (visibility === 'public') {
+        showNotice(`"${target.name}" is now Public on the Proxy Vine`);
+        syncPublicPlaylistToVine(target);
+      } else {
+        showNotice(`"${target.name}" is now Private (removed from Proxy Vine)`);
+        if (user) {
+          void unpublishVinePlaylist(user.uid, target.id).catch(() => {});
+        }
+      }
+    },
+    [playlists, user, syncPublicPlaylistToVine, showNotice]
+  );
+
+  const handleUsePlaylistAsQueue = useCallback(
+    (playlist: SavedPlaylist) => {
+      player.setPlaylistAsQueue(playlist.tracks);
+      setQueueSnap(player.getQueueSnapshot());
+      setActiveQueuePlaylistId(playlist.id);
+      saveSettings({ playMode: 'playlist' });
+      showNotice(`Queue set to "${playlist.name}" (${playlist.tracks.length} tracks)`);
+      if (playlist.vibeNote && playlist.tracks.length >= 2) {
+        setHoverVibeBanner({
+          playlistId: playlist.id,
+          playlistName: playlist.name,
+          note: playlist.vibeNote,
+        });
+      } else if (playlist.tracks.length >= 2) {
+        void refreshPlaylistVibeNote(playlist.id);
+      }
+    },
+    [player, showNotice, refreshPlaylistVibeNote]
+  );
+
+  const handleCreatePlaylistTab = useCallback(
+    (name: string): SavedPlaylist => {
+      // A new playlist always starts empty
+      const created = playlists.create(name, []);
+      setSavedPlaylists(playlists.list());
+      showNotice(`Created empty playlist tab "${created.name}"`);
+      return created;
+    },
+    [playlists, showNotice]
+  );
+
+  const handleRenamePlaylistTab = useCallback(
+    (playlistId: string, name: string) => {
+      if (playlists.rename(playlistId, name)) {
+        const updatedList = playlists.list();
+        setSavedPlaylists(updatedList);
+        syncPublicPlaylistToVine(updatedList.find((p) => p.id === playlistId));
+        showNotice(`Renamed playlist to "${name.trim()}"`);
+      }
+    },
+    [playlists, syncPublicPlaylistToVine, showNotice]
+  );
+
+  const handleAddTrackToPlaylist = useCallback(
+    (playlistId: string, track: Track, options?: { triggerAi?: boolean }) => {
+      const added = playlists.addTrack(playlistId, track);
+      const updatedList = playlists.list();
+      setSavedPlaylists(updatedList);
+      const updatedPl = updatedList.find((p) => p.id === playlistId);
+      if (updatedPl) {
+        syncPublicPlaylistToVine(updatedPl);
+        // Keep the active queue & loop mode intact: add the track into the queue without
+        // replacing the entire queue with a 1-track list or switching to Favorites!
+        if (options?.triggerAi) {
+          if (track.mediaKind !== 'image') {
+            player.queueUpNext(track);
+            setQueueSnap(player.getQueueSnapshot());
+          }
+          showNotice(
+            added
+              ? `Added "${track.title}" to ${updatedPl.name} & queued up next — AI finding similar tracks…`
+              : `Queued "${track.title}" up next — AI finding similar tracks…`
+          );
+          void triggerAiSimilarQueueMix(track);
+        } else {
+          if (activeQueuePlaylistId === updatedPl.id && track.mediaKind !== 'image') {
+            player.queueToEnd(track);
+            setQueueSnap(player.getQueueSnapshot());
+          }
+          if (added) {
+            showNotice(`Added "${track.title}" to ${updatedPl.name}`);
+          }
+        }
+        if (
+          updatedPl.tracks.length >= 2 &&
+          updatedPl.vibeNote?.trackCount !== updatedPl.tracks.length
+        ) {
+          void refreshPlaylistVibeNote(updatedPl.id);
+        }
+      }
+    },
+    [
+      playlists,
+      player,
+      activeQueuePlaylistId,
+      syncPublicPlaylistToVine,
+      showNotice,
+      triggerAiSimilarQueueMix,
+      refreshPlaylistVibeNote,
+    ]
+  );
+
+  const handleRemoveTrackFromPlaylist = useCallback(
+    (playlistId: string, trackId: string) => {
+      if (playlists.removeTrack(playlistId, trackId)) {
+        const updatedList = playlists.list();
+        setSavedPlaylists(updatedList);
+        const updatedPl = updatedList.find((p) => p.id === playlistId);
+        syncPublicPlaylistToVine(updatedPl);
+        if (updatedPl && activeQueuePlaylistId === playlistId) {
+          player.setPlaylistAsQueue(updatedPl.tracks);
+          setQueueSnap(player.getQueueSnapshot());
+        }
+      }
+    },
+    [playlists, activeQueuePlaylistId, syncPublicPlaylistToVine, player]
+  );
+
+  const handleSaveQueueAsPlaylist = useCallback(() => {
+    const snap = player.getQueueSnapshot();
+    const seen = new Set<string>();
+    const combined: Track[] = [];
+    for (const t of [snap.current, ...snap.upNext]) {
+      if (t && t.mediaKind !== 'image' && !seen.has(t.id)) {
+        seen.add(t.id);
+        combined.push(t);
+      }
+    }
+    if (combined.length === 0) {
+      showNotice('Play or queue a few songs first to save them as a playlist', 'info');
+      return;
+    }
+    const created = playlists.create('', combined);
+    setSavedPlaylists(playlists.list());
+    player.setPlaylistAsQueue(created.tracks);
+    setQueueSnap(player.getQueueSnapshot());
+    setActiveQueuePlaylistId(created.id);
+    saveSettings({ playMode: 'playlist' });
+    showNotice(`Saved "${created.name}" (${created.tracks.length} tracks) as your queue playlist`);
+    if (created.tracks.length >= 2) {
+      void refreshPlaylistVibeNote(created.id);
+    }
+  }, [player, playlists, showNotice, refreshPlaylistVibeNote]);
+
+  const handleQuickAddTrackToActiveMix = useCallback(
+    (track: Track) => {
+      const targetId =
+        activeQueuePlaylistId && savedPlaylists.some((p) => p.id === activeQueuePlaylistId)
+          ? activeQueuePlaylistId
+          : savedPlaylists.find((p) => !p.builtIn)?.id;
+
+      if (targetId) {
+        handleAddTrackToPlaylist(targetId, track, { triggerAi: false });
+      } else {
+        const created = playlists.create('', [track]);
+        setSavedPlaylists(playlists.list());
+        showNotice(`Started "${created.name}" with "${track.title}"`);
+      }
+    },
+    [activeQueuePlaylistId, savedPlaylists, handleAddTrackToPlaylist, playlists, showNotice]
+  );
+
+  const handleDropTrackOnSmallQueue = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setQueueDragOver(false);
+      setDraggingTrackTitle(null);
+      const parsed = parseDraggedTrack(e.dataTransfer);
+      const active = getActiveDraggedTrack();
+      clearActiveDraggedTrack();
+      const targetId = parsed?.trackId ?? active?.track.id;
+      if (!targetId) return;
+      const snap = player.getQueueSnapshot();
+      const found =
+        active?.track ??
+        catalog.find((t) => t.id === targetId) ??
+        [snap.current, ...snap.upNext, ...snap.past].find((t) => t?.id === targetId) ??
+        savedPlaylists.flatMap((p) => p.tracks).find((t) => t.id === targetId);
+      if (!found || found.mediaKind === 'image') return;
+
+      // Always keep the current queue & loop mode intact when dragging a track into the queue
+      player.queueUpNext(found);
+      setQueueSnap(player.getQueueSnapshot());
+      showNotice(`Added "${found.title}" up next — AI finding similar tracks…`);
+      void triggerAiSimilarQueueMix(found);
+    },
+    [player, catalog, savedPlaylists, showNotice, triggerAiSimilarQueueMix]
+  );
+
   const handleCreateSidebarPlaylist = () => {
-    const name = newListName.trim();
-    if (!name) return;
-    const created = playlists.create(name);
+    const created = playlists.create(newListName, []);
     setSavedPlaylists(playlists.list());
     setNewListName('');
     setCreatingList(false);
     setViewingHistory(false);
     setActivePlaylistId(created.id);
     setActiveTab('library');
-    showNotice(`Created playlist "${created.name}"`);
+    showNotice(`Created empty playlist "${created.name}"`);
   };
 
   const handleExportHistory = (format: 'jsonl' | 'json') => {
@@ -1622,6 +2509,11 @@ export default function App() {
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
+      onDragEnd={() => {
+        clearActiveDraggedTrack();
+        setDraggingTrackTitle(null);
+        setIsDraggingFiles(false);
+      }}
     >
       {/* Hidden file/folder inputs */}
       <input
@@ -1664,8 +2556,8 @@ export default function App() {
         }}
       />
 
-      {/* Full-Window Drop Overlay */}
-      {isDraggingFiles && (
+      {/* Full-Window External File Drop Overlay */}
+      {isDraggingFiles && !draggingTrackTitle && (
         <div className="fixed inset-0 z-50 bg-[#0B0C0E]/90 border-2 border-dashed border-[#E08E45] flex flex-col items-center justify-center pointer-events-none">
           <Upload className="w-10 h-10 text-[#E08E45] mb-3" />
           <div className="text-lg font-display font-semibold text-[#F3F4F6]">
@@ -1673,6 +2565,18 @@ export default function App() {
           </div>
           <div className="text-xs text-[#9CA3AF] mt-1">
             MP3 · FLAC · WAV · MP4 · MOV · WebM · MKV · JPG · PNG · WebP · GIF · M3U8 · iTunes XML
+          </div>
+        </div>
+      )}
+
+      {/* Window-Wide Internal Track Drag Cue (non-blocking — drop anywhere in window) */}
+      {draggingTrackTitle && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+          <div className="rounded-xl bg-[#131720]/95 backdrop-blur-md border border-[#E08E45] shadow-2xl px-4 py-2 flex items-center gap-2.5 text-xs">
+            <Sparkles className="w-4 h-4 text-[#E08E45] shrink-0" />
+            <span className="text-[#F3F4F6]">
+              Drop anywhere in window to add <strong>{draggingTrackTitle}</strong> to queue &amp; sprinkle AI similar songs
+            </span>
           </div>
         </div>
       )}
@@ -1745,8 +2649,49 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Chameleon Toggle + Settings + Download Repo / Add Music */}
+        {/* Zone 3: Live Alerts Bell + Chameleon Toggle + Settings + Download Repo / Add Music */}
         <div className="flex items-center gap-2 shrink-0">
+          {(() => {
+            const unreadInboxCount = fazeInbox.filter((i) => !i.acknowledged).length;
+            const streamActionCount = fazeSent.filter(
+              (s) =>
+                s.requiresLiveStream &&
+                s.streamStatus !== 'completed' &&
+                (s.streamStatus === 'requested' || isPeerProfileOnline(s.recipientUid, s.recipientHandle))
+            ).length;
+            const totalAlerts = unreadInboxCount + streamActionCount;
+            return (
+              <button
+                type="button"
+                onClick={() => setNotificationsOpen(true)}
+                className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                  totalAlerts > 0
+                    ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                    : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+                }`}
+                title="FAZE Live Drops & Online Stream Alerts"
+                aria-label="Open FAZE live notifications"
+              >
+                {totalAlerts > 0 ? (
+                  <BellRing className="w-3.5 h-3.5" />
+                ) : (
+                  <Bell className="w-3.5 h-3.5" />
+                )}
+                {user && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-emerald-400"
+                    title="Online & ready to stream"
+                  />
+                )}
+                {totalAlerts > 0 && (
+                  <span className="font-mono text-[10px] font-bold px-1 rounded bg-[#E08E45] text-[#0B0C0E]">
+                    {totalAlerts}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+
           <button
             type="button"
             onClick={() =>
@@ -2106,66 +3051,188 @@ export default function App() {
             </ul>
           </section>
 
-          {/* Active Queue — Centered on Current Track between Past & Future */}
-          <section className="space-y-2 flex-1 min-h-[140px] flex flex-col">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
+          {/* Active Small Queue — Play, Drag for AI Similar Mixing, & Save to Playlist */}
+          <section
+            onDragOver={(e) => {
+              if (e.dataTransfer.types.includes(TRACK_DRAG_MIME) || e.dataTransfer.types.includes('text/plain')) {
+                e.preventDefault();
+                if (!queueDragOver) setQueueDragOver(true);
+              }
+            }}
+            onDragLeave={() => {
+              if (queueDragOver) setQueueDragOver(false);
+            }}
+            onDrop={handleDropTrackOnSmallQueue}
+            className={`space-y-2 flex-1 min-h-[160px] flex flex-col rounded-lg transition-colors ${
+              queueDragOver ? 'bg-[#E08E45]/10 ring-1 ring-[#E08E45] p-1.5 -m-1.5' : ''
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-display font-semibold text-[#9CA3AF] truncate">
                 Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
               </h2>
-              {queueSnap.upNext.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    player.queue.clearQueue();
-                    setQueueSnap(player.getQueueSnapshot());
-                  }}
-                  className="text-xs text-[#6B7280] hover:text-[#D1D5DB]"
-                >
-                  Clear
-                </button>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {(queueSnap.current || queueSnap.upNext.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleSaveQueueAsPlaylist}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#E08E45] hover:text-[#EB9F59]"
+                    title="Save current queue as a new playlist"
+                  >
+                    <ListPlus className="w-3 h-3" />
+                    <span>Save List</span>
+                  </button>
+                )}
+                {queueSnap.upNext.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      player.queue.clearQueue();
+                      setActiveQueuePlaylistId(null);
+                      setQueueSnap(player.getQueueSnapshot());
+                    }}
+                    className="text-xs text-[#6B7280] hover:text-[#D1D5DB]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
 
+            {aiMatchingTrackId && (
+              <div className="px-2 py-1 rounded bg-[#E08E45]/10 border border-[#E08E45]/30 text-[11px] text-[#E08E45] flex items-center gap-1.5">
+                <Sparkles className="w-3 h-3 animate-pulse shrink-0" />
+                <span className="truncate">AI placing similar tracks in queue…</span>
+              </div>
+            )}
+
             {!queueSnap.current && queueSnap.upNext.length === 0 && queueSnap.past.length === 0 ? (
-              <p className="text-[11px] text-[#4B5563]">Queue centers on your current track between past &amp; up next.</p>
+              <p className="text-[11px] text-[#4B5563]">
+                Play songs here or drag a track onto the queue for AI similar-song mixing.
+              </p>
             ) : (
-              <div className="space-y-1.5 overflow-y-auto max-h-52 pr-1">
+              <div className="space-y-1.5 overflow-y-auto max-h-56 pr-1">
                 {queueSnap.past.slice(-2).map((t, i) => (
-                  <button
+                  <div
                     key={`qp-${t.id}-${i}`}
-                    type="button"
-                    onClick={() => void player.playTrack(t)}
-                    className="w-full text-left px-2 py-1 rounded hover:bg-white/[0.04] transition-colors opacity-65"
+                    draggable
+                    onDragStart={(e) => {
+                      setActiveDraggedTrack(t, 'queue');
+                      const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
+                      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                      e.dataTransfer.setData('text/plain', payload);
+                    }}
+                    onDragEnd={() => {
+                      clearActiveDraggedTrack();
+                      setDraggingTrackTitle(null);
+                    }}
+                    className="group flex items-center gap-1 px-2 py-1 rounded hover:bg-white/[0.04] transition-colors opacity-65"
                   >
-                    <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
-                    <div className="text-xs text-[#9CA3AF] truncate">{t.title}</div>
-                  </button>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => void player.playTrack(t)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') void player.playTrack(t);
+                      }}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
+                      <div className="text-xs text-[#9CA3AF] truncate">{t.title}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickAddTrackToActiveMix(t)}
+                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
+                      title="Add to playlist"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
                 ))}
 
                 {queueSnap.current && (
-                  <div className="px-2.5 py-1.5 rounded-md bg-[#E08E45]/12 border border-[#E08E45]/40">
-                    <div className="text-[10px] font-mono uppercase text-[#E08E45]">Now Playing</div>
-                    <div className="text-xs font-medium text-[#F3F4F6] truncate">
-                      {queueSnap.current.title}
+                  <div
+                    draggable
+                    onDragStart={(e) => {
+                      setActiveDraggedTrack(queueSnap.current!, 'now-playing');
+                      const payload = serializeDraggedTrack({
+                        trackId: queueSnap.current!.id,
+                        source: 'now-playing',
+                      });
+                      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                      e.dataTransfer.setData('text/plain', payload);
+                    }}
+                    onDragEnd={() => {
+                      clearActiveDraggedTrack();
+                      setDraggingTrackTitle(null);
+                    }}
+                    className="px-2.5 py-1.5 rounded-md bg-[#E08E45]/12 border border-[#E08E45]/40 flex items-start justify-between gap-1.5 cursor-grab"
+                    title="Drag anywhere in window to mix similar songs or click + to collect"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[10px] font-mono uppercase text-[#E08E45] flex items-center gap-1">
+                        <GripVertical className="w-2.5 h-2.5 opacity-75" />
+                        <span>Now Playing</span>
+                      </div>
+                      <div className="text-xs font-medium text-[#F3F4F6] truncate">
+                        {queueSnap.current.title}
+                      </div>
+                      <div className="text-[11px] text-[#9CA3AF] truncate">
+                        {queueSnap.current.artist} · {getTrackOriginLabel(queueSnap.current).primary}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[#9CA3AF] truncate">
-                      {queueSnap.current.artist} · {getTrackOriginLabel(queueSnap.current).primary}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickAddTrackToActiveMix(queueSnap.current!)}
+                      className="p-1 rounded text-[#E08E45] hover:bg-[#E08E45]/20 shrink-0"
+                      title="Add playing track to playlist"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 )}
 
-                {queueSnap.upNext.slice(0, 6).map((t, i) => (
-                  <button
+                {queueSnap.upNext.slice(0, 8).map((t, i) => (
+                  <div
                     key={`q-${t.id}-${i}`}
-                    type="button"
-                    onClick={() => void player.playTrack(t)}
-                    className="w-full text-left px-2 py-1 rounded hover:bg-white/[0.04] transition-colors"
+                    draggable
+                    onDragStart={(e) => {
+                      setActiveDraggedTrack(t, 'queue');
+                      const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
+                      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                      e.dataTransfer.setData('text/plain', payload);
+                    }}
+                    onDragEnd={() => {
+                      clearActiveDraggedTrack();
+                      setDraggingTrackTitle(null);
+                    }}
+                    className="group flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/[0.04] transition-colors cursor-grab"
                   >
-                    <div className="text-xs text-[#D1D5DB] truncate">{t.title}</div>
-                    <div className="text-[11px] text-[#6B7280] truncate">
-                      {t.artist} · {getTrackOriginLabel(t).primary}
+                    <GripVertical className="w-3 h-3 text-[#4B5563] shrink-0" />
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => void player.playTrack(t)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') void player.playTrack(t);
+                      }}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="text-xs text-[#D1D5DB] truncate">{t.title}</div>
+                      <div className="text-[11px] text-[#6B7280] truncate">
+                        {t.artist} · {getTrackOriginLabel(t).primary}
+                      </div>
                     </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickAddTrackToActiveMix(t)}
+                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45] shrink-0"
+                      title="Add to playlist"
+                    >
+                      <Plus className="w-3 h-3" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -2210,8 +3277,11 @@ export default function App() {
               forcedSubtab={activeTab === 'images' ? 'images' : undefined}
               activeAccountName={activeLibraryUsername}
               repeatMode={queueSnap.repeatMode}
+              loopCount={queueSnap.loopCount}
+              loopsRemaining={queueSnap.loopsRemaining}
               inActiveJam={inActiveJam}
               onSetRepeatMode={handleSetRepeatMode}
+              onSetLoopCount={handleSetLoopCount}
               tracks={activeTab === 'images' ? catalog : displayedTracks}
               fullCatalog={catalog}
               currentTrack={currentTrack}
@@ -2246,14 +3316,32 @@ export default function App() {
                 setSelectedArtist(null);
                 setSelectedAlbum(null);
               }}
-              onPlayTrack={(t) => void player.playTrack(t)}
+              onPlayTrack={(t, contextList) =>
+                void (contextList && contextList.length > 0
+                  ? player.playTrackInList(t, contextList)
+                  : player.playTrack(t))
+              }
               onPlayAll={(list) => void player.playTrackList(list, 0)}
               onDeletePlaylist={(id) => {
                 playlists.delete(id);
                 setSavedPlaylists(playlists.list());
-                setActivePlaylistId(null);
+                if (activePlaylistId === id) setActivePlaylistId(null);
+                if (activeQueuePlaylistId === id) setActiveQueuePlaylistId(null);
+                if (hoverVibeBanner?.playlistId === id) setHoverVibeBanner(null);
+                if (user) {
+                  void unpublishVinePlaylist(user.uid, id).catch(() => {});
+                }
                 showNotice('Playlist deleted');
               }}
+              onCreatePlaylistTab={handleCreatePlaylistTab}
+              onRenamePlaylistTab={handleRenamePlaylistTab}
+              onAddTrackToPlaylist={handleAddTrackToPlaylist}
+              onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+              onUsePlaylistAsQueue={handleUsePlaylistAsQueue}
+              onTogglePlaylistVisibility={handleTogglePlaylistVisibility}
+              checkedSourcesCount={player.getCheckedSourcesCount()}
+              activeQueuePlaylistId={activeQueuePlaylistId}
+              aiMatchingTrackId={aiMatchingTrackId}
               onToggleFavorite={handleToggleFavorite}
               onOpenAddToMenu={handleOpenAddToMenu}
               onOpenNoteEditor={setNoteEditorTarget}
@@ -2342,6 +3430,8 @@ export default function App() {
                 currentTimeSec={timePos.currentTime}
                 settings={socialSettings}
                 rehearsalNotes={rehearsalNotes}
+                savedPlaylists={savedPlaylists}
+                vinePlaylists={vinePlaylists}
                 savedAccounts={savedAccounts}
                 activeAccount={activeAccount}
                 onSignIn={handleSignIn}
@@ -2358,6 +3448,9 @@ export default function App() {
                 onDeleteFazeShare={handleDeleteFazeShare}
                 onAuditionTrack={handleAuditionTrack}
                 onPlayTrack={(t) => void player.playTrack(t)}
+                onPlayPlaylistTracks={(list) => void player.playTrackList(list, 0)}
+                onUsePlaylistAsQueue={handleUsePlaylistAsQueue}
+                onTogglePlaylistVisibility={handleTogglePlaylistVisibility}
                 onAddRehearsalNote={handleAddRehearsalNote}
                 onToggleRehearsalStar={handleToggleRehearsalStar}
                 onOpenSettings={() => setSettingsOpen(true)}
@@ -2428,8 +3521,10 @@ export default function App() {
         onVideoEnded={() => setActiveTab('visualizer')}
         onSendTrackToFaze={handleSendTrackToFaze}
         repeatMode={queueSnap.repeatMode}
+        loopCount={queueSnap.loopCount}
         inActiveJam={inActiveJam}
         onCycleRepeatMode={handleCycleRepeatMode}
+        onSetLoopCount={handleSetLoopCount}
       />
 
       {/* Active Audition Snippet Preview Banner */}
@@ -2650,11 +3745,171 @@ export default function App() {
         onClose={() => setFazeShareTarget(null)}
       />
 
+      {/* Real-Time FAZE Drops & Both-Online Live Stream Notifications Drawer */}
+      <NotificationsDrawer
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        isSignedIn={Boolean(user)}
+        myFazeHandle={myFazeHandle}
+        inbox={fazeInbox}
+        sent={fazeSent}
+        publicProfiles={publicProfiles}
+        activeTransfers={activeTransfers}
+        streamedBlobUrls={streamedBlobUrls}
+        desktopAlertPermission={desktopAlertPermission}
+        onRequestDesktopAlerts={handleRequestDesktopAlerts}
+        onSignInRequest={() => void handleSignIn()}
+        onOpenShare={handleOpenFazeShare}
+        onRequestLiveStream={handleRequestLiveStream}
+        onStartSenderStream={handleStartSenderStream}
+        onMarkAcknowledged={handleMarkShareAcknowledged}
+        onDeleteShare={(id) => {
+          transferControllersRef.current.get(id)?.cancel();
+          transferControllersRef.current.delete(id);
+          void deleteFazeShare(id).catch(() => {});
+        }}
+      />
+
+      {/* Live Top-Right Floating Notification Banner (Incoming Drop / Peer Came Online / Stream Requested) */}
+      {liveAlertBanner && (
+        <div className="fixed top-16 right-5 z-50 w-96 max-w-[calc(100vw-2rem)] rounded-xl bg-[#131823]/95 backdrop-blur-md border border-emerald-400/50 shadow-2xl p-3.5 space-y-2.5">
+          <div className="flex items-start gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
+              <Radio className="w-4 h-4 text-emerald-400 animate-pulse" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-[#F3F4F6] leading-snug">
+                {liveAlertBanner.title}
+              </div>
+              <div className="text-[11px] text-[#9CA3AF] mt-0.5 leading-relaxed">
+                {liveAlertBanner.body}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLiveAlertBanner(null)}
+              className="p-1 rounded text-[#6B7280] hover:text-white shrink-0"
+              aria-label="Dismiss live alert"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            {liveAlertBanner.actionKind === 'stream-send' && liveAlertBanner.share && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = liveAlertBanner.share!;
+                  setLiveAlertBanner(null);
+                  setNotificationsOpen(true);
+                  handleStartSenderStream(target);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 text-[#0B0C0E] hover:bg-emerald-400"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Stream Data Now</span>
+              </button>
+            )}
+            {liveAlertBanner.actionKind === 'request-stream' && liveAlertBanner.share && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = liveAlertBanner.share!;
+                  setLiveAlertBanner(null);
+                  setNotificationsOpen(true);
+                  handleRequestLiveStream(target);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500 text-[#0B0C0E] hover:bg-emerald-400"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Request Live Stream</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setLiveAlertBanner(null);
+                setNotificationsOpen(true);
+              }}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1C2230] border border-white/10 text-[#E5E7EB] hover:text-white"
+            >
+              Open Alerts
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Hovering Friend-Personality Playlist Vibe Note at Bottom of Player */}
+      {!compactChameleon && hoverVibeBanner && (
+        <div className="fixed bottom-[88px] left-1/2 -translate-x-1/2 z-30 max-w-xl w-[calc(100%-2rem)] pointer-events-none flex justify-center">
+          <div className="pointer-events-auto rounded-xl bg-[#131720]/95 backdrop-blur-md border border-[#E08E45]/40 shadow-2xl px-4 py-2.5 flex items-center gap-3">
+            <Sparkles className="w-4 h-4 text-[#E08E45] shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="font-display font-semibold text-[#E08E45]">
+                  {hoverVibeBanner.note.personality}
+                </span>
+                <span className="text-[#4B5563]" aria-hidden="true">·</span>
+                <span className="text-[#9CA3AF] truncate">{hoverVibeBanner.playlistName}</span>
+                {hoverVibeBanner.note.genreTags.length > 0 && (
+                  <>
+                    <span className="text-[#4B5563]" aria-hidden="true">·</span>
+                    <span className="font-mono text-[10px] text-[#9CA3AF]">
+                      {hoverVibeBanner.note.genreTags.join(' / ')}
+                    </span>
+                  </>
+                )}
+              </div>
+              <p className="text-xs font-medium text-[#F3F4F6] mt-0.5">
+                &ldquo;{hoverVibeBanner.note.comment}&rdquo;
+              </p>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={vibeLoading}
+                onClick={() => void refreshPlaylistVibeNote(hoverVibeBanner.playlistId, true)}
+                className="p-1.5 rounded text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06] transition-colors disabled:opacity-40"
+                title="Ask another music friend take on this playlist"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${vibeLoading ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setHoverVibeBanner(null)}
+                className="p-1.5 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/[0.06] transition-colors"
+                aria-label="Dismiss playlist note"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Bottom Transport Deck */}
       {!compactChameleon && (
       <footer className="h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-6 flex items-center justify-between gap-6">
         {/* Left: Now Playing Track, Clickable Artist + Album/Source Origin & Quick Actions */}
-        <div className="flex items-center gap-3.5 w-88 shrink-0 min-w-0">
+        <div
+          draggable={Boolean(currentTrack)}
+          onDragStart={(e) => {
+            if (!currentTrack) return;
+            setActiveDraggedTrack(currentTrack, 'now-playing');
+            const payload = serializeDraggedTrack({
+              trackId: currentTrack.id,
+              source: 'now-playing',
+            });
+            e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+            e.dataTransfer.setData('text/plain', payload);
+          }}
+          onDragEnd={() => {
+            clearActiveDraggedTrack();
+            setDraggingTrackTitle(null);
+          }}
+          className={`flex items-center gap-3.5 w-88 shrink-0 min-w-0 ${currentTrack ? 'cursor-grab' : ''}`}
+          title={currentTrack ? 'Drag anywhere in window for AI similar-song mixing' : undefined}
+        >
           <div className="w-12 h-12 rounded-lg bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
             {currentTrack?.artworkUrl ? (
               <img
@@ -2716,6 +3971,14 @@ export default function App() {
 
           {currentTrack && (
             <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleQuickAddTrackToActiveMix(currentTrack)}
+                className="p-1.5 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
+                title="Add playing song to your active playlist mix"
+              >
+                <ListPlus className="w-4 h-4" />
+              </button>
               <button
                 type="button"
                 onClick={() => handleSendTrackToFaze(currentTrack)}
@@ -2821,52 +4084,125 @@ export default function App() {
               <SkipForward className="w-4 h-4 fill-current" />
             </button>
             {!inActiveJam && (
-              <button
-                type="button"
-                onClick={handleCycleRepeatMode}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  queueSnap.repeatMode !== 'off'
-                    ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
-                    : 'text-[#6B7280] hover:text-[#F3F4F6] border border-transparent'
-                }`}
-                title={
-                  queueSnap.repeatMode === 'one'
-                    ? 'Loop One (click to turn Loop Off)'
-                    : queueSnap.repeatMode === 'all'
-                      ? 'Loop All (click for Loop One)'
-                      : 'Loop Off (click for Loop All)'
-                }
-                aria-label={`Loop mode: ${queueSnap.repeatMode}`}
-              >
-                {queueSnap.repeatMode === 'one' ? (
-                  <Repeat1 className="w-3.5 h-3.5" />
-                ) : (
-                  <Repeat className="w-3.5 h-3.5" />
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleCycleRepeatMode}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    queueSnap.repeatMode !== 'off'
+                      ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
+                      : 'text-[#6B7280] hover:text-[#F3F4F6] border border-transparent'
+                  }`}
+                  title={
+                    queueSnap.repeatMode === 'one'
+                      ? 'Loop One (click to turn Loop Off)'
+                      : queueSnap.repeatMode === 'all'
+                        ? 'Loop All (click for Loop One)'
+                        : 'Loop Off (click for Loop All)'
+                  }
+                  aria-label={`Loop mode: ${queueSnap.repeatMode}`}
+                >
+                  {queueSnap.repeatMode === 'one' ? (
+                    <Repeat1 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Repeat className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {queueSnap.repeatMode === 'one'
+                      ? '1'
+                      : queueSnap.repeatMode === 'all'
+                        ? 'All'
+                        : 'Off'}
+                  </span>
+                </button>
+                {queueSnap.repeatMode !== 'off' && (
+                  <label
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#12151C] border border-white/10 text-[11px]"
+                    title="Loop times (0 = infinite)"
+                  >
+                    <span className="font-mono text-[10px] text-[#6B7280]">×</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={999}
+                      value={queueSnap.loopCount}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        handleSetLoopCount(Number.isFinite(raw) ? raw : 0);
+                      }}
+                      className="w-10 bg-transparent font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none"
+                      aria-label="Loop times (0 for infinite)"
+                    />
+                    <span className="font-mono text-[10px] text-[#E08E45] whitespace-nowrap">
+                      {queueSnap.loopCount === 0
+                        ? '∞'
+                        : queueSnap.loopsRemaining !== null
+                          ? `${queueSnap.loopsRemaining}`
+                          : ''}
+                    </span>
+                  </label>
                 )}
-                <span>
-                  {queueSnap.repeatMode === 'one'
-                    ? '1'
-                    : queueSnap.repeatMode === 'all'
-                      ? 'All'
-                      : 'Off'}
-                </span>
-              </button>
+              </div>
             )}
           </div>
 
           <div className="w-full flex items-center gap-3">
             <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-10 text-right">
-              {formatClock(timePos.currentTime)}
+              {formatClock(
+                scrubValue !== null && timePos.duration > 0
+                  ? (scrubValue / 1000) * timePos.duration
+                  : timePos.currentTime
+              )}
             </span>
             <input
               type="range"
               min={0}
               max={1000}
-              value={progressValue}
+              value={scrubValue ?? progressValue}
               disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
+              onPointerDown={(e) => {
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore if pointer capture is unsupported
+                }
+              }}
               onChange={(e) => {
-                const frac = Number(e.target.value) / 1000;
-                player.seek(frac * timePos.duration);
+                const nextVal = Number(e.target.value);
+                scrubValueRef.current = nextVal;
+                setScrubValue(nextVal);
+              }}
+              onPointerUp={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              onPointerCancel={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              onKeyUp={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              onBlur={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
               }}
               className="studio-slider flex-1"
               aria-label="Seek timeline"
@@ -3065,7 +4401,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                player.queue.enqueue(addToMenu.track);
+                player.queueToEnd(addToMenu.track);
                 setQueueSnap(player.getQueueSnapshot());
                 showNotice(`Added "${addToMenu.track.title}" to Queue`);
                 setAddToMenu(null);
@@ -3091,7 +4427,18 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         const added = playlists.toggleTrack(pl.id, addToMenu.track);
-                        setSavedPlaylists(playlists.list());
+                        const nextList = playlists.list();
+                        setSavedPlaylists(nextList);
+                        const updatedPl = nextList.find((item) => item.id === pl.id);
+                        if (added && updatedPl) {
+                          if (activeQueuePlaylistId === updatedPl.id && addToMenu.track.mediaKind !== 'image') {
+                            player.queueToEnd(addToMenu.track);
+                            setQueueSnap(player.getQueueSnapshot());
+                          }
+                          if (updatedPl.tracks.length >= 2) {
+                            void refreshPlaylistVibeNote(updatedPl.id);
+                          }
+                        }
                         showNotice(
                           added
                             ? `Added "${addToMenu.track.title}" to "${pl.name}"`

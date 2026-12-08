@@ -8,11 +8,41 @@ import {
   signOut,
   UserCredential,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+export const HOSTED_STUDIO_URL =
+  'https://ais-pre-nvduhgkaigknuzipoo5d5j-538764748441.us-east5.run.app';
+
+export function isTauriDesktopHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.hostname === 'tauri.localhost' ||
+    '__TAURI_INTERNALS__' in window
+  );
+}
+
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createSafeFirestore(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createSafeFirestore();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -26,6 +56,7 @@ export interface FirebaseAuthDiagnostic {
   projectId: string;
   consoleUrl?: string;
   canUseRedirect?: boolean;
+  isTauriDesktop?: boolean;
 }
 
 export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic {
@@ -38,19 +69,22 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     typeof window !== 'undefined' ? window.location.hostname || window.location.origin : 'unknown';
   const projectId = firebaseConfig.projectId;
   const authSettingsUrl = `https://console.firebase.google.com/project/${projectId}/authentication/settings`;
-  const isTauriHost =
-    currentHost === 'tauri.localhost' ||
-    (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window);
+  const isTauriHost = isTauriDesktopHost();
 
   if (code === 'auth/unauthorized-domain') {
     return {
       code,
-      title: 'Domain Not Authorized for Firebase Sign-In',
-      detail: `Host "${currentHost}" is not in Firebase Auth's Authorized Domains list yet. No paid plan or extra API key is needed (free Spark tier is already active).`,
-      actionHint: `Open Firebase Auth Settings and add "${currentHost}" under Authorized domains, then click Retry.`,
+      title: 'Domain Not Authorized for Google Sign-In',
+      detail: isTauriHost
+        ? `Google Sign-In inside the Windows desktop app runs on "${currentHost}", which is not authorized in Firebase yet (and Google blocks OAuth inside embedded WebViews).`
+        : `Host "${currentHost}" is not in Firebase Auth's Authorized Domains list yet. No paid plan or extra API key is needed.`,
+      actionHint: isTauriHost
+        ? 'Create an instant local @FAZE profile right above (works immediately offline/desktop), OR click "Open Web Studio in Browser" for 1-click Google Sign-In, OR add "tauri.localhost" in Firebase Auth Settings.'
+        : `Open Firebase Auth Settings and add "${currentHost}" under Authorized domains, then click Retry.`,
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
+      isTauriDesktop: isTauriHost,
     };
   }
 
@@ -58,18 +92,19 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     return {
       code,
       title: isTauriHost
-        ? 'Desktop WebView Blocked the Sign-In Popup'
+        ? 'Desktop WebView Blocked the Google Sign-In Popup'
         : 'Sign-In Popup Was Blocked',
       detail: isTauriHost
-        ? 'Windows WebView2 on tauri.localhost blocks popup windows by default unless redirect sign-in is used or the updated desktop build (--disable-popup-blocking) is installed.'
+        ? 'Windows WebView2 on tauri.localhost blocks Google OAuth popups and third-party redirect cookies.'
         : 'Your browser or embedded frame blocked the Google Sign-In popup window.',
       actionHint: isTauriHost
-        ? 'Click "Use Redirect Sign-In" below (no popup needed). Also ensure "tauri.localhost" is listed in Firebase Authorized Domains.'
+        ? 'Create a local @FAZE account right above for instant desktop use, or click "Open Web Studio in Browser" for 1-click Google Sign-In.'
         : 'Allow popups for this site, open in a full browser tab, or use Redirect Sign-In below.',
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
-      canUseRedirect: true,
+      canUseRedirect: !isTauriHost,
+      isTauriDesktop: isTauriHost,
     };
   }
 
@@ -197,11 +232,7 @@ export async function signInWithGoogleRedirect(loginHint?: string): Promise<void
 }
 
 export async function resolveGoogleRedirectSignIn(): Promise<UserCredential | null> {
-  try {
-    return await getRedirectResult(auth);
-  } catch {
-    return null;
-  }
+  return getRedirectResult(auth);
 }
 
 export async function signOutUser() {

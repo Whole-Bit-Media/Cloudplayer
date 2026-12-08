@@ -36,6 +36,7 @@ interface YTPlayerInstance {
   getPlayerState(): number;
   getVideoData?(): { video_id?: string; title?: string; author?: string };
   getVideoUrl?(): string;
+  setLoop?(loopPlaylists: boolean): void;
   destroy(): void;
 }
 
@@ -135,8 +136,12 @@ export class YouTubeDeckController {
   private commercialReason: string | null = null;
   private commercialAction: CommercialFadeAction = 'fade-to-next';
   private crossfadeTriggered = false;
+  private skipCrossfadeForCurrent = false;
+  private seekGraceUntil = 0;
   private crossfadeSeconds = 6;
   private crossfadeEnabled = true;
+  private singleLoop = false;
+  private loopAll = true;
 
   private pollTimer: number | null = null;
   private listeners = new Set<() => void>();
@@ -245,9 +250,8 @@ export class YouTubeDeckController {
     } else if (state === 0) {
       this.playing = false;
       this.loading = false;
-      if (!this.crossfadeTriggered) {
-        this.onEndedCb?.();
-      }
+      this.crossfadeTriggered = false;
+      this.onEndedCb?.();
     }
     this.notify();
   }
@@ -260,6 +264,7 @@ export class YouTubeDeckController {
     this.commercialDetected = false;
     this.commercialReason = null;
     this.crossfadeTriggered = false;
+    this.skipCrossfadeForCurrent = false;
     this.active = true;
     this.loading = true;
 
@@ -286,6 +291,7 @@ export class YouTubeDeckController {
     this.commercialDetected = false;
     this.commercialReason = null;
     this.crossfadeTriggered = false;
+    this.skipCrossfadeForCurrent = false;
     this.active = true;
     this.loading = true;
 
@@ -296,6 +302,11 @@ export class YouTubeDeckController {
     else this.player.unMute();
 
     this.player.loadPlaylist({ list: playlistId, listType: 'playlist', index: 0 });
+    try {
+      this.player.setLoop?.(this.loopAll);
+    } catch {
+      // Ignore if setLoop unsupported
+    }
     if (fadeInSec > 0 && targetVol > 0) {
       this.rampVolume(0, targetVol, fadeInSec * 1000);
     }
@@ -375,9 +386,16 @@ export class YouTubeDeckController {
 
   seek(seconds: number): void {
     if (!this.active || !this.player || !this.playerReady) return;
-    this.player.seekTo(Math.max(0, seconds), true);
-    this.currentTime = seconds;
+    this.cancelFade();
+    const target = Math.max(0, seconds);
+    const dur = this.player.getDuration() || this.duration || 0;
+    this.player.seekTo(target, true);
+    this.currentTime = target;
     this.crossfadeTriggered = false;
+    this.seekGraceUntil = performance.now() + 1800;
+    this.skipCrossfadeForCurrent = dur > 0 && dur - target <= this.crossfadeSeconds + 1.5;
+    const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
+    if (!this.muted) this.player.setVolume(targetVol);
     this.notify();
   }
 
@@ -404,6 +422,35 @@ export class YouTubeDeckController {
   setCrossfadeConfig(enabled: boolean, seconds: number): void {
     this.crossfadeEnabled = enabled;
     this.crossfadeSeconds = Math.max(1, Math.min(15, seconds));
+  }
+
+  setLoopMode(mode: 'off' | 'all' | 'one', loopCount = 0): void {
+    this.singleLoop = mode === 'one';
+    this.loopAll = mode === 'all' && loopCount === 0;
+    if (this.playlistId && this.player && this.playerReady) {
+      try {
+        this.player.setLoop?.(this.loopAll);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  restartCurrent(): void {
+    if (!this.active || !this.player || !this.playerReady) return;
+    this.cancelFade();
+    this.crossfadeTriggered = false;
+    this.currentTime = 0;
+    this.playing = true;
+    this.loading = false;
+    const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
+    this.player.setVolume(targetVol);
+    if (this.muted) this.player.mute();
+    else this.player.unMute();
+    this.player.seekTo(0, true);
+    this.player.playVideo();
+    this.startPolling();
+    this.notify();
   }
 
   setCommercialAction(action: CommercialFadeAction): void {
@@ -476,9 +523,13 @@ export class YouTubeDeckController {
 
         this.inspectForCommercials();
 
-        // End-of-track crossfade trigger into next upcoming track
+        // End-of-track crossfade trigger into next upcoming track (skipped in Loop One or right after seek)
+        const withinSeekGrace = performance.now() < this.seekGraceUntil;
         if (
           !this.commercialDetected &&
+          !this.singleLoop &&
+          !this.skipCrossfadeForCurrent &&
+          !withinSeekGrace &&
           this.crossfadeEnabled &&
           !this.crossfadeTriggered &&
           this.playing &&

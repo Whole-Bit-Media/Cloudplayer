@@ -8,7 +8,10 @@ import {
   Copy,
   ExternalLink,
   Flame,
+  Globe,
   Headphones,
+  ListMusic,
+  Lock,
   LogIn,
   LogOut,
   Mail,
@@ -45,7 +48,7 @@ import {
   upvoteJamQueueItem,
   upvoteWormTrack,
 } from '../social/socialService';
-import { FirebaseAuthDiagnostic } from '../social/firebase';
+import { FirebaseAuthDiagnostic, HOSTED_STUDIO_URL } from '../social/firebase';
 import { StoredAccountProfile } from '../social/accountVault';
 import {
   FazeShareDoc,
@@ -57,10 +60,13 @@ import {
   PublicProfileDoc,
   RehearsalJournalNote,
   SocialUserSettings,
+  VinePlaylistDoc,
   WormEntryDoc,
 } from '../social/types';
 import { computeMatchKey } from '../sources/match';
 import { Track } from '../sources/types';
+import { PlaylistVisibility, SavedPlaylist } from '../storage/stores';
+import { isRunningInTauri, openExternalUrl } from '../utils/tauriWindow';
 
 interface JamsAndSocialViewProps {
   brandName: string;
@@ -82,6 +88,8 @@ interface JamsAndSocialViewProps {
   currentTimeSec: number;
   settings: SocialUserSettings;
   rehearsalNotes: RehearsalJournalNote[];
+  savedPlaylists: SavedPlaylist[];
+  vinePlaylists: VinePlaylistDoc[];
   savedAccounts: StoredAccountProfile[];
   activeAccount: StoredAccountProfile | null;
   onSignIn: (loginHint?: string) => Promise<void>;
@@ -98,6 +106,9 @@ interface JamsAndSocialViewProps {
   onDeleteFazeShare: (shareId: string) => void;
   onAuditionTrack: (track: Track) => void;
   onPlayTrack: (track: Track) => void;
+  onPlayPlaylistTracks: (tracks: Track[]) => void;
+  onUsePlaylistAsQueue: (playlist: SavedPlaylist) => void;
+  onTogglePlaylistVisibility: (playlistId: string, visibility: PlaylistVisibility) => void;
   onAddRehearsalNote: (text: string, starred: boolean) => void;
   onToggleRehearsalStar: (noteId: string) => void;
   onOpenSettings: () => void;
@@ -134,6 +145,8 @@ export function JamsAndSocialView({
   currentTimeSec,
   settings,
   rehearsalNotes,
+  savedPlaylists,
+  vinePlaylists,
   savedAccounts,
   activeAccount,
   onSignIn,
@@ -150,6 +163,9 @@ export function JamsAndSocialView({
   onDeleteFazeShare,
   onAuditionTrack,
   onPlayTrack,
+  onPlayPlaylistTracks,
+  onUsePlaylistAsQueue,
+  onTogglePlaylistVisibility,
   onAddRehearsalNote,
   onToggleRehearsalStar,
   onOpenSettings,
@@ -161,7 +177,9 @@ export function JamsAndSocialView({
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showAccountsPanel, setShowAccountsPanel] = useState(false);
   const [newLocalAccountName, setNewLocalAccountName] = useState('');
+  const [quickSignupHandle, setQuickSignupHandle] = useState('');
   const [handleDraft, setHandleDraft] = useState(myFazeHandle);
+  const isTauriDesktop = isRunningInTauri();
 
   // Create Jam Party List state
   const [jamTitle, setJamTitle] = useState('Late Night Studio Jam');
@@ -514,9 +532,9 @@ export function JamsAndSocialView({
             [
               ['jams', 'Live Jams & Party Lists'],
               ['drops', `FAZE Drops${fazeInbox.length > 0 ? ` (${fazeInbox.length})` : ''}`],
-              ['rehearsal', 'Solo Rehearsal (Haunted House)'],
+              ['people', 'Proxy Vine & Rooms'],
               ['stations', 'Stations & Worms Pool'],
-              ['people', 'Proxy Rooms & Listeners'],
+              ['rehearsal', 'Solo Rehearsal'],
             ] as Array<[SocialSubtab, string]>
           ).map(([id, label]) => (
             <button
@@ -703,41 +721,100 @@ export function JamsAndSocialView({
         </div>
       )}
 
-      {/* Foldout Guided Onboarding Drawer (only shown when signing into social cloud features) */}
+      {/* Foldout Guided Onboarding & Desktop Sign-Up Drawer */}
       {showOnboarding && !user && (
-        <div className="px-7 py-4 bg-[#12151C] border-b border-[#E08E45]/30 flex flex-wrap items-center justify-between gap-4 shrink-0">
-          <div className="space-y-1 max-w-2xl">
-            <div className="text-sm font-display font-semibold text-[#F3F4F6]">
-              Quick Social Sign-In — Free Firebase Tier (No Paid Plan Required)
+        <div className="px-7 py-4 bg-[#12151C] border-b border-[#E08E45]/30 space-y-3 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <div className="text-sm font-display font-semibold text-[#F3F4F6]">
+                Sign Up or Sign In — Instant Desktop FAZE Profile or Cloud Google Account
+              </div>
+              <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                {isTauriDesktop
+                  ? 'On the Windows desktop app, create a local @FAZE profile immediately below (zero popups or redirects), or open the live Web Studio in Chrome/Edge for 1-click Google cloud sync.'
+                  : 'Create a local @FAZE profile immediately or sign in with Google to sync your Proxy Vine lists, host live Jams, and send drops to other @FAZE users.'}
+              </p>
             </div>
-            <p className="text-xs text-[#9CA3AF] leading-relaxed">
-              Solo Rehearsals, local media, EQ, and 3D visualizers never require an account. Sign in with Google to claim your <span className="font-mono text-[#E08E45]">@FAZE</span> username, send tracks/videos/images directly to other FAZE users, host live Jams, and furnish your cloud Proxy Room.
-            </p>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isTauriDesktop ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void openExternalUrl(HOSTED_STUDIO_URL);
+                      onNotify('Opened FAZER Web Studio in your browser for Google Sign-In');
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Browser for Google Sign-In</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowOnboarding(false);
+                      void onSignIn();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Try In-App Google</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowOnboarding(false);
+                      void onSignIn();
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Continue with Google</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowOnboarding(false);
+                      void onSignInRedirect();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
+                  >
+                    <span>Redirect Sign-In</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!quickSignupHandle.trim()) return;
+              onCreateLocalAccount(quickSignupHandle.trim());
+              setQuickSignupHandle('');
+              setShowOnboarding(false);
+            }}
+            className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06] text-xs"
+          >
+            <span className="text-[#9CA3AF]">Instant @FAZE Sign-Up (works offline &amp; in MSI):</span>
+            <input
+              type="text"
+              value={quickSignupHandle}
+              onChange={(e) => setQuickSignupHandle(e.target.value)}
+              placeholder="Choose a FAZE username…"
+              className="w-52 rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+            />
             <button
-              type="button"
-              onClick={() => {
-                setShowOnboarding(false);
-                void onSignIn();
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+              type="submit"
+              disabled={!quickSignupHandle.trim()}
+              className="px-3.5 py-1.5 rounded-lg bg-[#1C212B] border border-[#E08E45]/50 text-[#E08E45] font-semibold hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-40"
             >
-              <LogIn className="w-3.5 h-3.5" />
-              <span>Continue with Google</span>
+              Create @FAZE Account
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowOnboarding(false);
-                void onSignInRedirect();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
-              title="Recommended on Tauri desktop if popup is blocked"
-            >
-              <span>Redirect Sign-In</span>
-            </button>
-          </div>
+          </form>
         </div>
       )}
 
@@ -759,32 +836,47 @@ export function JamsAndSocialView({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {authError.canUseRedirect && (
+            {authError.isTauriDesktop && (
+              <button
+                type="button"
+                onClick={() => {
+                  void openExternalUrl(HOSTED_STUDIO_URL);
+                  onNotify('Opened FAZER Web Studio in your browser');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Web Studio in Browser</span>
+              </button>
+            )}
+            {authError.canUseRedirect && !authError.isTauriDesktop && (
               <button
                 type="button"
                 onClick={() => void onSignInRedirect()}
                 className="px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
               >
-                Use Redirect Sign-In (Desktop)
+                Use Redirect Sign-In
               </button>
             )}
             {authError.consoleUrl && (
-              <a
-                href={authError.consoleUrl}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(authError.consoleUrl!)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#F3F4F6] hover:border-[#E08E45]"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-[#E08E45]" />
                 <span>Open Firebase Auth Settings</span>
-              </a>
+              </button>
             )}
             <button
               type="button"
-              onClick={() => void onSignIn()}
+              onClick={() => {
+                onClearAuthError();
+                setShowOnboarding(true);
+              }}
               className="px-3 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#F3F4F6] hover:border-[#E08E45]"
             >
-              Retry Popup
+              Use @FAZE Account
             </button>
             <button
               type="button"
@@ -1784,16 +1876,16 @@ export function JamsAndSocialView({
             </div>
           )}
 
-          {/* ─── TAB 4: PROXY ROOMS, MC PROFILE & LISTENERS ─── */}
+          {/* ─── TAB 4: PROXY VINE (PUBLIC LISTS) & PROXY ROOMS ─── */}
           {subtab === 'people' && (
-            <div className="space-y-5">
+            <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
-                    Proxy Rooms &amp; Active Listeners
+                    Proxy Vine &amp; Rooms
                   </h1>
                   <p className="text-xs text-[#9CA3AF] mt-0.5">
-                    Set your MC Announcer intro blurb, customize your 3D Proxy Room, or step inside another listener&apos;s room.
+                    Public playlists appear here on the Proxy Vine (Private lists stay private). Customize your 3D Proxy Room or step inside another listener&apos;s room.
                   </p>
                 </div>
                 <button
@@ -1804,6 +1896,186 @@ export function JamsAndSocialView({
                   <Radio className="w-3.5 h-3.5" />
                   <span>Open My 3D Proxy Room</span>
                 </button>
+              </div>
+
+              {/* Proxy Vine — Public Playlists Feed (strictly excludes Private lists) */}
+              <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-emerald-400" />
+                    <h2 className="text-sm font-display font-semibold text-[#F3F4F6]">
+                      Proxy Vine — Public Lists
+                    </h2>
+                    <span className="text-[11px] font-mono text-[#6B7280]">
+                      {savedPlaylists.filter((p) => p.visibility === 'public').length} yours public ·{' '}
+                      {savedPlaylists.filter((p) => p.visibility !== 'public').length} private
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[#9CA3AF]">
+                    Toggle any list Public or Private in Library → Playlists
+                  </span>
+                </div>
+
+                {/* Quick toggle bar for user's own lists */}
+                {savedPlaylists.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/[0.06]">
+                    <span className="text-[11px] text-[#6B7280] mr-1">Your lists:</span>
+                    {savedPlaylists.map((pl) => {
+                      const isPub = pl.visibility === 'public';
+                      return (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() => onTogglePlaylistVisibility(pl.id, isPub ? 'private' : 'public')}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] border transition-colors ${
+                            isPub
+                              ? 'bg-emerald-500/12 border-emerald-400/40 text-emerald-300'
+                              : 'bg-[#0B0C0E] border-white/10 text-[#9CA3AF] hover:text-white'
+                          }`}
+                          title={isPub ? 'Click to make Private (hide from Proxy Vine)' : 'Click to make Public on Proxy Vine'}
+                        >
+                          {isPub ? <Globe className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                          <span className="truncate max-w-[140px]">{pl.name}</span>
+                          <span className="font-mono text-[10px] opacity-75">({pl.tracks.length})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {(() => {
+                  const localPublic = savedPlaylists.filter((p) => p.visibility === 'public');
+                  const remotePublic = vinePlaylists.filter(
+                    (v) => !(user && v.ownerUid === user.uid && localPublic.some((lp) => lp.id === v.playlistId))
+                  );
+                  if (localPublic.length === 0 && remotePublic.length === 0) {
+                    return (
+                      <div className="rounded-lg bg-[#0B0C0E] border border-white/[0.06] px-4 py-6 text-center text-xs text-[#6B7280] space-y-1">
+                        <ListMusic className="w-5 h-5 mx-auto text-[#4B5563]" />
+                        <p className="text-[#9CA3AF] font-medium">No Public lists on the Proxy Vine yet</p>
+                        <p>
+                          Click any list above (or toggle <strong className="text-[#D1D5DB]">Public</strong> in Library → Playlists) to share it on the Proxy Vine. Private lists stay hidden.
+                        </p>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {localPublic.map((pl) => (
+                        <div
+                          key={`local-vine-${pl.id}`}
+                          className="rounded-lg bg-[#0B0C0E] border border-emerald-500/25 p-4 space-y-2.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                <span className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
+                                  {pl.name}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[#9CA3AF] mt-0.5">
+                                <span className="font-mono text-[#E08E45]">
+                                  @{activeAccount?.fazeHandle || myFazeHandle || 'you'}
+                                </span>{' '}
+                                · {pl.tracks.length} {pl.tracks.length === 1 ? 'track' : 'tracks'} · Public on Vine
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onTogglePlaylistVisibility(pl.id, 'private')}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[10px] text-[#9CA3AF] hover:text-white shrink-0"
+                              title="Switch to Private"
+                            >
+                              <Lock className="w-3 h-3" />
+                              <span>Make Private</span>
+                            </button>
+                          </div>
+
+                          {pl.vibeNote?.comment && (
+                            <p className="text-xs text-[#E08E45]/90 italic">
+                              &ldquo;{pl.vibeNote.comment}&rdquo;
+                            </p>
+                          )}
+
+                          {pl.tracks.length > 0 && (
+                            <div className="space-y-1 text-[11px] text-[#D1D5DB]">
+                              {pl.tracks.slice(0, 4).map((t, i) => (
+                                <div key={`${pl.id}-${t.id}-${i}`} className="truncate text-[#9CA3AF]">
+                                  <span className="font-mono text-[10px] text-[#6B7280] mr-1.5">
+                                    {i + 1}.
+                                  </span>
+                                  <span className="text-[#F3F4F6]">{t.title}</span> — {t.artist}
+                                </div>
+                              ))}
+                              {pl.tracks.length > 4 && (
+                                <div className="text-[10px] text-[#6B7280]">
+                                  +{pl.tracks.length - 4} more tracks
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {pl.tracks.length > 0 && (
+                            <div className="flex items-center gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onUsePlaylistAsQueue(pl);
+                                  onPlayPlaylistTracks(pl.tracks);
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#E08E45] text-[#0B0C0E] text-xs font-semibold hover:bg-[#EB9F59]"
+                              >
+                                <Play className="w-3 h-3 fill-current" />
+                                <span>Play Mix</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onUsePlaylistAsQueue(pl)}
+                                className="px-2.5 py-1 rounded-md bg-[#181B22] border border-white/10 text-xs text-[#D1D5DB] hover:text-white"
+                              >
+                                Use as Queue
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+
+                      {remotePublic.map((vp) => (
+                        <div
+                          key={vp.id}
+                          className="rounded-lg bg-[#0B0C0E] border border-white/[0.08] p-4 space-y-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                              <span className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
+                                {vp.name}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#9CA3AF] mt-0.5">
+                              <span className="font-mono text-[#E08E45]">@{vp.ownerHandle || vp.ownerName}</span> ·{' '}
+                              {vp.trackCount} {vp.trackCount === 1 ? 'track' : 'tracks'}
+                            </div>
+                          </div>
+                          {vp.vibeComment && (
+                            <p className="text-xs text-[#E08E45]/90 italic">&ldquo;{vp.vibeComment}&rdquo;</p>
+                          )}
+                          {vp.sampleTracks.length > 0 && (
+                            <div className="space-y-1 text-[11px] text-[#9CA3AF]">
+                              {vp.sampleTracks.slice(0, 4).map((line, i) => (
+                                <div key={`${vp.id}-t-${i}`} className="truncate">
+                                  <span className="font-mono text-[10px] text-[#6B7280] mr-1.5">{i + 1}.</span>
+                                  {line}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
 
               {user && myProfile && (

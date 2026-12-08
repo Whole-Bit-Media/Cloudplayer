@@ -537,6 +537,22 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
   }
 
+  /**
+   * Resolves the raw local File object for live peer-to-peer streaming to another online FAZE user.
+   */
+  async resolveRawFile(trackId: string): Promise<File | null> {
+    const direct = this.files.get(trackId);
+    if (direct) return direct;
+    const handle = this.handles.get(trackId);
+    if (!handle) return null;
+    try {
+      await this.ensureHandleReadPermission(trackId, handle);
+      return await handle.getFile();
+    } catch {
+      return null;
+    }
+  }
+
   async getStreamUrl(track: Track): Promise<StreamResolution> {
     const handle = this.handles.get(track.id);
     if (handle) {

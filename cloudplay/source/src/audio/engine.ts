@@ -39,11 +39,14 @@ export class WebAudioEngine implements IAudioEngine {
   private fadeTimer: number | null = null;
   private isCrossfading = false;
   private crossfadeTriggeredForCurrent = false;
+  private skipCrossfadeForCurrent = false;
+  private seekGraceUntil = 0;
 
   private volume = 0.8;
   private muted = false;
   private crossfadeEnabled = true;
   private crossfadeSeconds = 6;
+  private suppressCrossfade = false;
   private eqGains: number[] = EQ_FREQUENCIES.map(() => 0);
   private loading = false;
 
@@ -142,9 +145,16 @@ export class WebAudioEngine implements IAudioEngine {
 
       this.emit('timeupdate', { currentTime, duration });
 
-      // Trigger crossfade near end of track if track is at least 2x fade length
+      // Trigger crossfade near end of audio track if track is at least 2x fade length.
+      // Never cut off video playback, Loop One items, or tracks right after a manual playhead seek.
+      const isVideoDeck = deck.expectVideo || deck.el.videoWidth > 0;
+      const withinSeekGrace = performance.now() < this.seekGraceUntil;
       if (
         !deck.isLiveStream &&
+        !isVideoDeck &&
+        !this.suppressCrossfade &&
+        !this.skipCrossfadeForCurrent &&
+        !withinSeekGrace &&
         this.crossfadeEnabled &&
         !this.crossfadeTriggeredForCurrent &&
         duration > this.crossfadeSeconds * 2 &&
@@ -158,7 +168,9 @@ export class WebAudioEngine implements IAudioEngine {
 
     deck.el.addEventListener('ended', () => {
       if (this.activeIdx !== deckIdx) return;
-      if (!this.crossfadeTriggeredForCurrent) {
+      if (!this.isCrossfading) {
+        this.crossfadeTriggeredForCurrent = false;
+        this.skipCrossfadeForCurrent = false;
         this.emit('ended', undefined);
       }
       this.emitState();
@@ -351,6 +363,7 @@ export class WebAudioEngine implements IAudioEngine {
 
       this.activeIdx = nextIdx;
       this.crossfadeTriggeredForCurrent = false;
+      this.skipCrossfadeForCurrent = false;
       this.isCrossfading = true;
 
       try {
@@ -391,6 +404,7 @@ export class WebAudioEngine implements IAudioEngine {
 
       this.activeIdx = nextIdx;
       this.crossfadeTriggeredForCurrent = false;
+      this.skipCrossfadeForCurrent = false;
 
       await nextDeck.el.play();
     }
@@ -417,6 +431,44 @@ export class WebAudioEngine implements IAudioEngine {
     if (deck.gain && this.ctx) {
       deck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
       deck.gain.gain.setValueAtTime(1, this.ctx.currentTime);
+    }
+    await deck.el.play();
+    this.emitState();
+  }
+
+  /**
+   * Restarts the active deck cleanly from 0:00 without unloading or revoking
+   * its media stream — ideal for Loop One and single-video repeat.
+   */
+  async restartCurrent(): Promise<void> {
+    this.ensureAudioGraph();
+    if (this.ctx && this.ctx.state === 'suspended') {
+      await this.ctx.resume();
+    }
+    const deck = this.decks[this.activeIdx];
+    if (!deck.url) {
+      throw new Error('No active deck media to restart');
+    }
+    const otherDeck = this.decks[this.activeIdx === 0 ? 1 : 0];
+    this.clearFadeTimer();
+    if (otherDeck.url) {
+      this.cleanupDeck(otherDeck);
+    }
+    if (deck.gain && this.ctx) {
+      deck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+      deck.gain.gain.setValueAtTime(1, this.ctx.currentTime);
+    }
+    if (otherDeck.gain && this.ctx) {
+      otherDeck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+      otherDeck.gain.gain.setValueAtTime(0, this.ctx.currentTime);
+    }
+    this.crossfadeTriggeredForCurrent = false;
+    this.skipCrossfadeForCurrent = false;
+    this.seekGraceUntil = performance.now() + 800;
+    try {
+      deck.el.currentTime = 0;
+    } catch {
+      // Ignore if unseekable
     }
     await deck.el.play();
     this.emitState();
@@ -478,8 +530,27 @@ export class WebAudioEngine implements IAudioEngine {
     if (!deck.url || deck.isLiveStream) return;
     const dur = Number.isFinite(deck.el.duration) ? deck.el.duration : 0;
     if (dur <= 0) return;
-    deck.el.currentTime = Math.max(0, Math.min(dur, seconds));
+
+    // Cancel any premature crossfade or in-flight crossfade load when user seeks manually
+    if (this.isCrossfading || this.loading) {
+      this.playGeneration++;
+      this.loading = false;
+      this.clearFadeTimer();
+      const otherDeck = this.decks[this.activeIdx === 0 ? 1 : 0];
+      if (otherDeck.url) this.cleanupDeck(otherDeck);
+      if (deck.gain && this.ctx) {
+        deck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+        deck.gain.gain.setValueAtTime(1, this.ctx.currentTime);
+      }
+      this.emitState();
+    }
+
+    const target = Math.max(0, Math.min(dur, seconds));
+    deck.el.currentTime = target;
     this.crossfadeTriggeredForCurrent = false;
+    // Prevent premature crossfade immediately after seeking or when seeking into the outro tail
+    this.seekGraceUntil = performance.now() + 1800;
+    this.skipCrossfadeForCurrent = dur - target <= this.crossfadeSeconds + 1.5;
     this.emit('timeupdate', { currentTime: deck.el.currentTime, duration: dur });
   }
 
@@ -515,6 +586,10 @@ export class WebAudioEngine implements IAudioEngine {
   setCrossfadeSeconds(seconds: number): void {
     this.crossfadeSeconds = Math.max(1, Math.min(15, Math.round(seconds)));
     this.emitState();
+  }
+
+  setSuppressCrossfade(suppress: boolean): void {
+    this.suppressCrossfade = suppress;
   }
 
   setEqBand(index: number, gainDb: number): void {

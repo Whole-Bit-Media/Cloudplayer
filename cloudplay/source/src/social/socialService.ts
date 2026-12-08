@@ -23,15 +23,18 @@ import {
   DEFAULT_SOCIAL_SETTINGS,
   encodeFurnitureItem,
   FazeShareDoc,
+  FazeShareStreamStatus,
   FazeShareTarget,
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
   normalizeFazeHandle,
+  PresenceStatus,
   PublicProfileDoc,
   RehearsalJournalNote,
   RoomFurnitureItem,
   SocialUserSettings,
+  VinePlaylistDoc,
   WormEntryDoc,
 } from './types';
 
@@ -200,11 +203,18 @@ export function subscribePublicProfiles(
   onError?: (err: unknown) => void
 ): () => void {
   const path = 'publicProfiles';
-  const q = query(collection(db, path), where('isPublic', '==', true), limit(16));
+  const q = query(collection(db, path), where('isPublic', '==', true), limit(24));
   return onSnapshot(
     q,
     (snap) => {
-      const list: PublicProfileDoc[] = snap.docs.map((d) => d.data() as PublicProfileDoc);
+      const list: PublicProfileDoc[] = snap.docs.map((d) => {
+        const data = d.data();
+        const ts = data.updatedAt as Timestamp | null | undefined;
+        return {
+          ...(data as PublicProfileDoc),
+          lastSeenMs: ts?.toMillis ? ts.toMillis() : Date.now(),
+        };
+      });
       onUpdate(list);
     },
     (err) => {
@@ -212,6 +222,18 @@ export function subscribePublicProfiles(
       else handleFirestoreError(err, OperationType.LIST, path);
     }
   );
+}
+
+/** Refreshes the user's online presence timestamp so peers know they are live and ready to stream. */
+export async function heartbeatPresence(
+  uid: string,
+  status: PresenceStatus = 'here'
+): Promise<void> {
+  try {
+    await updatePublicProfile(uid, { status });
+  } catch {
+    // Non-blocking heartbeat
+  }
 }
 
 // ─── Firestore Private User Settings ───
@@ -723,6 +745,12 @@ export async function sendFazeShare(params: {
       160
     ),
     note: clampStr(params.note, 240),
+    requiresLiveStream: Boolean(params.target.requiresLiveStream),
+    localTrackId: clampStr(params.target.localTrackId, 240),
+    streamStatus: 'queued' as FazeShareStreamStatus,
+    acknowledged: false,
+    webrtcOffer: '',
+    webrtcAnswer: '',
     createdAt: serverTimestamp(),
   };
 
@@ -740,6 +768,30 @@ export async function sendFazeShare(params: {
   }
 }
 
+export async function updateFazeShare(
+  shareId: string,
+  patch: Partial<
+    Pick<
+      FazeShareDoc,
+      'acknowledged' | 'streamStatus' | 'webrtcOffer' | 'webrtcAnswer' | 'recipientUid'
+    >
+  >
+): Promise<void> {
+  const path = `fazeShares/${shareId}`;
+  const cleanPatch: UpdateData<DocumentData> = {};
+  if (patch.acknowledged !== undefined) cleanPatch.acknowledged = Boolean(patch.acknowledged);
+  if (patch.streamStatus !== undefined) cleanPatch.streamStatus = patch.streamStatus;
+  if (patch.webrtcOffer !== undefined) cleanPatch.webrtcOffer = patch.webrtcOffer.slice(0, 20000);
+  if (patch.webrtcAnswer !== undefined) cleanPatch.webrtcAnswer = patch.webrtcAnswer.slice(0, 20000);
+  if (patch.recipientUid !== undefined) cleanPatch.recipientUid = clampStr(patch.recipientUid, 128);
+  if (Object.keys(cleanPatch).length === 0) return;
+  try {
+    await updateDoc(doc(db, 'fazeShares', shareId), cleanPatch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export function subscribeFazeShares(
   uid: string,
   myHandle: string,
@@ -752,6 +804,14 @@ export function subscribeFazeShares(
 
   const toDoc = (id: string, data: DocumentData): FazeShareDoc => {
     const ts = data.createdAt as Timestamp | null | undefined;
+    const rawStatus = String(data.streamStatus ?? 'queued');
+    const streamStatus: FazeShareStreamStatus =
+      rawStatus === 'requested' ||
+      rawStatus === 'offering' ||
+      rawStatus === 'streaming' ||
+      rawStatus === 'completed'
+        ? rawStatus
+        : 'queued';
     return {
       id,
       senderUid: String(data.senderUid ?? ''),
@@ -770,6 +830,12 @@ export function subscribeFazeShares(
       youtubePlaylistId: String(data.youtubePlaylistId ?? ''),
       matchKey: String(data.matchKey ?? ''),
       note: String(data.note ?? ''),
+      requiresLiveStream: Boolean(data.requiresLiveStream),
+      localTrackId: String(data.localTrackId ?? ''),
+      streamStatus,
+      acknowledged: Boolean(data.acknowledged),
+      webrtcOffer: String(data.webrtcOffer ?? ''),
+      webrtcAnswer: String(data.webrtcAnswer ?? ''),
       createdAtMs: ts?.toMillis ? ts.toMillis() : Date.now(),
     };
   };
@@ -840,4 +906,106 @@ export async function deleteFazeShare(shareId: string): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
+}
+
+// ─── Proxy Vine Public Playlists ───
+
+function makeVinePlaylistDocId(ownerUid: string, playlistId: string): string {
+  const cleanUid = ownerUid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const cleanPl = playlistId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  return `vine_${cleanUid}_${cleanPl}`;
+}
+
+export async function publishVinePlaylist(params: {
+  ownerUid: string;
+  ownerName: string;
+  ownerHandle: string;
+  playlistId: string;
+  name: string;
+  tracks: Track[];
+  vibeComment?: string;
+  genreTags?: string[];
+}): Promise<void> {
+  const docId = makeVinePlaylistDocId(params.ownerUid, params.playlistId);
+  const path = `vinePlaylists/${docId}`;
+  const ref = doc(db, 'vinePlaylists', docId);
+  try {
+    const existingSnap = await getDoc(ref);
+    const sampleTracks = params.tracks
+      .slice(0, 10)
+      .map((t) => clampStr(`${t.title} — ${t.artist}`, 140))
+      .filter(Boolean);
+    const genreTags = (params.genreTags ?? [])
+      .slice(0, 5)
+      .map((g) => clampStr(g, 40))
+      .filter(Boolean);
+
+    const payload = {
+      playlistId: clampStr(params.playlistId, 64),
+      ownerUid: params.ownerUid,
+      ownerName: clampStr(params.ownerName || 'Listener', 60) || 'Listener',
+      ownerHandle: normalizeFazeHandle(params.ownerHandle || params.ownerName) || 'listener',
+      name: clampStr(params.name || 'Public Mix', 80) || 'Public Mix',
+      trackCount: Math.max(0, Math.min(5000, params.tracks.length)),
+      vibeComment: clampStr(params.vibeComment, 220),
+      genreTags,
+      sampleTracks,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingSnap.exists()) {
+      await updateDoc(ref, payload);
+    } else {
+      await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function unpublishVinePlaylist(ownerUid: string, playlistId: string): Promise<void> {
+  const docId = makeVinePlaylistDocId(ownerUid, playlistId);
+  const path = `vinePlaylists/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'vinePlaylists', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeVinePlaylists(
+  onUpdate: (lists: VinePlaylistDoc[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = 'vinePlaylists';
+  const q = query(collection(db, path), limit(40));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const lists: VinePlaylistDoc[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const ts = data.updatedAt as Timestamp | null | undefined;
+          return {
+            id: d.id,
+            playlistId: String(data.playlistId ?? d.id),
+            ownerUid: String(data.ownerUid ?? ''),
+            ownerName: String(data.ownerName ?? 'Listener'),
+            ownerHandle: String(data.ownerHandle ?? ''),
+            name: String(data.name ?? 'Public Mix'),
+            trackCount: Number(data.trackCount ?? 0),
+            vibeComment: String(data.vibeComment ?? ''),
+            genreTags: Array.isArray(data.genreTags) ? data.genreTags.map(String) : [],
+            sampleTracks: Array.isArray(data.sampleTracks) ? data.sampleTracks.map(String) : [],
+            updatedAtMs: ts?.toMillis ? ts.toMillis() : Date.now(),
+          };
+        })
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onUpdate(lists);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else handleFirestoreError(err, OperationType.LIST, path);
+    }
+  );
 }

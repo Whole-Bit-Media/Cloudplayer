@@ -161,7 +161,7 @@ export function VisualizerStage({
     const container = mountRef.current;
     if (!container) return;
 
-    const plugin: VisualizerPlugin = createVisualizerById(visualizerId);
+    let plugin: VisualizerPlugin = createVisualizerById(visualizerId);
     const processor = new AudioFrameProcessor();
     processorRef.current = processor;
     const isSoftGl = plugin.kind === '3d' && detectSoftwareWebGL();
@@ -171,20 +171,54 @@ export function VisualizerStage({
     const initH = Math.max(1, Math.floor(rect.height));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-    plugin.mount({
-      container,
-      width: initW,
-      height: initH,
-      dpr,
-      quality,
-    });
+    try {
+      plugin.mount({
+        container,
+        width: initW,
+        height: initH,
+        dpr,
+        quality,
+      });
+    } catch (err) {
+      console.warn('[VisualizerStage] 3D/WebGL mount failed, falling back to 2D spectrum:', err);
+      try {
+        plugin.dispose();
+      } catch {
+        // Ignore cleanup errors
+      }
+      container.innerHTML = '';
+      if (visualizerId !== '2d-spectrum') {
+        onSelectVisualizer('2d-spectrum');
+        return;
+      }
+      plugin = createVisualizerById('2d-spectrum');
+      try {
+        plugin.mount({ container, width: initW, height: initH, dpr, quality });
+      } catch {
+        return;
+      }
+    }
+
+    const canvasEl = container.querySelector('canvas');
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+      if (visualizerId !== '2d-spectrum') {
+        console.warn('[VisualizerStage] WebGL context lost — switching to Safe 2D spectrum');
+        onSelectVisualizer('2d-spectrum');
+      }
+    };
+    canvasEl?.addEventListener('webglcontextlost', handleContextLost);
 
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const w = Math.max(1, Math.floor(entry.contentRect.width));
       const h = Math.max(1, Math.floor(entry.contentRect.height));
-      plugin.resize(w, h, Math.min(window.devicePixelRatio || 1, 2));
+      try {
+        plugin.resize(w, h, Math.min(window.devicePixelRatio || 1, 2));
+      } catch {
+        // Ignore transient resize errors
+      }
     });
     resizeObserver.observe(container);
 
@@ -237,14 +271,23 @@ export function VisualizerStage({
       const eqMid = ((gains[3] ?? 0) + (gains[4] ?? 0) + (gains[5] ?? 0) + (gains[6] ?? 0)) / 48;
       const eqHigh = ((gains[7] ?? 0) + (gains[8] ?? 0) + (gains[9] ?? 0)) / 36;
 
-      const sample = audioRef.current.getAnalysis(processor.freq, processor.wave);
-      const frame = processor.process(sample, delta, {
-        ...creativeRef.current,
-        eqLow,
-        eqMid,
-        eqHigh,
-      });
-      plugin.update(frame);
+      try {
+        const sample = audioRef.current.getAnalysis(processor.freq, processor.wave);
+        const frame = processor.process(sample, delta, {
+          ...creativeRef.current,
+          eqLow,
+          eqMid,
+          eqHigh,
+        });
+        plugin.update(frame);
+      } catch (err) {
+        console.warn('[VisualizerStage] Render frame error, switching to safe 2D mode:', err);
+        disposed = true;
+        if (visualizerId !== '2d-spectrum') {
+          onSelectVisualizer('2d-spectrum');
+        }
+        return;
+      }
       scheduleNext();
     };
 
@@ -266,11 +309,16 @@ export function VisualizerStage({
       processorRef.current = null;
       cancelAnimationFrame(rafId);
       window.clearTimeout(timeoutId);
+      canvasEl?.removeEventListener('webglcontextlost', handleContextLost);
       document.removeEventListener('visibilitychange', onVisibility);
       resizeObserver.disconnect();
-      plugin.dispose();
+      try {
+        plugin.dispose();
+      } catch {
+        // Ignore teardown errors
+      }
     };
-  }, [visualizerId, quality]);
+  }, [visualizerId, quality, onSelectVisualizer]);
 
   const activeMeta = VISUALIZER_PLUGINS.find((v) => v.id === visualizerId) ?? VISUALIZER_PLUGINS[0];
   const pastSlice = queue.past.slice(-2).reverse();

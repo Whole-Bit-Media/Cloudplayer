@@ -54,9 +54,32 @@ export interface PublicProfileDoc {
   nowPlayingArtwork: string;
   nowPlayingMatchKey: string;
   furnitureItems: string[]; // encoded "kind:x:z:rot:color"
+  lastSeenMs?: number;
+}
+
+/** A FAZE user is treated as online & stream-ready when their status is not 'gone' and heartbeat is within 3 minutes. */
+export const ONLINE_PRESENCE_WINDOW_MS = 180_000;
+
+export function isProfileOnline(
+  profile: PublicProfileDoc | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!profile) return false;
+  if (profile.status === 'gone') return false;
+  if (typeof profile.lastSeenMs !== 'number' || profile.lastSeenMs <= 0) {
+    return profile.status === 'here' || profile.status === 'busy';
+  }
+  return nowMs - profile.lastSeenMs <= ONLINE_PRESENCE_WINDOW_MS;
 }
 
 export type FazeShareItemType = 'track' | 'video' | 'image' | 'album' | 'artist' | 'playlist';
+
+export type FazeShareStreamStatus =
+  | 'queued'
+  | 'requested'
+  | 'offering'
+  | 'streaming'
+  | 'completed';
 
 export interface FazeShareTarget {
   itemType: FazeShareItemType;
@@ -69,6 +92,10 @@ export interface FazeShareTarget {
   youtubeVideoId?: string;
   youtubePlaylistId?: string;
   matchKey?: string;
+  /** True when the item lives only on the sender's device and requires both users online to stream live. */
+  requiresLiveStream?: boolean;
+  /** Sender's local catalog track ID so their app can stream the raw file on demand. */
+  localTrackId?: string;
 }
 
 export interface FazeShareDoc {
@@ -89,6 +116,12 @@ export interface FazeShareDoc {
   youtubePlaylistId: string;
   matchKey: string;
   note: string;
+  requiresLiveStream: boolean;
+  localTrackId: string;
+  streamStatus: FazeShareStreamStatus;
+  acknowledged: boolean;
+  webrtcOffer: string;
+  webrtcAnswer: string;
   createdAtMs: number;
 }
 
@@ -235,6 +268,21 @@ export interface RehearsalJournalNote {
   text: string;
   starred: boolean;
   createdAt: string;
+}
+
+export interface VinePlaylistDoc {
+  id: string;
+  playlistId: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerHandle: string;
+  name: string;
+  trackCount: number;
+  vibeComment: string;
+  genreTags: string[];
+  /** Compact "Title — Artist" preview lines (up to 10) */
+  sampleTracks: string[];
+  updatedAtMs: number;
 }
 
 export function encodeFurnitureItem(item: RoomFurnitureItem): string {

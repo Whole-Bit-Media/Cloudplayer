@@ -1,14 +1,19 @@
+import { PlaylistVibeNote } from '../social/playlistAi';
 import { NativeLikeSyncStatus, Track } from '../sources/types';
 
 /* -------------------------------------------------------------------------- */
 /* Saved Playlists Store (with non-deletable built-in Favorites)              */
 /* -------------------------------------------------------------------------- */
 
+export type PlaylistVisibility = 'public' | 'private';
+
 export interface SavedPlaylist {
   id: string;
   name: string;
   builtIn?: boolean;
+  visibility?: PlaylistVisibility;
   tracks: Track[];
+  vibeNote?: PlaylistVibeNote;
   updatedAt: string;
 }
 
@@ -43,7 +48,25 @@ export class PlaylistStore {
     try {
       const raw = localStorage.getItem(PLAYLISTS_KEY);
       if (raw) {
-        this.playlists = JSON.parse(raw) as SavedPlaylist[];
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          this.playlists = parsed
+            .filter((item): item is SavedPlaylist => Boolean(item && typeof item === 'object' && typeof (item as SavedPlaylist).id === 'string'))
+            .map((p) => ({
+              ...p,
+              name: typeof p.name === 'string' && p.name.trim() ? p.name : 'Playlist',
+              visibility: p.visibility === 'public' ? 'public' : 'private',
+              tracks: Array.isArray(p.tracks) ? p.tracks : [],
+              vibeNote:
+                p.vibeNote && typeof p.vibeNote === 'object'
+                  ? {
+                      ...p.vibeNote,
+                      genreTags: Array.isArray(p.vibeNote.genreTags) ? p.vibeNote.genreTags : [],
+                    }
+                  : undefined,
+              updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+            }));
+        }
       }
     } catch {
       this.playlists = [];
@@ -54,6 +77,7 @@ export class PlaylistStore {
         id: FAVORITES_ID,
         name: 'Favorites',
         builtIn: true,
+        visibility: 'private',
         tracks: [],
         updatedAt: new Date().toISOString(),
       });
@@ -70,24 +94,63 @@ export class PlaylistStore {
   }
 
   list(): SavedPlaylist[] {
-    return this.playlists.map((p) => ({ ...p, tracks: [...p.tracks] }));
+    return this.playlists.map((p) => ({
+      ...p,
+      visibility: p.visibility === 'public' ? 'public' : 'private',
+      tracks: [...p.tracks],
+      vibeNote: p.vibeNote ? { ...p.vibeNote, genreTags: [...p.vibeNote.genreTags] } : undefined,
+    }));
   }
 
   get(id: string): SavedPlaylist | undefined {
     return this.playlists.find((p) => p.id === id);
   }
 
-  create(name: string, initialTracks: Track[] = []): SavedPlaylist {
-    const trimmed = name.trim() || 'Untitled Playlist';
+  create(
+    name: string,
+    initialTracks: Track[] = [],
+    visibility: PlaylistVisibility = 'private'
+  ): SavedPlaylist {
+    const customCount = this.playlists.filter((p) => !p.builtIn).length;
+    const trimmed = name.trim() || `Playlist ${customCount + 1}`;
     const pl: SavedPlaylist = {
       id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: trimmed,
+      visibility,
       tracks: [...initialTracks],
       updatedAt: new Date().toISOString(),
     };
     this.playlists.push(pl);
     this.save();
     return pl;
+  }
+
+  rename(id: string, name: string): boolean {
+    if (id === FAVORITES_ID) return false;
+    const pl = this.playlists.find((p) => p.id === id);
+    const trimmed = name.trim();
+    if (!pl || !trimmed) return false;
+    pl.name = trimmed;
+    pl.updatedAt = new Date().toISOString();
+    this.save();
+    return true;
+  }
+
+  setVisibility(id: string, visibility: PlaylistVisibility): SavedPlaylist[] {
+    const pl = this.playlists.find((p) => p.id === id);
+    if (!pl) return this.list();
+    pl.visibility = visibility;
+    pl.updatedAt = new Date().toISOString();
+    this.save();
+    return this.list();
+  }
+
+  setVibeNote(id: string, vibeNote: PlaylistVibeNote | undefined): SavedPlaylist[] {
+    const pl = this.playlists.find((p) => p.id === id);
+    if (!pl) return this.list();
+    pl.vibeNote = vibeNote;
+    this.save();
+    return this.list();
   }
 
   delete(id: string): boolean {
@@ -255,6 +318,7 @@ export interface PersistedSettings {
   visualizerQuality: 'low' | 'med' | 'high';
   playMode: 'playlist' | 'random' | 'sources';
   repeatMode?: 'off' | 'all' | 'one';
+  loopCount?: number;
 }
 
 export function loadSettings(): Partial<PersistedSettings> {

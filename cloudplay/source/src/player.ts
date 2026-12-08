@@ -76,6 +76,7 @@ export class CloudPlayer {
     });
 
     this.youtube.subscribe(() => this.notify());
+    this.syncDeckLoopState();
   }
 
   registerProvider(provider: MusicSourceProvider): void {
@@ -186,9 +187,45 @@ export class CloudPlayer {
     return out;
   }
 
+  getCheckedSourcesCount(): number {
+    let count = 0;
+    for (const p of this.providers.values()) {
+      if (p.authState() === 'connected' && this.enabledSourceIds.has(p.descriptor.id)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  getCheckedCatalog(): Track[] {
+    return this.allTracks.filter(
+      (t) => t.mediaKind !== 'image' && this.enabledSourceIds.has(t.sourceId)
+    );
+  }
+
   queueUpNext(track: Track): void {
-    this.queue.enqueueNext(track);
+    this.queue.enqueueNext(track, this.getActivePool());
     this.notify();
+  }
+
+  queueToEnd(track: Track): void {
+    this.queue.enqueue(track, this.getActivePool());
+    this.notify();
+  }
+
+  setPlaylistAsQueue(tracks: Track[]): void {
+    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    this.queue.syncPlaylistQueue(playable);
+    this.notify();
+  }
+
+  insertSimilarTracksRandomly(tracks: Track[]): Track[] {
+    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    const inserted = this.queue.insertRandomly(playable, this.getActivePool());
+    if (inserted.length > 0) {
+      this.notify();
+    }
+    return inserted;
   }
 
   async searchAllSources(query: string): Promise<Track[]> {
@@ -220,9 +257,27 @@ export class CloudPlayer {
     this.notify();
   }
 
+  private syncDeckLoopState(): void {
+    const effectiveMode: RepeatMode = this.jamLoopLocked ? 'off' : this.queue.getRepeatMode();
+    const loopCount = this.queue.getLoopCount();
+    this.audio.setSuppressCrossfade(effectiveMode === 'one');
+    this.youtube.setLoopMode(effectiveMode, loopCount);
+  }
+
   setRepeatMode(mode: RepeatMode): void {
     this.queue.setRepeatMode(mode, this.getActivePool());
+    this.syncDeckLoopState();
     this.notify();
+  }
+
+  setLoopCount(count: number): void {
+    this.queue.setLoopCount(count);
+    this.syncDeckLoopState();
+    this.notify();
+  }
+
+  getLoopCount(): number {
+    return this.queue.getLoopCount();
   }
 
   cycleRepeatMode(): RepeatMode {
@@ -238,6 +293,7 @@ export class CloudPlayer {
 
   setJamLoopLocked(locked: boolean): void {
     this.jamLoopLocked = locked;
+    this.syncDeckLoopState();
     this.notify();
   }
 
@@ -282,14 +338,31 @@ export class CloudPlayer {
   }
 
   async playTrack(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
+    this.syncDeckLoopState();
     this.queue.playNow(track, this.getActivePool());
     this.notify();
     await this.playWithFallback(track, options?.crossfade, options?.startAt);
   }
 
+  /**
+   * Plays a specific track while scoping the active queue to the surrounding list
+   * (for example, all videos in the Video tab or all songs in a Genre/Playlist),
+   * so Loop All loops through that exact list and Loop One loops that single item.
+   */
+  async playTrackInList(track: Track, list: Track[]): Promise<void> {
+    const playable = list.filter((t) => t.mediaKind !== 'image');
+    const idx = playable.findIndex((t) => t.id === track.id);
+    if (playable.length > 0 && idx >= 0) {
+      await this.playTrackList(playable, idx);
+      return;
+    }
+    await this.playTrack(track);
+  }
+
   async playTrackList(tracks: Track[], startIndex = 0): Promise<void> {
     const playable = tracks.filter((t) => t.mediaKind !== 'image');
     if (playable.length === 0) return;
+    this.syncDeckLoopState();
     this.queue.setManualQueue(playable);
     this.queue.setMode('playlist', playable);
     const target = playable[Math.max(0, Math.min(startIndex, playable.length - 1))];
@@ -306,10 +379,31 @@ export class CloudPlayer {
     });
     this.notify();
     if (!nextTrack) return;
+
     const isSingleRepeat = isAutoAdvance && nextTrack.id === prevCurrentId;
+    if (isSingleRepeat) {
+      if (this.youtube.getSnapshot().active && (nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId)) {
+        this.youtube.restartCurrent();
+        this.notify();
+        return;
+      }
+      if (!nextTrack.youtubeVideoId && !nextTrack.youtubePlaylistId) {
+        try {
+          await this.audio.restartCurrent();
+          this.notify();
+          return;
+        } catch {
+          // Fall back to full source reload below if deck was unloaded
+        }
+      }
+    }
+
+    const nextIsVideo =
+      nextTrack.mediaKind === 'video' ||
+      Boolean(nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId);
     await this.playWithFallback(
       nextTrack,
-      isSingleRepeat ? false : (useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled),
+      isSingleRepeat || nextIsVideo ? false : (useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled),
       0
     );
   }

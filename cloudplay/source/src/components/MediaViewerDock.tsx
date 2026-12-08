@@ -37,8 +37,10 @@ interface MediaViewerDockProps {
   onVideoEnded?: () => void;
   onSendTrackToFaze?: (track: Track) => void;
   repeatMode?: RepeatMode;
+  loopCount?: number;
   inActiveJam?: boolean;
   onCycleRepeatMode?: () => void;
+  onSetLoopCount?: (count: number) => void;
 }
 
 /**
@@ -64,17 +66,29 @@ export function MediaViewerDock({
   onVideoEnded,
   onSendTrackToFaze,
   repeatMode = 'all',
+  loopCount = 0,
   inActiveJam = false,
   onCycleRepeatMode,
+  onSetLoopCount,
 }: MediaViewerDockProps) {
   const videoHostRef = useRef<HTMLDivElement | null>(null);
+  const slideshowLoopsRef = useRef(0);
   const [sizeMode, setSizeMode] = useState<'compact' | 'expanded' | 'full'>('compact');
   const [minimized, setMinimized] = useState(false);
   const [zoomed, setZoomed] = useState(false);
   const [slideshow, setSlideshow] = useState(false);
   const [preferMode, setPreferMode] = useState<'video' | 'image'>('video');
 
-  const videoVisible = audioSnap.hasVideo && !youtubeActive;
+  const currentIsDirectVideo = Boolean(
+    currentVideoTrack &&
+      !youtubeActive &&
+      (currentVideoTrack.mediaKind === 'video' ||
+        /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2)$/i.test(
+          currentVideoTrack.format ?? ''
+        ))
+  );
+  const videoVisible =
+    (audioSnap.hasVideo || (audioSnap.loading && currentIsDirectVideo)) && !youtubeActive;
   const imageVisible = Boolean(activeImage);
 
   // Switch active viewer mode automatically when a new image opens or video starts
@@ -97,11 +111,11 @@ export function MediaViewerDock({
     prevVideoIdRef.current = videoVisible ? (currentVideoTrack?.id ?? null) : null;
   }, [videoVisible, currentVideoTrack]);
 
-  // Detect natural video ending to return to Visualizer
+  // Detect natural video ending to return to Visualizer (ignore brief loading gap between looped videos)
   const wasVideoActiveRef = useRef(false);
   const manualStopRef = useRef(false);
   useEffect(() => {
-    if (wasVideoActiveRef.current && !videoVisible) {
+    if (wasVideoActiveRef.current && !videoVisible && !audioSnap.loading) {
       setSizeMode('compact');
       if (!manualStopRef.current && !imageVisible) {
         onVideoEnded?.();
@@ -109,7 +123,7 @@ export function MediaViewerDock({
       manualStopRef.current = false;
     }
     wasVideoActiveRef.current = videoVisible;
-  }, [videoVisible, imageVisible, onVideoEnded]);
+  }, [videoVisible, audioSnap.loading, imageVisible, onVideoEnded]);
 
   const showingImage = imageVisible && (preferMode === 'image' || !videoVisible);
   const showingVideo = videoVisible && !showingImage;
@@ -137,19 +151,32 @@ export function MediaViewerDock({
     };
   }, [engine, showingVideo, audioSnap.activeDeck, currentVideoTrack?.id]);
 
-  // Slideshow auto-advance for Images Viewer (respects Loop Off / All / One)
+  // Slideshow auto-advance for Images Viewer (respects Loop Off / All / One + Loop Times 0=∞)
+  useEffect(() => {
+    slideshowLoopsRef.current = 0;
+  }, [slideshow, repeatMode, loopCount]);
+
   useEffect(() => {
     if (!slideshow || !showingImage || imageTotal <= 1) return;
     if (!inActiveJam && repeatMode === 'one') return;
     const timer = window.setInterval(() => {
-      if (!inActiveJam && repeatMode === 'off' && imageIndex >= imageTotal - 1) {
-        setSlideshow(false);
-        return;
+      if (!inActiveJam && imageIndex >= imageTotal - 1) {
+        if (repeatMode === 'off') {
+          setSlideshow(false);
+          return;
+        }
+        if (repeatMode === 'all' && loopCount > 0) {
+          if (slideshowLoopsRef.current >= loopCount) {
+            setSlideshow(false);
+            return;
+          }
+          slideshowLoopsRef.current += 1;
+        }
       }
       onNextImage();
     }, 4500);
     return () => window.clearInterval(timer);
-  }, [slideshow, showingImage, imageTotal, imageIndex, repeatMode, inActiveJam, onNextImage]);
+  }, [slideshow, showingImage, imageTotal, imageIndex, repeatMode, loopCount, inActiveJam, onNextImage]);
 
   // Arrow keys & Escape when viewing images in Full Stage
   useEffect(() => {
@@ -385,25 +412,48 @@ export function MediaViewerDock({
                   <span>{zoomed ? 'Fit' : 'Zoom'}</span>
                 </button>
                 {!inActiveJam && onCycleRepeatMode && (
-                  <button
-                    type="button"
-                    onClick={onCycleRepeatMode}
-                    className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
-                      repeatMode !== 'off'
-                        ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
-                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
-                    }`}
-                    title="Cycle loop mode (Off → Loop All → Loop One)"
-                  >
-                    {repeatMode === 'one' ? (
-                      <Repeat1 className="w-3 h-3" />
-                    ) : (
-                      <Repeat className="w-3 h-3" />
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={onCycleRepeatMode}
+                      className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
+                        repeatMode !== 'off'
+                          ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
+                          : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                      }`}
+                      title="Cycle loop mode (Off → Loop All → Loop One)"
+                    >
+                      {repeatMode === 'one' ? (
+                        <Repeat1 className="w-3 h-3" />
+                      ) : (
+                        <Repeat className="w-3 h-3" />
+                      )}
+                      <span>
+                        {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
+                      </span>
+                    </button>
+                    {repeatMode !== 'off' && onSetLoopCount && (
+                      <label
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#181B22] border border-white/10"
+                        title="Loop times (0 = infinite)"
+                      >
+                        <span className="font-mono text-[10px] text-[#6B7280]">×</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={999}
+                          value={loopCount}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            onSetLoopCount(Number.isFinite(v) ? Math.max(0, Math.min(999, Math.floor(v))) : 0);
+                          }}
+                          className="w-9 bg-transparent font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none"
+                          aria-label="Loop times (0 for infinite)"
+                        />
+                        {loopCount === 0 && <span className="font-mono text-[10px] text-[#E08E45]">∞</span>}
+                      </label>
                     )}
-                    <span>
-                      {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
-                    </span>
-                  </button>
+                  </div>
                 )}
                 {imageTotal > 1 && (
                   <button
@@ -428,25 +478,48 @@ export function MediaViewerDock({
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 {!inActiveJam && onCycleRepeatMode && (
-                  <button
-                    type="button"
-                    onClick={onCycleRepeatMode}
-                    className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
-                      repeatMode !== 'off'
-                        ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
-                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
-                    }`}
-                    title="Cycle video loop mode (Off → Loop All → Loop One)"
-                  >
-                    {repeatMode === 'one' ? (
-                      <Repeat1 className="w-3 h-3" />
-                    ) : (
-                      <Repeat className="w-3 h-3" />
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={onCycleRepeatMode}
+                      className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
+                        repeatMode !== 'off'
+                          ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
+                          : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                      }`}
+                      title="Cycle video loop mode (Off → Loop All → Loop One)"
+                    >
+                      {repeatMode === 'one' ? (
+                        <Repeat1 className="w-3 h-3" />
+                      ) : (
+                        <Repeat className="w-3 h-3" />
+                      )}
+                      <span>
+                        {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
+                      </span>
+                    </button>
+                    {repeatMode !== 'off' && onSetLoopCount && (
+                      <label
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#181B22] border border-white/10"
+                        title="Loop times (0 = infinite)"
+                      >
+                        <span className="font-mono text-[10px] text-[#6B7280]">×</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={999}
+                          value={loopCount}
+                          onChange={(e) => {
+                            const v = Number(e.target.value);
+                            onSetLoopCount(Number.isFinite(v) ? Math.max(0, Math.min(999, Math.floor(v))) : 0);
+                          }}
+                          className="w-9 bg-transparent font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none"
+                          aria-label="Video loop times (0 for infinite)"
+                        />
+                        {loopCount === 0 && <span className="font-mono text-[10px] text-[#E08E45]">∞</span>}
+                      </label>
                     )}
-                    <span>
-                      {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
-                    </span>
-                  </button>
+                  </div>
                 )}
                 <button
                   type="button"

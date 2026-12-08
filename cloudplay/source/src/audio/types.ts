@@ -72,6 +72,7 @@ export interface IAudioEngine {
   ): Promise<void>;
   pause(): void;
   resume(): Promise<void>;
+  restartCurrent(): Promise<void>;
   togglePlayPause(): Promise<void>;
   stop(): void;
   fadeOutAndStop(fadeSeconds: number): void;
@@ -80,6 +81,7 @@ export interface IAudioEngine {
   setMuted(muted: boolean): void;
   setCrossfadeEnabled(enabled: boolean): void;
   setCrossfadeSeconds(seconds: number): void;
+  setSuppressCrossfade(suppress: boolean): void;
   setEqBand(index: number, gainDb: number): void;
   setEqGains(gains: number[]): void;
   getSnapshot(): AudioStateSnapshot;
