@@ -254,6 +254,7 @@ export interface PersistedSettings {
   visualizerId: string;
   visualizerQuality: 'low' | 'med' | 'high';
   playMode: 'playlist' | 'random' | 'sources';
+  repeatMode?: 'off' | 'all' | 'one';
 }
 
 export function loadSettings(): Partial<PersistedSettings> {

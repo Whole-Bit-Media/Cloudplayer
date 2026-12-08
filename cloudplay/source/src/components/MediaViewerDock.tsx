@@ -8,6 +8,8 @@ import {
   Minimize2,
   Pause,
   Play,
+  Repeat,
+  Repeat1,
   Send,
   X,
   ZoomIn,
@@ -15,6 +17,7 @@ import {
 } from 'lucide-react';
 import { WebAudioEngine } from '../audio/engine';
 import { AudioStateSnapshot } from '../audio/types';
+import { RepeatMode } from '../queue/queue';
 import { Track } from '../sources/types';
 
 interface MediaViewerDockProps {
@@ -33,6 +36,9 @@ interface MediaViewerDockProps {
   onStopVideo: () => void;
   onVideoEnded?: () => void;
   onSendTrackToFaze?: (track: Track) => void;
+  repeatMode?: RepeatMode;
+  inActiveJam?: boolean;
+  onCycleRepeatMode?: () => void;
 }
 
 /**
@@ -57,6 +63,9 @@ export function MediaViewerDock({
   onStopVideo,
   onVideoEnded,
   onSendTrackToFaze,
+  repeatMode = 'all',
+  inActiveJam = false,
+  onCycleRepeatMode,
 }: MediaViewerDockProps) {
   const videoHostRef = useRef<HTMLDivElement | null>(null);
   const [sizeMode, setSizeMode] = useState<'compact' | 'expanded' | 'full'>('compact');
@@ -128,14 +137,19 @@ export function MediaViewerDock({
     };
   }, [engine, showingVideo, audioSnap.activeDeck, currentVideoTrack?.id]);
 
-  // Slideshow auto-advance for Images Viewer
+  // Slideshow auto-advance for Images Viewer (respects Loop Off / All / One)
   useEffect(() => {
     if (!slideshow || !showingImage || imageTotal <= 1) return;
+    if (!inActiveJam && repeatMode === 'one') return;
     const timer = window.setInterval(() => {
+      if (!inActiveJam && repeatMode === 'off' && imageIndex >= imageTotal - 1) {
+        setSlideshow(false);
+        return;
+      }
       onNextImage();
     }, 4500);
     return () => window.clearInterval(timer);
-  }, [slideshow, showingImage, imageTotal, onNextImage]);
+  }, [slideshow, showingImage, imageTotal, imageIndex, repeatMode, inActiveJam, onNextImage]);
 
   // Arrow keys & Escape when viewing images in Full Stage
   useEffect(() => {
@@ -370,6 +384,27 @@ export function MediaViewerDock({
                   {zoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
                   <span>{zoomed ? 'Fit' : 'Zoom'}</span>
                 </button>
+                {!inActiveJam && onCycleRepeatMode && (
+                  <button
+                    type="button"
+                    onClick={onCycleRepeatMode}
+                    className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
+                      repeatMode !== 'off'
+                        ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
+                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title="Cycle loop mode (Off → Loop All → Loop One)"
+                  >
+                    {repeatMode === 'one' ? (
+                      <Repeat1 className="w-3 h-3" />
+                    ) : (
+                      <Repeat className="w-3 h-3" />
+                    )}
+                    <span>
+                      {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
+                    </span>
+                  </button>
+                )}
                 {imageTotal > 1 && (
                   <button
                     type="button"
@@ -391,14 +426,37 @@ export function MediaViewerDock({
               <div className="truncate">
                 {currentVideoTrack?.artist || 'Local Video'} · {currentVideoTrack?.format || 'VIDEO'} · EQ &amp; Visualizer Live
               </div>
-              <button
-                type="button"
-                onClick={() => void engine.togglePlayPause()}
-                className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1 shrink-0"
-              >
-                {audioSnap.playing ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                <span>{audioSnap.playing ? 'Pause' : 'Play'}</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!inActiveJam && onCycleRepeatMode && (
+                  <button
+                    type="button"
+                    onClick={onCycleRepeatMode}
+                    className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
+                      repeatMode !== 'off'
+                        ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
+                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title="Cycle video loop mode (Off → Loop All → Loop One)"
+                  >
+                    {repeatMode === 'one' ? (
+                      <Repeat1 className="w-3 h-3" />
+                    ) : (
+                      <Repeat className="w-3 h-3" />
+                    )}
+                    <span>
+                      {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void engine.togglePlayPause()}
+                  className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1"
+                >
+                  {audioSnap.playing ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  <span>{audioSnap.playing ? 'Pause' : 'Play'}</span>
+                </button>
+              </div>
             </>
           )}
         </div>

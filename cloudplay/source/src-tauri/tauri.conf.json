@@ -13,13 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "FAZER / CloudPlay v0.7.0",
+        "title": "FAZER / CloudPlay v0.8.0",
         "width": 1380,
         "height": 860,
         "minWidth": 1024,
         "minHeight": 680,
         "resizable": true,
-        "backgroundColor": "#0B0C0E"
+        "transparent": true,
+        "additionalBrowserArgs": "--disable-popup-blocking"
       }
     ],
     "security": {

@@ -101,8 +101,21 @@ export function normalizeFazeHandle(raw: string): string {
     .slice(0, 32);
 }
 
+export type ChameleonLayer = 'top' | 'bottom' | 'normal';
+
+export type StudioThemeId =
+  | 'studio-obsidian'
+  | 'film-noir'
+  | 'bioluminescent'
+  | 'blueprint'
+  | 'topographic'
+  | 'cosmic-chart'
+  | 'holographic-graphite'
+  | 'thermal-dusk';
+
 export interface SocialUserSettings {
   brandName: LooseBrandName;
+  themeId: StudioThemeId;
   friendRadius: 'local' | 'regional' | 'world';
   auditionSeconds: number;
   suggestionLimit: '1' | '2' | '3' | 'all';
@@ -110,12 +123,16 @@ export interface SocialUserSettings {
   mcAnnouncerEnabled: boolean;
   chameleonOpacity: number;
   chameleonEnabled: boolean;
+  chameleonLayer: ChameleonLayer;
+  chameleonClickThrough: boolean;
+  chameleonCompact: boolean;
   safetyStrictness: 'family' | 'standard' | 'relaxed';
   fontScale: 'compact' | 'standard' | 'large';
 }
 
 export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
   brandName: 'FAZER',
+  themeId: 'studio-obsidian',
   friendRadius: 'world',
   auditionSeconds: 12,
   suggestionLimit: '3',
@@ -123,6 +140,9 @@ export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
   mcAnnouncerEnabled: true,
   chameleonOpacity: 0.72,
   chameleonEnabled: false,
+  chameleonLayer: 'top',
+  chameleonClickThrough: false,
+  chameleonCompact: false,
   safetyStrictness: 'standard',
   fontScale: 'standard',
 };

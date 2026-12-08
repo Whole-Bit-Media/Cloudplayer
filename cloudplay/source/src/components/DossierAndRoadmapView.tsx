@@ -23,12 +23,12 @@ interface DossierAndRoadmapViewProps {
 
 const SHIPPED_GROUPS = [
   {
-    title: 'Multi-Source Audio Studio',
+    title: 'Multi-Source Media Studio & Loop Engine',
     items: [
-      'Dual-deck equal-power crossfade + 10-band parametric EQ unified with the 3D stage',
-      'Zero-copy multi-file local library with IndexedDB persistence & duplicate protection',
-      'Artist → Album → Track drill-down, web/uploaded artist photos, and Untitled/Various exceptions',
-      'iTunes XML, M3U8, WPL, RAM/RMP, OPML, SoundCloud JSON & YouTube Takeout importers',
+      'Dual-deck equal-power crossfade, Loop controls (Off / All / One, auto-disabled in Jams) & 10-band EQ',
+      'Zero-copy local media import (Audio, Video, Images) with native video viewer & dedicated Images tab',
+      'Multi-account switching (FAZE:Username\'s Tracks) + direct Send to FAZE @username drops',
+      'AI Style Atlas inspired studio themes (8 palettes) + transparent Chameleon On-Top / Behind desktop fixture',
     ],
   },
   {
@@ -37,7 +37,7 @@ const SHIPPED_GROUPS = [
       'Solo Rehearsals ("Haunted House" journal) vs. Live & Scheduled Firebase Jams (Pool Party / Hot Tub / Hot Mic)',
       'Song-attached Messaging, nested Sub Talks, and Unreal-style scrolling overlay over the visualizer',
       'Audition snippet preview button, Whispr open-mic requests, MC Announcer intros, and Presence lights',
-      'Worms discovery pool (tracking toward 100-vote Virus Stations), Ghost Train archives, & Chameleon transparency',
+      'Worms discovery pool (tracking toward 100-vote Virus Stations) & Ghost Train session archives',
     ],
   },
   {
@@ -63,27 +63,34 @@ const SHIPPED_GROUPS = [
 const ROADMAP_PHASES = [
   {
     phase: 'Phase 1',
-    title: 'Worms → 100+ Virus Stations & Cross-Site Priority Mixing',
+    title: 'Multi-Space UI Paradigm: Jams · Worms · Virus · Trains · Houses + Exit-Solo Auto-Connect',
     status: 'Next Up',
     detail:
-      'Auto-graduate 100-upvote Worm buckets into community stations; partner via OAuth with Bandcamp, SoundCloud, and major streaming catalogs so paid memberships mix first when appropriate.',
+      'Break social spaces into dedicated tabs (working codenames: Jams, Worms, Virus, Trains, Houses) so exiting Solo mode automatically triggers connecting actions—presence sync, serendipity radar, and neighbor visibility—while freeing up workspace navigation.',
   },
   {
     phase: 'Phase 2',
+    title: '100+ Virus Auto-Stations, Expanded AI Style Atlas Themes & Paid Cross-Site Mixing',
+    status: 'Planned',
+    detail:
+      'Auto-graduate 100-upvote Worm buckets into live community stations, expand user-selectable visual style packs inspired by the AI Style Atlas, and add OAuth priority mixing for Bandcamp, SoundCloud, and major catalogs.',
+  },
+  {
+    phase: 'Phase 3',
     title: 'Auto Beat-Match, Co-Vibrations & Phaser Rotator Schema',
     status: 'Planned',
     detail:
       'Shared BPM clock synchronization across Jam listeners, slow/fast co-vibration tempo transitions, live DJ handoffs, and dance-cam room switching.',
   },
   {
-    phase: 'Phase 3',
+    phase: 'Phase 4',
     title: 'Full Ghost Train Audio Replay & H3-30 Highlight Reels',
     status: 'Planned',
     detail:
       'Time-synced audio + conversation playback for archived Ghost Train sessions, solo Haunted House recordings, and continuous multimodal video safety monitoring.',
   },
   {
-    phase: 'Phase 4 (Extra)',
+    phase: 'Phase 5 (Extra)',
     title: 'Optional Rhythm-Synced Visualizers & Vibe-Coded Mini-Games',
     status: 'Future Extra',
     detail:

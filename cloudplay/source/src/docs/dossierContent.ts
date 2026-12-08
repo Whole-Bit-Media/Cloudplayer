@@ -21,14 +21,14 @@ Music streaming solved catalog access, but killed **shared discovery** and **col
 
 ---
 
-## 2. Shipped Now (v0.7.0 Live Prototype & Desktop Build)
+## 2. Shipped Now (v0.8.0 Live Prototype & Desktop Build)
 
-### Core Audio & Multi-Source Library
-- **Dual-Deck Equal-Power Crossfade & 10-Band Parametric EQ** unified directly with the 3D visual stage.
-- **Zero-Copy Multi-File Local Library** (IndexedDB handle persistence across restarts, duplicate fingerprinting, smart exceptions for Numbered, Untitled, and Various Artists collections).
-- **Artist → Album → Track Drill-Down** plus web-fetched and custom-uploaded Artist Photos (\`S\` / \`M\` / \`L\` / \`XL\`).
-- **Multi-Format Playlist Importer** (M3U/M3U8, iTunes XML with built-in location guide, WPL, RAM/RMP, OPML, SoundCloud JSON, YouTube Takeout History).
-- **Centered Queue Focus** (Past / Current / Up Next) + click-to-expand YouTube PiP that smoothly returns to Visualizer & Chat when a video ends.
+### Core Media Studio & Multi-Source Library
+- **Dual-Deck Equal-Power Crossfade, Loop Controls (Off / Loop All / Loop One) & 10-Band Parametric EQ**: Unified with the 3D visual stage; Loop controls automatically lock off during live Jams while staying available across Videos Only, Music, Genres, Playlists, and Images slideshows.
+- **Zero-Copy Multi-Format Media Import**: Local audio, video (MP4/MOV/MKV/WebM/AVI/WMV/FLV/MPG/TS/3GP), and images with IndexedDB handle persistence, duplicate fingerprinting, native \`<video>\` playback in a floating/full-stage dock, and a dedicated **Images** gallery tab.
+- **Multi-Account Identity Switching (\`FAZE:Username's Tracks\`)**: Sign into multiple Google or local FAZE profiles with instant switching and direct **Send to FAZE \`@username\`** drops across tracks, videos, images, artists, albums, and playlists.
+- **Artist → Album → Track Drill-Down & Native Like Sync**: Web/uploaded Artist Photos (\`S\` / \`M\` / \`L\` / \`XL\`), personal Notes on tracks/albums/artists, and bidirectional Like sync back to native sources while keeping Favorites universal.
+- **AI Style Atlas Theme Engine & Native Chameleon Transparent Fixture**: 8 curated studio themes inspired by Futurepedia's AI Style Atlas plus a true transparent desktop Chameleon mode with **On Top of Windows** vs. **Behind Windows** layering and compact HUD mode.
 
 ### Real-Time Social Layer (Firebase Auth + Firestore)
 - **Solo Rehearsals ("Haunted House" Journal)** vs. **Live & Scheduled Jams** (\`Pool Party\`, \`Hot Tub\`, \`Hot Mic\`, \`Work\`, \`Family\`).
@@ -37,7 +37,6 @@ Music streaming solved catalog access, but killed **shared discovery** and **col
 - **Auditions & Whispr**: Configurable 10–15s snippet preview button before queuing, plus **Whispr** open-mic voice/text request parsing.
 - **MC Announcer & Presence Lights**: Live status lights (\`Here\` / \`Busy\` / \`Gone\` / \`AI Bot\`) and optional sound-on spoken arrival intros.
 - **Worms Pool & Ghost Train Archives**: Submit songs into the community **Worms** pool (upvoting toward 100-vote **Virus** station status) and archive completed Jams as **Ghost Trains** with conversations preserved intact.
-- **Timed Chameleon Transparency Mode**: Low-profile translucent desktop HUD showing current track, message ticker, volume, and queue peek.
 
 ### Hybrid AI Child & Party Safety Engine
 - **Instant Local Shield + Server-Side Gemini Moderation**: Intercepts real and coded/spelled-out home street addresses, zip codes, phone numbers, relationship-danger signals, threats, spam, and party-rule violations before messages hit the room.
@@ -49,14 +48,15 @@ Music streaming solved catalog access, but killed **shared discovery** and **col
 
 ---
 
-## 3. Investor & Engineering Roadmap (Post-v0.7.0)
+## 3. Investor & Engineering Roadmap (Post-v0.8.0)
 
 | Horizon | Milestone | Key Capabilities & Technical Requirements |
 | :--- | :--- | :--- |
-| **Phase 1: Deeper Discovery & Pools** | **Worms → 100+ Virus Auto-Stations & Paid Cross-Site Priority Mixing** | Automatic community station spawning once a Worm bucket exceeds 100 unique upvotes; OAuth partnerships with Spotify/Apple Music/Bandcamp/SoundCloud so paid-tier members' cross-service libraries mix first when appropriate. |
-| **Phase 2: Live Audio Sync & Co-Vibrations** | **Auto Beat-Match, Phaser/Fader Rotator Schema & Live DJs** | Server-synchronized BPM clock, phase-aligned cross-user transitions, slow/fast co-vibration tempo matching, and seamless switching between live DJ decks and Dance Cam feeds. |
-| **Phase 3: Archival Media & Social Video** | **Full Haunted House Audio Captures, Ghost Train Replay & Live H3-30 Feature Clips** | Synchronized audio + chat timeline playback for archived Rehearsals and Ghost Train sessions; short-form gossip/highlight video reels with continuous multimodal video safety monitoring. |
-| **Phase 4: Extra — Interactive Rhythm Sandbox** | **Low-Key Proxy Interactions → Optional Vibe-Coded Rhythm Mini-Games** | *(Positioned intentionally as an "extra" after core social 3D stabilizes)*: Expanded multi-user room visits, collaborative furniture/theme packs, and an eventual creator SDK for submitting lightweight rhythm-synced visualizers and mini-games. |
+| **Phase 1: New Multi-Space Social UI Paradigm** | **Dedicated Space Tabs (\`Jams · Worms · Virus · Trains · Houses\`) + Auto-Connect on Exit Solo** | Evolve social navigation into first-class spaces (*working codenames: Jams, Worms, Virus, Trains, Houses*) so toggling out of Solo mode automatically fires connecting actions (presence broadcast, same-song serendipity radar, Worm/Virus sync, and Proxy House neighbor visibility) while freeing up primary workspace tabs. |
+| **Phase 2: Deeper Discovery, Themes & Pools** | **100+ Virus Auto-Stations, Expanded Style Atlas Theme Packs & Paid Cross-Site Priority Mixing** | Automatic community station spawning once a Worm bucket exceeds 100 unique upvotes; expandable user-authored themes inspired by the AI Style Atlas (typography, shaders, backdrop textures); OAuth partnerships with Spotify/Apple Music/Bandcamp/SoundCloud so paid-tier libraries mix first when appropriate. |
+| **Phase 3: Live Audio Sync & Co-Vibrations** | **Auto Beat-Match, Phaser/Fader Rotator Schema & Live DJs** | Server-synchronized BPM clock, phase-aligned cross-user transitions, slow/fast co-vibration tempo matching, and seamless switching between live DJ decks and Dance Cam feeds. |
+| **Phase 4: Archival Media & Social Video** | **Full Haunted House Audio Captures, Ghost Train Replay & Live H3-30 Feature Clips** | Synchronized audio + chat timeline playback for archived Rehearsals and Ghost Train sessions; short-form highlight video reels with continuous multimodal video safety monitoring. |
+| **Phase 5: Extra — Interactive Rhythm Sandbox** | **Low-Key Proxy Interactions → Optional Vibe-Coded Rhythm Mini-Games** | *(Positioned intentionally as an "extra" after core social 3D stabilizes)*: Expanded multi-user room visits, collaborative furniture/theme packs, and an eventual creator SDK for submitting lightweight rhythm-synced visualizers and mini-games. |
 
 ---
 

@@ -10,14 +10,18 @@ import {
   Eye,
   FilePlus,
   FolderPlus,
+  GripHorizontal,
   Headphones,
   Heart,
   HelpCircle,
+  Layers,
   ListMusic,
   MoreHorizontal,
   Pause,
   Play,
   Plus,
+  Repeat,
+  Repeat1,
   Send,
   Settings,
   SkipBack,
@@ -47,13 +51,24 @@ import { VisualizerStage } from './components/VisualizerStage';
 import { YouTubeDock } from './components/YouTubeDock';
 import { parseAndMatchPlaylist } from './importer/playlistParser';
 import { CloudPlayer, PlayerNotice } from './player';
-import { PlayMode } from './queue/queue';
+import { PlayMode, RepeatMode } from './queue/queue';
 import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
+import {
+  createLocalFazeAccount,
+  loadActiveAccountId,
+  loadSavedAccounts,
+  removeSavedAccount,
+  saveActiveAccountId,
+  StoredAccountProfile,
+  upsertGoogleAccount,
+} from './social/accountVault';
 import {
   auth,
   describeFirebaseAuthError,
   FirebaseAuthDiagnostic,
+  resolveGoogleRedirectSignIn,
   signInWithGoogle,
+  signInWithGoogleRedirect,
   signOutUser,
 } from './social/firebase';
 import {
@@ -122,10 +137,12 @@ import {
   SavedPlaylist,
   saveSettings,
 } from './storage/stores';
+import { applyStudioThemeToDom } from './themes/styleAtlasThemes';
+import { applyNativeChameleonWindow, startNativeWindowDrag } from './utils/tauriWindow';
 import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
 import { VisualizerQuality } from './visualizers/types';
 
-type AppTab = 'library' | 'visualizer' | 'jams' | 'dossier' | 'sources' | 'repo';
+type AppTab = 'library' | 'visualizer' | 'sources' | 'jams' | 'images' | 'dossier' | 'repo';
 
 const IS_TAURI_DESKTOP =
   typeof window !== 'undefined' &&
@@ -194,6 +211,9 @@ export default function App() {
     if (saved.playMode) {
       player.setMode(saved.playMode);
     }
+    if (saved.repeatMode) {
+      player.setRepeatMode(saved.repeatMode);
+    }
 
     coreRef.current = {
       engine,
@@ -247,6 +267,12 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<FirebaseAuthDiagnostic | null>(null);
+  const [savedAccounts, setSavedAccounts] = useState<StoredAccountProfile[]>(() =>
+    loadSavedAccounts()
+  );
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(() =>
+    loadActiveAccountId()
+  );
   const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
   const [jams, setJams] = useState<JamRoomDoc[]>([]);
   const [activeJamId, setActiveJamId] = useState<string | null>(null);
@@ -359,12 +385,51 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [notice]);
 
-  // Firebase Auth listener + ensure user's public profile & Proxy Room
+  // Apply AI Style Atlas Theme & Native Tauri Chameleon Window Transparency/Layering
   useEffect(() => {
+    applyStudioThemeToDom(socialSettings.themeId, {
+      enabled: socialSettings.chameleonEnabled,
+      opacity: socialSettings.chameleonOpacity,
+    });
+    void applyNativeChameleonWindow({
+      enabled: socialSettings.chameleonEnabled,
+      layer: socialSettings.chameleonLayer,
+      clickThrough: socialSettings.chameleonClickThrough,
+    });
+  }, [
+    socialSettings.themeId,
+    socialSettings.chameleonEnabled,
+    socialSettings.chameleonOpacity,
+    socialSettings.chameleonLayer,
+    socialSettings.chameleonClickThrough,
+  ]);
+
+  // Firebase Auth listener + Redirect Sign-In completion + Multi-Account Vault sync
+  useEffect(() => {
+    void resolveGoogleRedirectSignIn()
+      .then((cred) => {
+        if (cred?.user) {
+          setAuthError(null);
+          showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
+        }
+      })
+      .catch((err) => {
+        setAuthError(describeFirebaseAuthError(err));
+      });
+
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       setUser(fbUser);
       setAuthReady(true);
       if (fbUser) {
+        const updatedAccs = upsertGoogleAccount({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName,
+          photoUrl: fbUser.photoURL,
+        });
+        setSavedAccounts(updatedAccs);
+        setActiveAccountId(`google:${fbUser.uid}`);
+
         void ensurePublicProfile({
           uid: fbUser.uid,
           displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Listener',
@@ -373,6 +438,16 @@ export default function App() {
           .then((profile) => {
             if (profile.avatarStyle) setAvatarStyle(profile.avatarStyle);
             if (profile.avatarColor) setAvatarColor(profile.avatarColor);
+            if (profile.fazeHandle) {
+              const synced = upsertGoogleAccount({
+                uid: fbUser.uid,
+                email: fbUser.email,
+                displayName: profile.displayName || fbUser.displayName,
+                fazeHandle: profile.fazeHandle,
+                photoUrl: fbUser.photoURL,
+              });
+              setSavedAccounts(synced);
+            }
           })
           .catch(() => {
             // Non-blocking fallback when offline
@@ -380,7 +455,7 @@ export default function App() {
       }
     });
     return () => unsub();
-  }, []);
+  }, [showNotice]);
 
   // Live Firestore subscriptions for public profiles, public jams, and Worms discovery pool
   useEffect(() => {
@@ -456,10 +531,37 @@ export default function App() {
     return () => unsub();
   }, [user, myFazeHandle]);
 
+  const activeAccount = useMemo(() => {
+    if (activeAccountId) {
+      const found = savedAccounts.find((a) => a.id === activeAccountId);
+      if (found) return found;
+    }
+    if (user) {
+      return savedAccounts.find((a) => a.uid === user.uid) ?? null;
+    }
+    return savedAccounts[0] ?? null;
+  }, [activeAccountId, savedAccounts, user]);
+
+  const activeLibraryUsername = useMemo(() => {
+    if (activeAccount) {
+      return activeAccount.fazeHandle || activeAccount.displayName;
+    }
+    if (myFazeHandle) return myFazeHandle;
+    if (user?.displayName) return user.displayName;
+    return null;
+  }, [activeAccount, myFazeHandle, user]);
+
   const activeJam = useMemo(
     () => (activeJamId ? jams.find((j) => j.id === activeJamId) ?? null : null),
     [activeJamId, jams]
   );
+
+  const inActiveJam = Boolean(activeJam && activeJam.status !== 'ghost-train');
+
+  // Suppress local loop playback whenever inside a live Jam
+  useEffect(() => {
+    player.setJamLoopLocked(inActiveJam);
+  }, [player, inActiveJam]);
 
   useEffect(() => {
     const t = queueSnap.current;
@@ -522,18 +624,67 @@ export default function App() {
     [user]
   );
 
-  const handleSignIn = useCallback(async () => {
-    setAuthError(null);
-    try {
-      const cred = await signInWithGoogle();
+  const handleSetRepeatMode = useCallback(
+    (mode: RepeatMode) => {
+      if (inActiveJam) {
+        showNotice('Loop controls are disabled while inside a live Jam.', 'warning');
+        return;
+      }
+      player.setRepeatMode(mode);
+      saveSettings({ repeatMode: mode });
+      showNotice(
+        mode === 'one'
+          ? 'Loop One — repeating current track/media'
+          : mode === 'all'
+            ? 'Loop All — repeating active view/queue'
+            : 'Loop Off — plays once through'
+      );
+    },
+    [inActiveJam, player, showNotice]
+  );
+
+  const handleCycleRepeatMode = useCallback(() => {
+    if (inActiveJam) return;
+    const next = player.cycleRepeatMode();
+    saveSettings({ repeatMode: next });
+    showNotice(
+      next === 'one'
+        ? 'Loop One active'
+        : next === 'all'
+          ? 'Loop All active'
+          : 'Loop Off'
+    );
+  }, [inActiveJam, player, showNotice]);
+
+  const handleSignIn = useCallback(
+    async (loginHint?: string) => {
       setAuthError(null);
-      showNotice(`Signed in as ${cred.user.displayName || 'Listener'}`);
-    } catch (err) {
-      const diag = describeFirebaseAuthError(err);
-      setAuthError(diag);
-      showNotice(`${diag.title} (${diag.code}) — see Jams tab for fix`, 'warning');
-    }
-  }, [showNotice]);
+      try {
+        const cred = await signInWithGoogle(loginHint);
+        setAuthError(null);
+        showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        showNotice(`${diag.title} (${diag.code}) — see Jams tab for fix`, 'warning');
+      }
+    },
+    [showNotice]
+  );
+
+  const handleSignInRedirect = useCallback(
+    async (loginHint?: string) => {
+      setAuthError(null);
+      try {
+        await signInWithGoogleRedirect(loginHint);
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
+      }
+    },
+    [showNotice]
+  );
 
   const handleSignOut = useCallback(async () => {
     await signOutUser();
@@ -541,6 +692,42 @@ export default function App() {
     setActiveJamId(null);
     showNotice('Signed out — local Solo Rehearsal mode remains active');
   }, [showNotice]);
+
+  const handleSwitchAccount = useCallback(
+    (account: StoredAccountProfile) => {
+      setActiveAccountId(account.id);
+      saveActiveAccountId(account.id);
+      if (account.kind === 'google' && account.uid !== user?.uid) {
+        showNotice(`Switching Google session to @${account.fazeHandle}…`);
+        void handleSignIn(account.email);
+      } else {
+        showNotice(`Active FAZE library switched to FAZE:${account.fazeHandle}'s Tracks`);
+      }
+    },
+    [user?.uid, handleSignIn, showNotice]
+  );
+
+  const handleCreateLocalAccount = useCallback(
+    (username: string) => {
+      const { account, accounts } = createLocalFazeAccount(username);
+      setSavedAccounts(accounts);
+      setActiveAccountId(account.id);
+      showNotice(`Created local FAZE profile @${account.fazeHandle}`);
+    },
+    [showNotice]
+  );
+
+  const handleRemoveAccount = useCallback(
+    (accountId: string) => {
+      const next = removeSavedAccount(accountId);
+      setSavedAccounts(next);
+      if (activeAccountId === accountId) {
+        setActiveAccountId(next[0]?.id ?? null);
+      }
+      showNotice('Removed account from switcher');
+    },
+    [activeAccountId, showNotice]
+  );
 
   const handleUpdateFurniture = useCallback(
     (items: RoomFurnitureItem[]) => {
@@ -1427,9 +1614,11 @@ export default function App() {
   const progressValue =
     timePos.duration > 0 ? Math.min(1000, Math.round((timePos.currentTime / timePos.duration) * 1000)) : 0;
 
+  const compactChameleon = socialSettings.chameleonEnabled && socialSettings.chameleonCompact;
+
   return (
     <div
-      className="h-screen w-screen flex flex-col overflow-hidden bg-[#0B0C0E] text-[#F3F4F6] relative"
+      className="h-screen w-screen flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] relative"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -1488,8 +1677,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Bar — Brand (Loose Working Name + Horizontal Key Emblem) — 5 Nav Links — Utility Actions */}
-      <header className="h-14 shrink-0 border-b border-white/[0.07] bg-[#101216] px-5 flex items-center justify-between gap-5">
+      {/* Top Bar — Brand — 6 Nav Links (Sources 3rd, Images 2nd-to-last, Dossier last) — Utility Actions */}
+      {!compactChameleon && (
+        <header
+          data-tauri-drag-region
+          className="h-14 shrink-0 border-b border-white/[0.07] fazer-rail px-5 flex items-center justify-between gap-5"
+        >
         {/* Zone 1: Loose Working Brand + Horizontal Gun-Grip Key Emblem */}
         <button
           type="button"
@@ -1507,19 +1700,20 @@ export default function App() {
           <BrandEmblem className="w-8 h-5 shrink-0" />
           <span className="flex items-baseline gap-1.5">
             <span>{socialSettings.brandName}</span>
-            <span className="text-[11px] font-mono font-normal text-[#6B7280]">v0.7</span>
+            <span className="text-[11px] font-mono font-normal text-[#6B7280]">v0.8</span>
           </span>
         </button>
 
-        {/* Zone 2: Focused Single-Line Navigation Links */}
+        {/* Zone 2: Focused Single-Line Navigation Links — Exact Order: Library, Visualizer & EQ, Sources (3rd), Jams, Images (2nd to last), Dossier (last) */}
         <nav className="flex items-center gap-6 text-sm font-medium overflow-x-auto">
           {(
             [
               ['library', 'Library'],
               ['visualizer', 'Visualizer & EQ'],
-              ['jams', 'Jams'],
-              ['dossier', 'Dossier'],
               ['sources', 'Sources'],
+              ['jams', 'Jams'],
+              ['images', 'Images'],
+              ['dossier', 'Dossier'],
             ] as Array<[AppTab, string]>
           ).map(([id, label]) => {
             const active = activeTab === id;
@@ -1541,7 +1735,8 @@ export default function App() {
                 )}
                 {active && (
                   <span
-                    className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#E08E45]"
+                    className="absolute bottom-0 left-0 right-0 h-0.5"
+                    style={{ backgroundColor: 'var(--theme-accent)' }}
                     aria-hidden="true"
                   />
                 )}
@@ -1599,11 +1794,13 @@ export default function App() {
           )}
         </div>
       </header>
+      )}
 
       {/* Main Workspace: Sidebar + Content Viewport */}
+      {!compactChameleon && (
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Navigation & Audio Control Sidebar */}
-        <aside className="w-64 shrink-0 border-r border-white/[0.07] bg-[#101216] flex flex-col overflow-y-auto px-4 py-5 space-y-6">
+        <aside className="w-64 shrink-0 border-r border-white/[0.07] fazer-rail flex flex-col overflow-y-auto px-4 py-5 space-y-6">
           {/* Sources */}
           <section className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -2006,20 +2203,26 @@ export default function App() {
         </aside>
 
         {/* Primary View Stage */}
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#0B0C0E]">
-          {activeTab === 'library' && (
+        <main className="flex-1 min-w-0 flex flex-col overflow-hidden fazer-stage">
+          {(activeTab === 'library' || activeTab === 'images') && (
             <LibraryView
-              tracks={displayedTracks}
+              key={activeTab === 'images' ? 'images-tab' : 'library-tab'}
+              forcedSubtab={activeTab === 'images' ? 'images' : undefined}
+              activeAccountName={activeLibraryUsername}
+              repeatMode={queueSnap.repeatMode}
+              inActiveJam={inActiveJam}
+              onSetRepeatMode={handleSetRepeatMode}
+              tracks={activeTab === 'images' ? catalog : displayedTracks}
               fullCatalog={catalog}
               currentTrack={currentTrack}
               isPlaying={effectivePlaying}
               searchQuery={searchQuery}
               searching={searching}
-              activePlaylist={activePlaylist}
+              activePlaylist={activeTab === 'images' ? null : activePlaylist}
               allPlaylists={savedPlaylists}
-              sourceFilter={sourceFilterLabel}
-              selectedArtist={selectedArtist}
-              selectedAlbum={selectedAlbum}
+              sourceFilter={activeTab === 'images' ? null : sourceFilterLabel}
+              selectedArtist={activeTab === 'images' ? null : selectedArtist}
+              selectedAlbum={activeTab === 'images' ? null : selectedAlbum}
               isFavorite={(id) => playlists.isFavorite(id)}
               nativeLikeSyncMap={nativeLikeSyncMap}
               notesMap={notesMap}
@@ -2139,9 +2342,15 @@ export default function App() {
                 currentTimeSec={timePos.currentTime}
                 settings={socialSettings}
                 rehearsalNotes={rehearsalNotes}
+                savedAccounts={savedAccounts}
+                activeAccount={activeAccount}
                 onSignIn={handleSignIn}
+                onSignInRedirect={handleSignInRedirect}
                 onClearAuthError={() => setAuthError(null)}
                 onSignOut={handleSignOut}
+                onSwitchAccount={handleSwitchAccount}
+                onCreateLocalAccount={handleCreateLocalAccount}
+                onRemoveAccount={handleRemoveAccount}
                 onSelectJam={setActiveJamId}
                 onUpdateStatus={handleUpdateStatus}
                 onUpdateProfileMeta={handleUpdateProfileMeta}
@@ -2187,6 +2396,7 @@ export default function App() {
           {activeTab === 'repo' && !IS_TAURI_DESKTOP && <DesktopRepoView />}
         </main>
       </div>
+      )}
 
       {/* Floating YouTube Video & Commercial-Fade PiP Deck (auto-switches to Visualizer/Chat when video finishes) */}
       <YouTubeDock
@@ -2217,6 +2427,9 @@ export default function App() {
         onStopVideo={() => engine.stop()}
         onVideoEnded={() => setActiveTab('visualizer')}
         onSendTrackToFaze={handleSendTrackToFaze}
+        repeatMode={queueSnap.repeatMode}
+        inActiveJam={inActiveJam}
+        onCycleRepeatMode={handleCycleRepeatMode}
       />
 
       {/* Active Audition Snippet Preview Banner */}
@@ -2255,15 +2468,26 @@ export default function App() {
         </div>
       )}
 
-      {/* Chameleon Translucent Rim-Gleam Desktop Overlay Strip */}
+      {/* Chameleon Transparent Rim-Gleam Desktop Fixture HUD (On-Top / Behind / Normal choice) */}
       {socialSettings.chameleonEnabled && (
         <div
-          style={{ opacity: socialSettings.chameleonOpacity }}
-          className="fixed bottom-24 left-6 z-30 w-[min(460px,calc(100%-48px))] rounded-xl bg-[#0D1017]/90 border border-[#E08E45]/50 shadow-[0_0_24px_rgba(224,142,69,0.22)] px-3.5 py-2.5 text-xs space-y-2"
+          style={{
+            backgroundColor: `rgba(var(--theme-rail-rgb), ${Math.max(0.28, socialSettings.chameleonOpacity)})`,
+            borderColor: 'rgba(var(--theme-accent-rgb), 0.55)',
+          }}
+          className={`${
+            compactChameleon
+              ? 'fixed inset-x-4 top-4 z-40'
+              : 'fixed bottom-24 left-6 z-30 w-[min(520px,calc(100%-48px))]'
+          } rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.22)] px-3.5 py-2.5 text-xs space-y-2`}
         >
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-[#E08E45] shrink-0" />
+            <div
+              onMouseDown={() => void startNativeWindowDrag()}
+              className="flex items-center gap-2 min-w-0 cursor-move select-none"
+              title="Drag window (Tauri Desktop)"
+            >
+              <GripHorizontal className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
               <span className="font-mono text-[10px] uppercase tracking-wider text-[#E08E45] shrink-0">
                 Chameleon
               </span>
@@ -2271,39 +2495,128 @@ export default function App() {
                 {currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : 'Idle'}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => handleUpdateSocialSettings({ chameleonEnabled: false })}
-              className="text-[#9CA3AF] hover:text-white p-0.5"
-              title="Close Chameleon overlay"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <div className="inline-flex items-center rounded bg-black/40 border border-white/10 p-0.5 text-[10px]">
+                {(
+                  [
+                    ['top', 'On Top'],
+                    ['bottom', 'Behind'],
+                    ['normal', 'Normal'],
+                  ] as const
+                ).map(([layer, label]) => (
+                  <button
+                    key={layer}
+                    type="button"
+                    onClick={() => handleUpdateSocialSettings({ chameleonLayer: layer })}
+                    className={`px-1.5 py-0.5 rounded transition-colors whitespace-nowrap ${
+                      socialSettings.chameleonLayer === layer
+                        ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                        : 'text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title={
+                      layer === 'top'
+                        ? 'Float transparently on top of other desktop windows'
+                        : layer === 'bottom'
+                          ? 'Pin transparently behind other desktop windows'
+                          : 'Standard window Z-order'
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateSocialSettings({ chameleonCompact: !socialSettings.chameleonCompact })
+                }
+                className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[10px] text-[#D1D5DB] hover:text-white inline-flex items-center gap-1 whitespace-nowrap"
+                title={compactChameleon ? 'Restore full translucent studio' : 'Collapse to slim transparent HUD fixture'}
+              >
+                <Layers className="w-3 h-3" />
+                <span>{compactChameleon ? 'Full' : 'Compact'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateSocialSettings({ chameleonEnabled: false, chameleonCompact: false })
+                }
+                className="text-[#9CA3AF] hover:text-white p-0.5"
+                title="Exit Chameleon mode"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
+
           {jamMessages.length > 0 && (
             <div className="font-mono text-[11px] text-[#D1D5DB] truncate border-t border-white/[0.08] pt-1.5">
               <span className="text-[#E08E45]">{jamMessages[jamMessages.length - 1].authorName}:</span>{' '}
               {jamMessages[jamMessages.length - 1].text}
             </div>
           )}
-          <div className="flex items-center justify-between gap-3 pt-0.5">
-            <div className="flex items-center gap-2 text-[11px] text-[#9CA3AF]">
-              <span>Next: {queueSnap.upNext[0]?.title || '—'}</span>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+            <div className="flex items-center gap-2 text-[11px] text-[#9CA3AF] min-w-0">
+              <button
+                type="button"
+                onClick={() => void player.prev()}
+                className="p-1 rounded hover:bg-white/10 text-[#D1D5DB]"
+                aria-label="Previous"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void player.togglePlayPause()}
+                className="p-1 rounded bg-[#E08E45] text-[#0B0C0E]"
+                aria-label={effectivePlaying ? 'Pause' : 'Play'}
+              >
+                {effectivePlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void player.next()}
+                className="p-1 rounded hover:bg-white/10 text-[#D1D5DB]"
+                aria-label="Next"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+              <span className="truncate">Next: {queueSnap.upNext[0]?.title || '—'}</span>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
-                onChange={(e) => {
-                  const v = Number(e.target.value) / 100;
-                  player.setVolume(v);
-                  saveSettings({ volume: v });
-                }}
-                className="studio-slider w-20"
-                aria-label="Chameleon quick volume"
-              />
+            <div className="flex items-center gap-3 shrink-0">
+              <label className="inline-flex items-center gap-1.5 text-[10px] text-[#9CA3AF]">
+                <span>Glass</span>
+                <input
+                  type="range"
+                  min={15}
+                  max={95}
+                  step={5}
+                  value={Math.round(socialSettings.chameleonOpacity * 100)}
+                  onChange={(e) =>
+                    handleUpdateSocialSettings({ chameleonOpacity: Number(e.target.value) / 100 })
+                  }
+                  className="studio-slider w-16"
+                  aria-label="Chameleon transparency"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-[10px] text-[#9CA3AF]">
+                <span>Vol</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value) / 100;
+                    player.setVolume(v);
+                    saveSettings({ volume: v });
+                  }}
+                  className="studio-slider w-16"
+                  aria-label="Chameleon quick volume"
+                />
+              </label>
             </div>
           </div>
         </div>
@@ -2338,7 +2651,8 @@ export default function App() {
       />
 
       {/* Bottom Transport Deck */}
-      <footer className="h-20 shrink-0 border-t border-white/[0.07] bg-[#111318] px-6 flex items-center justify-between gap-6">
+      {!compactChameleon && (
+      <footer className="h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-6 flex items-center justify-between gap-6">
         {/* Left: Now Playing Track, Clickable Artist + Album/Source Origin & Quick Actions */}
         <div className="flex items-center gap-3.5 w-88 shrink-0 min-w-0">
           <div className="w-12 h-12 rounded-lg bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
@@ -2506,6 +2820,38 @@ export default function App() {
             >
               <SkipForward className="w-4 h-4 fill-current" />
             </button>
+            {!inActiveJam && (
+              <button
+                type="button"
+                onClick={handleCycleRepeatMode}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  queueSnap.repeatMode !== 'off'
+                    ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
+                    : 'text-[#6B7280] hover:text-[#F3F4F6] border border-transparent'
+                }`}
+                title={
+                  queueSnap.repeatMode === 'one'
+                    ? 'Loop One (click to turn Loop Off)'
+                    : queueSnap.repeatMode === 'all'
+                      ? 'Loop All (click for Loop One)'
+                      : 'Loop Off (click for Loop All)'
+                }
+                aria-label={`Loop mode: ${queueSnap.repeatMode}`}
+              >
+                {queueSnap.repeatMode === 'one' ? (
+                  <Repeat1 className="w-3.5 h-3.5" />
+                ) : (
+                  <Repeat className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {queueSnap.repeatMode === 'one'
+                    ? '1'
+                    : queueSnap.repeatMode === 'all'
+                      ? 'All'
+                      : 'Off'}
+                </span>
+              </button>
+            )}
           </div>
 
           <div className="w-full flex items-center gap-3">
@@ -2594,6 +2940,7 @@ export default function App() {
           </div>
         </div>
       </footer>
+      )}
 
       {/* Floating "Add to…" Context Menu */}
       {addToMenu && (

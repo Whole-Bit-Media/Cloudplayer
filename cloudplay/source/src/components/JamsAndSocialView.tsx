@@ -46,6 +46,7 @@ import {
   upvoteWormTrack,
 } from '../social/socialService';
 import { FirebaseAuthDiagnostic } from '../social/firebase';
+import { StoredAccountProfile } from '../social/accountVault';
 import {
   FazeShareDoc,
   JamMessageDoc,
@@ -81,9 +82,15 @@ interface JamsAndSocialViewProps {
   currentTimeSec: number;
   settings: SocialUserSettings;
   rehearsalNotes: RehearsalJournalNote[];
-  onSignIn: () => Promise<void>;
+  savedAccounts: StoredAccountProfile[];
+  activeAccount: StoredAccountProfile | null;
+  onSignIn: (loginHint?: string) => Promise<void>;
+  onSignInRedirect: (loginHint?: string) => Promise<void>;
   onClearAuthError: () => void;
   onSignOut: () => Promise<void>;
+  onSwitchAccount: (account: StoredAccountProfile) => void;
+  onCreateLocalAccount: (username: string) => void;
+  onRemoveAccount: (accountId: string) => void;
   onSelectJam: (jamId: string | null) => void;
   onUpdateStatus: (status: PresenceStatus) => void;
   onUpdateProfileMeta: (patch: { bio?: string; siteUrl?: string; dayMood?: string; fazeHandle?: string }) => void;
@@ -127,9 +134,15 @@ export function JamsAndSocialView({
   currentTimeSec,
   settings,
   rehearsalNotes,
+  savedAccounts,
+  activeAccount,
   onSignIn,
+  onSignInRedirect,
   onClearAuthError,
   onSignOut,
+  onSwitchAccount,
+  onCreateLocalAccount,
+  onRemoveAccount,
   onSelectJam,
   onUpdateStatus,
   onUpdateProfileMeta,
@@ -146,6 +159,8 @@ export function JamsAndSocialView({
   const [subtab, setSubtab] = useState<SocialSubtab>('jams');
   const [showCreateJam, setShowCreateJam] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showAccountsPanel, setShowAccountsPanel] = useState(false);
+  const [newLocalAccountName, setNewLocalAccountName] = useState('');
   const [handleDraft, setHandleDraft] = useState(myFazeHandle);
 
   // Create Jam Party List state
@@ -549,6 +564,19 @@ export function JamsAndSocialView({
             <span>Settings</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setShowAccountsPanel((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap"
+            title="Switch between multiple signed-in Google or FAZE accounts"
+          >
+            <Users className="w-3.5 h-3.5 text-[#E08E45]" />
+            <span>
+              {activeAccount ? `FAZE:${activeAccount.fazeHandle}` : 'Accounts'}
+              {savedAccounts.length > 1 ? ` (${savedAccounts.length})` : ''}
+            </span>
+          </button>
+
           {!authReady ? (
             <span className="text-xs text-[#6B7280]">Checking sign-in…</span>
           ) : user ? (
@@ -573,6 +601,108 @@ export function JamsAndSocialView({
         </div>
       </div>
 
+      {/* Multi-Account Switcher Drawer (allows signing into multiple Google & local FAZE accounts) */}
+      {showAccountsPanel && (
+        <div className="px-7 py-4 bg-[#12151C] border-b border-white/[0.08] space-y-3 shrink-0 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="font-display font-semibold text-[#F3F4F6]">
+                Multi-Account Switcher (FAZE Identities)
+              </div>
+              <div className="text-[11px] text-[#9CA3AF]">
+                Sign into multiple Google accounts or local FAZE profiles — your library header automatically updates to{' '}
+                <span className="font-mono text-[#E08E45]">
+                  FAZE:{activeAccount?.fazeHandle || 'Username'}&apos;s Tracks
+                </span>
+                .
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void onSignIn()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Google Account</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void onSignInRedirect()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
+                title="Use full-window redirect sign-in if desktop WebView blocks popups"
+              >
+                <LogIn className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>Desktop Redirect Sign-In</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {savedAccounts.map((acc) => {
+              const isCurrent = activeAccount?.id === acc.id;
+              return (
+                <div
+                  key={acc.id}
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border ${
+                    isCurrent
+                      ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#F3F4F6]'
+                      : 'bg-[#0B0C0E] border-white/10 text-[#9CA3AF]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSwitchAccount(acc)}
+                    className="flex items-center gap-1.5 text-left hover:text-white"
+                  >
+                    <span className="font-mono text-[#E08E45]">@{acc.fazeHandle}</span>
+                    <span>· {acc.displayName}</span>
+                    <span className="text-[10px] text-[#6B7280]">
+                      ({acc.kind === 'google' ? 'Google' : 'Local'})
+                    </span>
+                  </button>
+                  {savedAccounts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveAccount(acc.id)}
+                      className="text-[#6B7280] hover:text-red-400 ml-1"
+                      title="Remove saved account from switcher"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newLocalAccountName.trim()) return;
+                onCreateLocalAccount(newLocalAccountName.trim());
+                setNewLocalAccountName('');
+              }}
+              className="inline-flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                value={newLocalAccountName}
+                onChange={(e) => setNewLocalAccountName(e.target.value)}
+                placeholder="Add local FAZE handle…"
+                className="w-44 rounded-lg bg-[#0B0C0E] border border-white/10 px-2.5 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+              />
+              <button
+                type="submit"
+                disabled={!newLocalAccountName.trim()}
+                className="px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white disabled:opacity-40"
+              >
+                Add Profile
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Foldout Guided Onboarding Drawer (only shown when signing into social cloud features) */}
       {showOnboarding && !user && (
         <div className="px-7 py-4 bg-[#12151C] border-b border-[#E08E45]/30 flex flex-wrap items-center justify-between gap-4 shrink-0">
@@ -584,17 +714,30 @@ export function JamsAndSocialView({
               Solo Rehearsals, local media, EQ, and 3D visualizers never require an account. Sign in with Google to claim your <span className="font-mono text-[#E08E45]">@FAZE</span> username, send tracks/videos/images directly to other FAZE users, host live Jams, and furnish your cloud Proxy Room.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setShowOnboarding(false);
-              void onSignIn();
-            }}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] shrink-0"
-          >
-            <LogIn className="w-3.5 h-3.5" />
-            <span>Continue with Google</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowOnboarding(false);
+                void onSignIn();
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Continue with Google</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowOnboarding(false);
+                void onSignInRedirect();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
+              title="Recommended on Tauri desktop if popup is blocked"
+            >
+              <span>Redirect Sign-In</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -615,7 +758,16 @@ export function JamsAndSocialView({
               </span>
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {authError.canUseRedirect && (
+              <button
+                type="button"
+                onClick={() => void onSignInRedirect()}
+                className="px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
+              >
+                Use Redirect Sign-In (Desktop)
+              </button>
+            )}
             {authError.consoleUrl && (
               <a
                 href={authError.consoleUrl}
@@ -630,9 +782,9 @@ export function JamsAndSocialView({
             <button
               type="button"
               onClick={() => void onSignIn()}
-              className="px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
+              className="px-3 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#F3F4F6] hover:border-[#E08E45]"
             >
-              Retry Sign-In
+              Retry Popup
             </button>
             <button
               type="button"

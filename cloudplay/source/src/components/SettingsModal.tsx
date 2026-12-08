@@ -1,5 +1,12 @@
-import { SlidersHorizontal, X } from 'lucide-react';
-import { BRAND_OPTIONS, LooseBrandName, SocialUserSettings } from '../social/types';
+import { Layers, Palette, SlidersHorizontal, X } from 'lucide-react';
+import {
+  BRAND_OPTIONS,
+  ChameleonLayer,
+  LooseBrandName,
+  SocialUserSettings,
+} from '../social/types';
+import { STUDIO_THEMES } from '../themes/styleAtlasThemes';
+import { isRunningInTauri } from '../utils/tauriWindow';
 
 interface SettingsModalProps {
   open: boolean;
@@ -8,8 +15,15 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
+const LAYER_OPTIONS: Array<{ id: ChameleonLayer; label: string; desc: string }> = [
+  { id: 'top', label: 'On Top of Windows', desc: 'Floats above other desktop apps' },
+  { id: 'bottom', label: 'Behind Windows', desc: 'Transparent fixture pinned to desktop' },
+  { id: 'normal', label: 'Normal Layer', desc: 'Standard Z-order with glass transparency' },
+];
+
 export function SettingsModal({ open, settings, onChange, onClose }: SettingsModalProps) {
   if (!open) return null;
+  const inTauri = isRunningInTauri();
 
   return (
     <div
@@ -17,13 +31,13 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl rounded-2xl bg-[#111318] border border-white/12 shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl rounded-2xl bg-[#111318] border border-white/12 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-6 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-display font-semibold text-[#F3F4F6]">
             <SlidersHorizontal className="w-4 h-4 text-[#E08E45]" />
-            <span>Studio, Social &amp; Safety Settings</span>
+            <span>Studio, Themes, Chameleon &amp; Safety Settings</span>
           </div>
           <button
             type="button"
@@ -35,9 +49,138 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
           </button>
         </div>
 
-        <div className="p-6 space-y-5 max-h-[75vh] overflow-y-auto text-xs">
+        <div className="p-6 space-y-6 max-h-[78vh] overflow-y-auto text-xs">
+          {/* AI Style Atlas Visual Theme Picker */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[#F3F4F6] font-semibold">
+                <Palette className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>Visual Style Theme (AI Style Atlas Direction)</span>
+              </div>
+              <span className="text-[11px] text-[#6B7280]">8 curated studio aesthetics</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {STUDIO_THEMES.map((theme) => {
+                const active = settings.themeId === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => onChange({ themeId: theme.id })}
+                    className={`text-left p-3 rounded-xl border transition-colors flex items-start justify-between gap-3 ${
+                      active
+                        ? 'bg-[#191D26] border-[#E08E45] text-[#F3F4F6]'
+                        : 'bg-[#0C0E13] border-white/[0.07] text-[#D1D5DB] hover:border-white/20'
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-medium text-[#F3F4F6] truncate">{theme.name}</div>
+                      <div className="text-[10px] text-[#6B7280]">{theme.atlasFamily}</div>
+                      <div className="text-[11px] text-[#9CA3AF] leading-snug line-clamp-2 pt-0.5">
+                        {theme.tagline}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                      {theme.swatches.map((hex, idx) => (
+                        <span
+                          key={idx}
+                          className="w-3.5 h-3.5 rounded-full border border-white/20"
+                          style={{ backgroundColor: hex }}
+                          aria-hidden="true"
+                        />
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Chameleon Desktop Transparency & Window Layering */}
+          <div className="pt-4 border-t border-white/[0.07] space-y-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-[#F3F4F6] font-semibold">
+                  <Layers className="w-3.5 h-3.5 text-[#E08E45]" />
+                  <span>Chameleon Transparent Window Fixture</span>
+                </div>
+                <div className="text-[#6B7280] text-[11px] mt-0.5">
+                  Turns the window into a translucent rim-gleam fixture either floating on top of or pinned behind other windows.
+                  {!inTauri && ' (OS-level On-Top / Behind layering activates natively in the Tauri Desktop build.)'}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.chameleonEnabled}
+                onChange={(e) => onChange({ chameleonEnabled: e.target.checked })}
+                className="accent-[#E08E45] w-4 h-4 shrink-0 cursor-pointer"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {LAYER_OPTIONS.map((opt) => {
+                const selected = settings.chameleonLayer === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        chameleonLayer: opt.id,
+                        chameleonEnabled: true,
+                      })
+                    }
+                    className={`p-2.5 rounded-lg border text-left transition-colors ${
+                      selected
+                        ? 'bg-[#E08E45]/15 border-[#E08E45] text-[#F3F4F6]'
+                        : 'bg-[#0C0E13] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+                    }`}
+                  >
+                    <div className="font-medium text-xs text-[#F3F4F6]">{opt.label}</div>
+                    <div className="text-[10px] text-[#9CA3AF] mt-0.5">{opt.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+              <label className="block space-y-1">
+                <div className="flex justify-between text-[#9CA3AF]">
+                  <span>Window Glass Opacity</span>
+                  <span className="font-mono tabular-nums">
+                    {Math.round(settings.chameleonOpacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={0.95}
+                  step={0.05}
+                  value={settings.chameleonOpacity}
+                  onChange={(e) => onChange({ chameleonOpacity: Number(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 rounded-lg bg-[#0C0E13] border border-white/[0.07] px-3 py-2 cursor-pointer">
+                <div>
+                  <div className="text-[#F3F4F6] font-medium">Compact HUD Strip Only</div>
+                  <div className="text-[10px] text-[#6B7280]">
+                    Hide full studio chrome while Chameleon is active
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.chameleonCompact}
+                  onChange={(e) => onChange({ chameleonCompact: e.target.checked })}
+                  className="accent-[#E08E45] w-4 h-4 shrink-0"
+                />
+              </label>
+            </div>
+          </div>
+
           {/* Loose Brand Switcher */}
-          <div className="space-y-2">
+          <div className="pt-4 border-t border-white/[0.07] space-y-2">
             <label className="text-[#D1D5DB] font-medium block">
               Working Brand Name (Loose Branding Mode)
             </label>
@@ -161,8 +304,7 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
             </label>
           </div>
 
-          {/* Chameleon Desktop Transparency & MC Announcer */}
-          <div className="pt-3 border-t border-white/[0.07] space-y-3">
+          <div className="pt-3 border-t border-white/[0.07]">
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <div>
                 <div className="text-[#F3F4F6] font-medium">MC Announcer (Sound On)</div>
@@ -177,41 +319,6 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
                 className="accent-[#E08E45] w-4 h-4"
               />
             </label>
-
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <div>
-                <div className="text-[#F3F4F6] font-medium">
-                  Chameleon Desktop Transparency Mode
-                </div>
-                <div className="text-[#6B7280] text-[11px]">
-                  Dims chrome into a rim-gleam minimal overlay with live message &amp; queue peek
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.chameleonEnabled}
-                onChange={(e) => onChange({ chameleonEnabled: e.target.checked })}
-                className="accent-[#E08E45] w-4 h-4"
-              />
-            </label>
-
-            {settings.chameleonEnabled && (
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[#9CA3AF]">
-                  <span>Chameleon Overlay Opacity</span>
-                  <span className="font-mono">{Math.round(settings.chameleonOpacity * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0.35}
-                  max={0.95}
-                  step={0.05}
-                  value={settings.chameleonOpacity}
-                  onChange={(e) => onChange({ chameleonOpacity: Number(e.target.value) })}
-                  className="studio-slider w-full"
-                />
-              </label>
-            )}
           </div>
         </div>
 

@@ -2,10 +2,12 @@ import { deduplicateTracks } from '../sources/match';
 import { Track } from '../sources/types';
 
 export type PlayMode = 'playlist' | 'random' | 'sources';
+export type RepeatMode = 'off' | 'all' | 'one';
 
 export interface QueueSnapshot {
   mode: PlayMode;
   repeat: boolean;
+  repeatMode: RepeatMode;
   past: Track[];
   current: Track | null;
   upNext: Track[];
@@ -13,14 +15,15 @@ export interface QueueSnapshot {
 }
 
 /**
- * PlayQueue with v0.3 edge-case fixes:
+ * PlayQueue with v0.8 loop modes (Off / All / One):
  * - Going back after a mode change returns to the exact previously played track
  * - Last track of a non-repeating queue plays to the end without repeating in "Played"
  * - Random & Sources modes deduplicate cross-source copies while preserving fallbacks
+ * - Loop One replays the active track/video on auto-end while manual Next still advances
  */
 export class PlayQueue {
   private mode: PlayMode = 'playlist';
-  private repeat = true;
+  private repeatMode: RepeatMode = 'all';
   private past: Track[] = [];
   private current: Track | null = null;
   private manualQueue: Track[] = [];
@@ -36,11 +39,22 @@ export class PlayQueue {
   }
 
   setRepeat(repeat: boolean): void {
-    this.repeat = repeat;
+    this.repeatMode = repeat ? 'all' : 'off';
   }
 
   getRepeat(): boolean {
-    return this.repeat;
+    return this.repeatMode !== 'off';
+  }
+
+  setRepeatMode(mode: RepeatMode, pool?: Track[]): void {
+    this.repeatMode = mode;
+    if (pool) {
+      this.rebuildUpNext(pool);
+    }
+  }
+
+  getRepeatMode(): RepeatMode {
+    return this.repeatMode;
   }
 
   setManualQueue(tracks: Track[]): void {
@@ -84,11 +98,13 @@ export class PlayQueue {
       return;
     }
 
+    const wrapAll = this.repeatMode === 'all';
+
     if (this.mode === 'playlist') {
       const idx = this.current ? sourcePool.findIndex((t) => t.id === this.current!.id) : -1;
       if (idx >= 0) {
         const after = sourcePool.slice(idx + 1);
-        const before = this.repeat ? sourcePool.slice(0, idx) : [];
+        const before = wrapAll ? sourcePool.slice(0, idx) : [];
         this.upNext = [...after, ...before];
       } else {
         this.upNext = [...sourcePool];
@@ -99,13 +115,22 @@ export class PlayQueue {
     }
   }
 
-  advance(pool: Track[]): Track | null {
+  advance(pool: Track[], options?: { isAutoAdvance?: boolean; suppressLoop?: boolean }): Track | null {
+    const isAuto = Boolean(options?.isAutoAdvance);
+    const effectiveMode: RepeatMode = options?.suppressLoop ? 'off' : this.repeatMode;
+
+    if (isAuto && effectiveMode === 'one' && this.current) {
+      return this.current;
+    }
+
     if (this.upNext.length === 0) {
-      if (!this.repeat) {
+      if (effectiveMode !== 'all') {
         return null;
       }
       this.rebuildUpNext(pool);
-      if (this.upNext.length === 0) return null;
+      if (this.upNext.length === 0) {
+        return this.current ?? null;
+      }
     }
 
     const next = this.upNext.shift()!;
@@ -115,7 +140,7 @@ export class PlayQueue {
     }
     this.current = next;
 
-    if (this.upNext.length === 0 && this.repeat) {
+    if (this.upNext.length === 0 && effectiveMode === 'all') {
       this.rebuildUpNext(pool);
     }
     return next;
@@ -131,14 +156,19 @@ export class PlayQueue {
     return prev;
   }
 
-  hasNext(): boolean {
-    return this.upNext.length > 0 || this.repeat;
+  hasNext(options?: { isAutoAdvance?: boolean; suppressLoop?: boolean }): boolean {
+    const effectiveMode: RepeatMode = options?.suppressLoop ? 'off' : this.repeatMode;
+    if (options?.isAutoAdvance && effectiveMode === 'one' && this.current) {
+      return true;
+    }
+    return this.upNext.length > 0 || effectiveMode === 'all';
   }
 
   getSnapshot(): QueueSnapshot {
     return {
       mode: this.mode,
-      repeat: this.repeat,
+      repeat: this.repeatMode !== 'off',
+      repeatMode: this.repeatMode,
       past: [...this.past],
       current: this.current,
       upNext: [...this.upNext],

@@ -1,5 +1,13 @@
 import { initializeApp, getApps } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  getAuth,
+  getRedirectResult,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  UserCredential,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -17,6 +25,7 @@ export interface FirebaseAuthDiagnostic {
   currentHost: string;
   projectId: string;
   consoleUrl?: string;
+  canUseRedirect?: boolean;
 }
 
 export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic {
@@ -25,9 +34,13 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       ? String((err as { code?: unknown }).code ?? 'auth/unknown')
       : 'auth/unknown';
   const rawMessage = err instanceof Error ? err.message : String(err);
-  const currentHost = typeof window !== 'undefined' ? window.location.hostname || window.location.origin : 'unknown';
+  const currentHost =
+    typeof window !== 'undefined' ? window.location.hostname || window.location.origin : 'unknown';
   const projectId = firebaseConfig.projectId;
   const authSettingsUrl = `https://console.firebase.google.com/project/${projectId}/authentication/settings`;
+  const isTauriHost =
+    currentHost === 'tauri.localhost' ||
+    (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window);
 
   if (code === 'auth/unauthorized-domain') {
     return {
@@ -44,11 +57,19 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
   if (code === 'auth/popup-blocked') {
     return {
       code,
-      title: 'Sign-In Popup Was Blocked',
-      detail: 'Your browser or embedded frame blocked the Google Sign-In popup window.',
-      actionHint: 'Allow popups for this site (or open the app in a full browser tab) and try again.',
+      title: isTauriHost
+        ? 'Desktop WebView Blocked the Sign-In Popup'
+        : 'Sign-In Popup Was Blocked',
+      detail: isTauriHost
+        ? 'Windows WebView2 on tauri.localhost blocks popup windows by default unless redirect sign-in is used or the updated desktop build (--disable-popup-blocking) is installed.'
+        : 'Your browser or embedded frame blocked the Google Sign-In popup window.',
+      actionHint: isTauriHost
+        ? 'Click "Use Redirect Sign-In" below (no popup needed). Also ensure "tauri.localhost" is listed in Firebase Authorized Domains.'
+        : 'Allow popups for this site, open in a full browser tab, or use Redirect Sign-In below.',
       currentHost,
       projectId,
+      consoleUrl: authSettingsUrl,
+      canUseRedirect: true,
     };
   }
 
@@ -56,10 +77,14 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     return {
       code,
       title: 'Sign-In Window Closed Before Finishing',
-      detail: 'The Google Sign-In window closed before returning credentials. If the popup flashed and closed immediately, third-party cookies or an iframe sandbox may be blocking it.',
-      actionHint: 'Try opening the app in a standalone tab or allowing third-party sign-in cookies, then retry.',
+      detail:
+        'The Google Sign-In window closed before returning credentials. If the popup flashed and closed immediately, third-party cookies or WebView popup sandboxing may be blocking it.',
+      actionHint:
+        'Retry popup sign-in or click "Use Redirect Sign-In" below for full-window authentication.',
       currentHost,
       projectId,
+      consoleUrl: isTauriHost ? authSettingsUrl : undefined,
+      canUseRedirect: true,
     };
   }
 
@@ -79,8 +104,10 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     return {
       code,
       title: 'Network Error Reaching Firebase',
-      detail: 'Could not reach Firebase Authentication servers (offline or blocked by firewall/ad-blocker).',
-      actionHint: 'Check internet connectivity or temporarily pause strict tracker blockers for firebaseapp.com / googleapis.com.',
+      detail:
+        'Could not reach Firebase Authentication servers (offline or blocked by firewall/ad-blocker).',
+      actionHint:
+        'Check internet connectivity or temporarily pause strict tracker blockers for firebaseapp.com / googleapis.com.',
       currentHost,
       projectId,
     };
@@ -90,10 +117,12 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     code,
     title: 'Firebase Sign-In Failed',
     detail: rawMessage || 'Unexpected authentication error.',
-    actionHint: 'No paid subscription is needed — check popup permissions or authorized domains in Firebase Console.',
+    actionHint:
+      'No paid subscription is needed — check authorized domains in Firebase Console or try Redirect Sign-In.',
     currentHost,
     projectId,
     consoleUrl: authSettingsUrl,
+    canUseRedirect: true,
   };
 }
 
@@ -149,8 +178,30 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+function buildGoogleProvider(loginHint?: string): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  const params: Record<string, string> = { prompt: 'select_account' };
+  if (loginHint && loginHint.trim()) {
+    params.login_hint = loginHint.trim();
+  }
+  provider.setCustomParameters(params);
+  return provider;
+}
+
+export async function signInWithGoogle(loginHint?: string): Promise<UserCredential> {
+  return signInWithPopup(auth, buildGoogleProvider(loginHint));
+}
+
+export async function signInWithGoogleRedirect(loginHint?: string): Promise<void> {
+  await signInWithRedirect(auth, buildGoogleProvider(loginHint));
+}
+
+export async function resolveGoogleRedirectSignIn(): Promise<UserCredential | null> {
+  try {
+    return await getRedirectResult(auth);
+  } catch {
+    return null;
+  }
 }
 
 export async function signOutUser() {

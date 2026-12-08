@@ -6,6 +6,17 @@
     --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-body: 'DM Sans', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --theme-canvas: #0B0C0E;
+    --theme-canvas-rgb: 11, 12, 14;
+    --theme-rail: #101216;
+    --theme-rail-rgb: 16, 18, 22;
+    --theme-surface: #15181F;
+    --theme-accent: #E08E45;
+    --theme-accent-hover: #EB9F59;
+    --theme-accent-rgb: 224, 142, 69;
+    --theme-border: rgba(255, 255, 255, 0.08);
+    --theme-pattern: none;
+    --chameleon-alpha: 0.72;
   }
 
   html,
@@ -14,8 +25,16 @@
     height: 100%;
     overflow: hidden;
     font-family: var(--font-body);
-    background-color: #0B0C0E;
+    background-color: var(--theme-canvas);
     color: #F3F4F6;
+    transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  /* True transparent Chameleon Desktop Window mode (works natively in Tauri WebView2 with transparent: true) */
+  html.chameleon-active,
+  html.chameleon-active body,
+  html.chameleon-active #root {
+    background-color: transparent !important;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -27,7 +46,39 @@
   }
 }
 
-/* Custom sleek audio range sliders */
+/* Studio Theme Canvas & Chameleon Frosted Glass Shell */
+.fazer-app-shell {
+  background-color: var(--theme-canvas);
+  background-image: var(--theme-pattern);
+  background-size: 28px 28px;
+}
+
+.fazer-rail {
+  background-color: var(--theme-rail);
+  border-color: var(--theme-border);
+}
+
+.fazer-stage {
+  background-color: var(--theme-canvas);
+  background-image: var(--theme-pattern);
+  background-size: 28px 28px;
+}
+
+html.chameleon-active .fazer-app-shell {
+  background-color: rgba(var(--theme-canvas-rgb), var(--chameleon-alpha)) !important;
+  backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: inset 0 0 0 1px rgba(var(--theme-accent-rgb), 0.45);
+}
+
+html.chameleon-active .fazer-rail {
+  background-color: rgba(var(--theme-rail-rgb), calc(var(--chameleon-alpha) * 0.88)) !important;
+}
+
+html.chameleon-active .fazer-stage {
+  background-color: rgba(var(--theme-canvas-rgb), calc(var(--chameleon-alpha) * 0.65)) !important;
+}
+
+/* Custom sleek audio range sliders (synced to active Style Atlas accent) */
 input[type='range'].studio-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -38,7 +89,7 @@ input[type='range'].studio-slider {
 input[type='range'].studio-slider::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
 }
 
 input[type='range'].studio-slider::-webkit-slider-thumb {
@@ -48,7 +99,7 @@ input[type='range'].studio-slider::-webkit-slider-thumb {
   height: 12px;
   border-radius: 9999px;
   background: #F3F4F6;
-  border: 2px solid #E08E45;
+  border: 2px solid var(--theme-accent);
   margin-top: -4px;
   transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms;
 }
@@ -61,7 +112,7 @@ input[type='range'].studio-slider:hover::-webkit-slider-thumb {
 input[type='range'].studio-slider::-moz-range-track {
   height: 4px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
 }
 
 input[type='range'].studio-slider::-moz-range-thumb {
@@ -69,7 +120,7 @@ input[type='range'].studio-slider::-moz-range-thumb {
   height: 12px;
   border-radius: 9999px;
   background: #F3F4F6;
-  border: 2px solid #E08E45;
+  border: 2px solid var(--theme-accent);
 }
 
 /* Vertical EQ faders */
@@ -96,7 +147,7 @@ input[type='range'].eq-fader::-webkit-slider-thumb {
   width: 22px;
   height: 12px;
   border-radius: 3px;
-  background: #E08E45;
+  background: var(--theme-accent);
   border: 1px solid rgba(255, 255, 255, 0.35);
   margin-left: -9px;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6);
@@ -104,7 +155,7 @@ input[type='range'].eq-fader::-webkit-slider-thumb {
 }
 
 input[type='range'].eq-fader:hover::-webkit-slider-thumb {
-  background: #EB9F59;
+  background: var(--theme-accent-hover);
   transform: scale(1.06);
 }
 

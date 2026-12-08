@@ -1,6 +1,6 @@
 import { IAudioEngine } from './audio/types';
 import { YouTubeDeckController } from './audio/youtubeDeck';
-import { PlayMode, PlayQueue, QueueSnapshot } from './queue/queue';
+import { PlayMode, PlayQueue, QueueSnapshot, RepeatMode } from './queue/queue';
 import { findAlternateCopies } from './sources/match';
 import { MusicSourceProvider, Track } from './sources/types';
 import { HistoryStore } from './storage/stores';
@@ -34,37 +34,38 @@ export class CloudPlayer {
   private listeners = new Set<() => void>();
   private noticeListeners = new Set<(notice: PlayerNotice) => void>();
   private noticeSeq = 0;
+  private jamLoopLocked = false;
 
   constructor(
     readonly audio: IAudioEngine,
     readonly history: HistoryStore
   ) {
     this.audio.on('crossfadeTrigger', () => {
-      if (this.queue.hasNext()) {
-        void this.next(true);
+      if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
+        void this.next(true, true);
       }
     });
 
     this.audio.on('ended', () => {
-      if (this.queue.hasNext()) {
-        void this.next(false);
+      if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
+        void this.next(false, true);
       }
     });
 
     this.youtube.setCallbacks({
       onEnded: () => {
-        if (this.queue.hasNext()) {
-          void this.next(false);
+        if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
+          void this.next(false, true);
         }
       },
       onCrossfadeTrigger: () => {
-        if (this.queue.hasNext()) {
-          void this.next(true);
+        if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
+          void this.next(true, true);
         }
       },
       onCommercialFadeToNext: () => {
-        if (this.queue.hasNext()) {
-          void this.next(true);
+        if (this.queue.hasNext({ isAutoAdvance: false, suppressLoop: this.jamLoopLocked })) {
+          void this.next(true, false);
         } else {
           // No upcoming track in queue: smoothly fade out the commercial
           const fadeSec = Math.max(1.5, Math.min(4, this.audio.getSnapshot().crossfadeSeconds));
@@ -219,6 +220,31 @@ export class CloudPlayer {
     this.notify();
   }
 
+  setRepeatMode(mode: RepeatMode): void {
+    this.queue.setRepeatMode(mode, this.getActivePool());
+    this.notify();
+  }
+
+  cycleRepeatMode(): RepeatMode {
+    const cur = this.queue.getRepeatMode();
+    const next: RepeatMode = cur === 'off' ? 'all' : cur === 'all' ? 'one' : 'off';
+    this.setRepeatMode(next);
+    return next;
+  }
+
+  getRepeatMode(): RepeatMode {
+    return this.queue.getRepeatMode();
+  }
+
+  setJamLoopLocked(locked: boolean): void {
+    this.jamLoopLocked = locked;
+    this.notify();
+  }
+
+  isJamLoopLocked(): boolean {
+    return this.jamLoopLocked;
+  }
+
   setVolume(val: number): void {
     this.audio.setVolume(val);
     this.youtube.setVolume(val);
@@ -272,11 +298,20 @@ export class CloudPlayer {
     await this.playWithFallback(target, false);
   }
 
-  async next(useCrossfade?: boolean): Promise<void> {
-    const nextTrack = this.queue.advance(this.getActivePool());
+  async next(useCrossfade?: boolean, isAutoAdvance = false): Promise<void> {
+    const prevCurrentId = this.queue.getSnapshot().current?.id;
+    const nextTrack = this.queue.advance(this.getActivePool(), {
+      isAutoAdvance,
+      suppressLoop: this.jamLoopLocked,
+    });
     this.notify();
     if (!nextTrack) return;
-    await this.playWithFallback(nextTrack, useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled);
+    const isSingleRepeat = isAutoAdvance && nextTrack.id === prevCurrentId;
+    await this.playWithFallback(
+      nextTrack,
+      isSingleRepeat ? false : (useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled),
+      0
+    );
   }
 
   async prev(): Promise<void> {

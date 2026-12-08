@@ -39,6 +39,41 @@ fn record_listening_history(app: AppHandle, record: HistoryRecord) -> Result<Str
     append_history_record(&app, &record)
 }
 
+#[tauri::command]
+fn set_chameleon_window(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+    layer: String,
+    click_through: bool,
+) -> Result<(), String> {
+    if enabled {
+        let _ = window.set_decorations(false);
+        let _ = window.set_shadow(false);
+        match layer.as_str() {
+            "top" => {
+                let _ = window.set_always_on_bottom(false);
+                let _ = window.set_always_on_top(true);
+            }
+            "bottom" => {
+                let _ = window.set_always_on_top(false);
+                let _ = window.set_always_on_bottom(true);
+            }
+            _ => {
+                let _ = window.set_always_on_top(false);
+                let _ = window.set_always_on_bottom(false);
+            }
+        }
+        let _ = window.set_ignore_cursor_events(click_through);
+    } else {
+        let _ = window.set_always_on_top(false);
+        let _ = window.set_always_on_bottom(false);
+        let _ = window.set_decorations(true);
+        let _ = window.set_shadow(true);
+        let _ = window.set_ignore_cursor_events(false);
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let vault = Arc::new(TokenVault::new());
@@ -65,7 +100,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_loopback_stream_url,
             compute_track_match_key,
-            record_listening_history
+            record_listening_history,
+            set_chameleon_window
         ])
         .run(tauri::generate_context!())
         .expect("error running CloudPlay desktop application");

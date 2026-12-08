@@ -16,6 +16,8 @@ import {
   MoreHorizontal,
   Music2,
   Play,
+  Repeat,
+  Repeat1,
   Search,
   Send,
   Sparkles,
@@ -25,6 +27,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { RepeatMode } from '../queue/queue';
 import { FazeShareTarget } from '../social/types';
 import { Track } from '../sources/types';
 import {
@@ -97,6 +100,11 @@ interface LibraryViewProps {
   onAuditionTrack?: (track: Track) => void;
   auditionSeconds?: number;
   onNotify?: (message: string) => void;
+  forcedSubtab?: LibrarySubtab;
+  activeAccountName?: string | null;
+  repeatMode?: RepeatMode;
+  inActiveJam?: boolean;
+  onSetRepeatMode?: (mode: RepeatMode) => void;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -229,8 +237,13 @@ export function LibraryView({
   onAuditionTrack,
   auditionSeconds = 12,
   onNotify,
+  forcedSubtab,
+  activeAccountName,
+  repeatMode = 'all',
+  inActiveJam = false,
+  onSetRepeatMode,
 }: LibraryViewProps) {
-  const [subtab, setSubtab] = useState<LibrarySubtab>('all');
+  const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'all');
   const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
   const [noteFilter, setNoteFilter] = useState<'all' | 'track' | 'album' | 'artist'>('all');
   const [dateSort, setDateSort] = useState<DateSortMode>('added-desc');
@@ -243,6 +256,12 @@ export function LibraryView({
 
   const uploadTargetArtistRef = useRef<string | null>(null);
   const artistFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (forcedSubtab) {
+      setSubtab(forcedSubtab);
+    }
+  }, [forcedSubtab]);
 
   useEffect(() => {
     setVisibleCount(200);
@@ -638,12 +657,20 @@ export function LibraryView({
           ) : (
             <>
               <h1 className="text-lg font-display font-semibold text-[#F3F4F6] whitespace-nowrap">
-                {sourceFilter ? sourceFilter : 'Unified Media Library'}
+                {forcedSubtab === 'images'
+                  ? activeAccountName
+                    ? `FAZE:${activeAccountName}'s Images`
+                    : 'Images Gallery'
+                  : sourceFilter
+                    ? sourceFilter
+                    : activeAccountName
+                      ? `FAZE:${activeAccountName}'s Tracks`
+                      : "FAZE:Guest's Tracks"}
               </h1>
               <span className="text-xs font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
                 {filteredTracks.length.toLocaleString()} {filteredTracks.length === 1 ? 'item' : 'items'}
               </span>
-              {sourceFilter && (
+              {sourceFilter && !forcedSubtab && (
                 <button
                   type="button"
                   onClick={onClearSourceFilter}
@@ -719,42 +746,102 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* Library Subtabs Row */}
+      {/* Library Subtabs & Contextual Loop Controls Row */}
       {!activePlaylist && (
         <div className="px-7 py-2.5 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="flex flex-wrap items-center gap-1">
-            {subtabs.map((tab) => {
-              const active = subtab === tab.id && !selectedArtist;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => {
-                    setSubtab(tab.id);
-                    onClearArtistSelection();
-                    if (tab.id !== 'genre') setSelectedGenre(null);
-                  }}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#1D212B] text-[#F3F4F6] border border-white/10'
-                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] border border-transparent'
-                  }`}
-                >
-                  <span>{tab.label}</span>
-                  {typeof tab.count === 'number' && (
-                    <span className="ml-1.5 font-mono text-[11px] tabular-nums text-[#6B7280]">
-                      {tab.count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          {!forcedSubtab ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {subtabs.map((tab) => {
+                const active = subtab === tab.id && !selectedArtist;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setSubtab(tab.id);
+                      onClearArtistSelection();
+                      if (tab.id !== 'genre') setSelectedGenre(null);
+                    }}
+                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#1D212B] text-[#F3F4F6] border border-white/10'
+                        : 'text-[#9CA3AF] hover:text-[#F3F4F6] border border-transparent'
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    {typeof tab.count === 'number' && (
+                      <span className="ml-1.5 font-mono text-[11px] tabular-nums text-[#6B7280]">
+                        {tab.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-xs text-[#9CA3AF]">
+              Click any image for Compact → Larger → Full Stage viewer &amp; slideshow while music keeps playing.
+            </div>
+          )}
 
-          {/* Contextual Controls per Subtab */}
-          {(showArtistGrid || showImagesGrid) && (
-            <div className="flex items-center gap-2.5">
-              <div className="flex items-center gap-1 bg-[#12141A] p-0.5 rounded-md border border-white/[0.07]">
+          {/* Contextual Controls + Loop Controls (Hidden / Disabled During Live Jams) */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onSetRepeatMode &&
+              (!inActiveJam ? (
+                <div
+                  className="flex items-center gap-1 bg-[#12141A] p-0.5 rounded-md border border-white/[0.08]"
+                  role="group"
+                  aria-label="Loop controls"
+                >
+                  <span className="px-2 text-[11px] text-[#9CA3AF] inline-flex items-center gap-1 whitespace-nowrap">
+                    {repeatMode === 'one' ? (
+                      <Repeat1 className="w-3.5 h-3.5 text-[#E08E45]" />
+                    ) : (
+                      <Repeat
+                        className={`w-3.5 h-3.5 ${
+                          repeatMode === 'all' ? 'text-[#E08E45]' : 'text-[#6B7280]'
+                        }`}
+                      />
+                    )}
+                    <span>Loop</span>
+                  </span>
+                  {(
+                    [
+                      ['off', 'Off'],
+                      ['all', 'All'],
+                      ['one', 'One'],
+                    ] as Array<[RepeatMode, string]>
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => onSetRepeatMode(mode)}
+                      className={`px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                        repeatMode === mode
+                          ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                          : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                      }`}
+                      title={
+                        mode === 'off'
+                          ? 'Play through once without looping'
+                          : mode === 'all'
+                            ? 'Loop all songs, videos, or media in this view'
+                            : 'Loop current single song, video, or image'
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-[11px] text-[#6B7280] whitespace-nowrap">
+                  Loop unavailable during live Jam
+                </span>
+              ))}
+
+            {(showArtistGrid || showImagesGrid) && (
+              <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-1 bg-[#12141A] p-0.5 rounded-md border border-white/[0.07]">
                 {(['sm', 'md', 'lg', 'xl'] as ArtistPhotoSize[]).map((sz) => (
                   <button
                     key={sz}
@@ -792,25 +879,26 @@ export function LibraryView({
                   <span>Import Media</span>
                 </button>
               )}
-            </div>
-          )}
+              </div>
+            )}
 
-          {subtab === 'date' && !selectedArtist && (
-            <div className="flex items-center gap-2">
-              <Calendar className="w-3.5 h-3.5 text-[#6B7280]" />
-              <select
-                value={dateSort}
-                onChange={(e) => setDateSort(e.target.value as DateSortMode)}
-                aria-label="Sort by date"
-                className="rounded-md bg-[#14171E] border border-white/10 px-2.5 py-1 text-xs text-[#F3F4F6] focus:outline-none focus:border-[#E08E45]"
-              >
-                <option value="added-desc">Recently Added</option>
-                <option value="modified-desc">File Date (Newest)</option>
-                <option value="modified-asc">File Date (Oldest)</option>
-                <option value="title-asc">Title (A–Z)</option>
-              </select>
-            </div>
-          )}
+            {subtab === 'date' && !selectedArtist && (
+              <div className="flex items-center gap-2">
+                <Calendar className="w-3.5 h-3.5 text-[#6B7280]" />
+                <select
+                  value={dateSort}
+                  onChange={(e) => setDateSort(e.target.value as DateSortMode)}
+                  aria-label="Sort by date"
+                  className="rounded-md bg-[#14171E] border border-white/10 px-2.5 py-1 text-xs text-[#F3F4F6] focus:outline-none focus:border-[#E08E45]"
+                >
+                  <option value="added-desc">Recently Added</option>
+                  <option value="modified-desc">File Date (Newest)</option>
+                  <option value="modified-asc">File Date (Oldest)</option>
+                  <option value="title-asc">Title (A–Z)</option>
+                </select>
+              </div>
+            )}
+          </div>
 
           {showPlaylistGrid && (
             <div className="relative">
