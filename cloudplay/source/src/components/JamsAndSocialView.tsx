@@ -45,10 +45,13 @@ import {
   upvoteJamQueueItem,
   upvoteWormTrack,
 } from '../social/socialService';
+import { FirebaseAuthDiagnostic } from '../social/firebase';
 import {
+  FazeShareDoc,
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
+  normalizeFazeHandle,
   PresenceStatus,
   PublicProfileDoc,
   RehearsalJournalNote,
@@ -62,23 +65,30 @@ interface JamsAndSocialViewProps {
   brandName: string;
   user: User | null;
   authReady: boolean;
+  authError: FirebaseAuthDiagnostic | null;
   myProfile: PublicProfileDoc | null;
+  myFazeHandle: string;
   publicProfiles: PublicProfileDoc[];
   jams: JamRoomDoc[];
   activeJam: JamRoomDoc | null;
   jamQueue: JamQueueItemDoc[];
   jamMessages: JamMessageDoc[];
   worms: WormEntryDoc[];
+  fazeInbox: FazeShareDoc[];
+  fazeSent: FazeShareDoc[];
   catalog: Track[];
   currentTrack: Track | null;
   currentTimeSec: number;
   settings: SocialUserSettings;
   rehearsalNotes: RehearsalJournalNote[];
   onSignIn: () => Promise<void>;
+  onClearAuthError: () => void;
   onSignOut: () => Promise<void>;
   onSelectJam: (jamId: string | null) => void;
   onUpdateStatus: (status: PresenceStatus) => void;
-  onUpdateProfileMeta: (patch: { bio?: string; siteUrl?: string; dayMood?: string }) => void;
+  onUpdateProfileMeta: (patch: { bio?: string; siteUrl?: string; dayMood?: string; fazeHandle?: string }) => void;
+  onOpenFazeShare: (share: FazeShareDoc) => void;
+  onDeleteFazeShare: (shareId: string) => void;
   onAuditionTrack: (track: Track) => void;
   onPlayTrack: (track: Track) => void;
   onAddRehearsalNote: (text: string, starred: boolean) => void;
@@ -88,7 +98,7 @@ interface JamsAndSocialViewProps {
   onNotify: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
-type SocialSubtab = 'jams' | 'rehearsal' | 'stations' | 'people';
+type SocialSubtab = 'jams' | 'drops' | 'rehearsal' | 'stations' | 'people';
 
 const STATUS_META: Record<PresenceStatus, { label: string; dot: string }> = {
   here: { label: 'Here', dot: 'bg-emerald-400' },
@@ -101,23 +111,30 @@ export function JamsAndSocialView({
   brandName,
   user,
   authReady,
+  authError,
   myProfile,
+  myFazeHandle,
   publicProfiles,
   jams,
   activeJam,
   jamQueue,
   jamMessages,
   worms,
+  fazeInbox,
+  fazeSent,
   catalog,
   currentTrack,
   currentTimeSec,
   settings,
   rehearsalNotes,
   onSignIn,
+  onClearAuthError,
   onSignOut,
   onSelectJam,
   onUpdateStatus,
   onUpdateProfileMeta,
+  onOpenFazeShare,
+  onDeleteFazeShare,
   onAuditionTrack,
   onPlayTrack,
   onAddRehearsalNote,
@@ -129,6 +146,7 @@ export function JamsAndSocialView({
   const [subtab, setSubtab] = useState<SocialSubtab>('jams');
   const [showCreateJam, setShowCreateJam] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [handleDraft, setHandleDraft] = useState(myFazeHandle);
 
   // Create Jam Party List state
   const [jamTitle, setJamTitle] = useState('Late Night Studio Jam');
@@ -183,7 +201,8 @@ export function JamsAndSocialView({
       setSiteDraft(myProfile.siteUrl);
       setMoodDraft(myProfile.dayMood);
     }
-  }, [myProfile?.uid]);
+    setHandleDraft(myFazeHandle);
+  }, [myProfile?.uid, myFazeHandle]);
 
   // Trigger MC Announcer once when entering a live Jam with sound on
   useEffect(() => {
@@ -475,10 +494,11 @@ export function JamsAndSocialView({
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#0B0C0E]">
       {/* Top Social Bar */}
       <div className="px-7 py-3.5 border-b border-white/[0.07] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 overflow-x-auto">
           {(
             [
               ['jams', 'Live Jams & Party Lists'],
+              ['drops', `FAZE Drops${fazeInbox.length > 0 ? ` (${fazeInbox.length})` : ''}`],
               ['rehearsal', 'Solo Rehearsal (Haunted House)'],
               ['stations', 'Stations & Worms Pool'],
               ['people', 'Proxy Rooms & Listeners'],
@@ -558,10 +578,10 @@ export function JamsAndSocialView({
         <div className="px-7 py-4 bg-[#12151C] border-b border-[#E08E45]/30 flex flex-wrap items-center justify-between gap-4 shrink-0">
           <div className="space-y-1 max-w-2xl">
             <div className="text-sm font-display font-semibold text-[#F3F4F6]">
-              Quick Social Sign-In — Step 1 of 1
+              Quick Social Sign-In — Free Firebase Tier (No Paid Plan Required)
             </div>
             <p className="text-xs text-[#9CA3AF] leading-relaxed">
-              Solo Rehearsals, local files, EQ, and 3D visualizers never require an account. Sign in with Google to host live Jams, chat on songs, furnish your cloud Proxy Room, and submit tracks to the Worms discovery pool. Your email is never exposed in public profiles.
+              Solo Rehearsals, local media, EQ, and 3D visualizers never require an account. Sign in with Google to claim your <span className="font-mono text-[#E08E45]">@FAZE</span> username, send tracks/videos/images directly to other FAZE users, host live Jams, and furnish your cloud Proxy Room.
             </p>
           </div>
           <button
@@ -575,6 +595,53 @@ export function JamsAndSocialView({
             <LogIn className="w-3.5 h-3.5" />
             <span>Continue with Google</span>
           </button>
+        </div>
+      )}
+
+      {/* Firebase Auth Diagnostic Panel — surfaces exact error code & actionable fix */}
+      {authError && !user && (
+        <div className="px-7 py-3.5 bg-[#261614] border-b border-red-500/35 flex flex-wrap items-start justify-between gap-4 shrink-0 text-xs">
+          <div className="space-y-1 max-w-3xl">
+            <div className="flex items-center gap-2 text-red-200 font-semibold">
+              <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{authError.title}</span>
+              <span className="font-mono text-[11px] text-red-300/80">({authError.code})</span>
+            </div>
+            <p className="text-red-100/85 leading-relaxed">{authError.detail}</p>
+            <p className="text-amber-200/90 leading-relaxed">
+              <strong>Fix:</strong> {authError.actionHint}{' '}
+              <span className="font-mono text-[11px] text-amber-100/80">
+                [Host: {authError.currentHost} · Project: {authError.projectId}]
+              </span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {authError.consoleUrl && (
+              <a
+                href={authError.consoleUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#F3F4F6] hover:border-[#E08E45]"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>Open Firebase Auth Settings</span>
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => void onSignIn()}
+              className="px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
+            >
+              Retry Sign-In
+            </button>
+            <button
+              type="button"
+              onClick={onClearAuthError}
+              className="px-2 py-1.5 rounded text-red-200/80 hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -1669,6 +1736,9 @@ export function JamsAndSocialView({
                         <span className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
                           {prof.displayName}
                         </span>
+                        <span className="text-[11px] font-mono text-[#E08E45] truncate">
+                          @{normalizeFazeHandle(prof.fazeHandle || prof.displayName)}
+                        </span>
                       </div>
                       <span className="text-[11px] font-mono text-[#6B7280]">
                         {STATUS_META[prof.status]?.label}
@@ -1695,6 +1765,166 @@ export function JamsAndSocialView({
                     Sign in to publish your Proxy Room and see active silhouettes outside your window.
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* ─── TAB: FAZE DROPS (DIRECT SHARES BY @USERNAME) ─── */}
+          {subtab === 'drops' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
+                    FAZE Direct Drops
+                  </h1>
+                  <p className="text-xs text-[#9CA3AF] mt-0.5">
+                    Send any track, video, image, artist, album, or playlist directly to another listener&apos;s <span className="font-mono text-[#E08E45]">@FAZE</span> username.
+                  </p>
+                </div>
+
+                {/* Claim / Edit FAZE Username */}
+                <div className="flex items-center gap-2 bg-[#111318] border border-white/10 rounded-lg px-3 py-2 text-xs">
+                  <span className="text-[#9CA3AF]">Your FAZE Handle:</span>
+                  <div className="flex items-center bg-[#0B0C0E] border border-white/10 rounded px-2 py-1">
+                    <span className="font-mono text-[#E08E45] mr-0.5">@</span>
+                    <input
+                      type="text"
+                      value={handleDraft}
+                      disabled={!user}
+                      onChange={(e) => setHandleDraft(e.target.value)}
+                      placeholder="your_handle"
+                      className="w-32 bg-transparent font-mono text-[#F3F4F6] focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!user || !normalizeFazeHandle(handleDraft)}
+                    onClick={() => {
+                      const clean = normalizeFazeHandle(handleDraft);
+                      if (clean) {
+                        setHandleDraft(clean);
+                        onUpdateProfileMeta({ fazeHandle: clean });
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59] disabled:opacity-40"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Inbox */}
+                <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-display font-semibold text-[#F3F4F6]">
+                      Received for @{myFazeHandle || 'you'}
+                    </h2>
+                    <span className="font-mono text-xs text-[#6B7280] tabular-nums">
+                      {fazeInbox.length}
+                    </span>
+                  </div>
+                  {fazeInbox.length === 0 ? (
+                    <p className="text-xs text-[#6B7280] py-6 text-center">
+                      {user
+                        ? `Nothing in your inbox yet. Share your handle (@${myFazeHandle}) with friends so they can drop songs, videos, images, albums, or artists here.`
+                        : 'Sign in with Google to receive live FAZE drops from other users.'}
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {fazeInbox.map((item) => (
+                        <div
+                          key={item.id}
+                          className="rounded-lg bg-[#0B0C0E] border border-white/[0.07] p-3 space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45]">
+                                {item.itemType} · from @{item.senderHandle || item.senderName}
+                              </div>
+                              <div className="text-sm font-medium text-[#F3F4F6] truncate">
+                                {item.title}
+                              </div>
+                              {(item.artist || item.album) && (
+                                <div className="text-xs text-[#9CA3AF] truncate">
+                                  {[item.artist, item.album].filter(Boolean).join(' · ')}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onOpenFazeShare(item)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#E08E45] text-[#0B0C0E] text-xs font-semibold hover:bg-[#EB9F59] shrink-0"
+                            >
+                              <Play className="w-3 h-3 fill-current" />
+                              <span>Open</span>
+                            </button>
+                          </div>
+                          {item.note && (
+                            <p className="text-xs text-[#D1D5DB] bg-[#14171E] rounded px-2.5 py-1.5">
+                              &ldquo;{item.note}&rdquo;
+                            </p>
+                          )}
+                          <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
+                            <span>{item.sourceName || 'FAZER'}</span>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteFazeShare(item.id)}
+                              className="hover:text-red-400"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Sent */}
+                <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-display font-semibold text-[#F3F4F6]">
+                      Sent Drops
+                    </h2>
+                    <span className="font-mono text-xs text-[#6B7280] tabular-nums">
+                      {fazeSent.length}
+                    </span>
+                  </div>
+                  {fazeSent.length === 0 ? (
+                    <p className="text-xs text-[#6B7280] py-6 text-center">
+                      Click the Send icon on any track, video, image, artist, album, or playlist to drop it to another FAZE user.
+                    </p>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {fazeSent.map((item) => (
+                        <div
+                          key={item.id}
+                          className="rounded-lg bg-[#0B0C0E] border border-white/[0.07] p-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-[#9CA3AF]">
+                              {item.itemType} → <span className="text-[#E08E45]">@{item.recipientHandle}</span>
+                            </div>
+                            <div className="text-sm font-medium text-[#F3F4F6] truncate">
+                              {item.title}
+                            </div>
+                            {item.note && (
+                              <div className="text-xs text-[#9CA3AF] truncate">{item.note}</div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onOpenFazeShare(item)}
+                            className="px-2.5 py-1 rounded bg-[#181B22] border border-white/10 text-xs text-[#D1D5DB] hover:text-white shrink-0"
+                          >
+                            Open
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

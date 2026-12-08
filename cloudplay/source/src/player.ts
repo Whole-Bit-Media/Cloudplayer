@@ -129,10 +129,11 @@ export class CloudPlayer {
   }
 
   getActivePool(): Track[] {
+    const playable = this.allTracks.filter((t) => t.mediaKind !== 'image');
     if (this.queue.getMode() === 'sources') {
-      return this.allTracks.filter((t) => this.enabledSourceIds.has(t.sourceId));
+      return playable.filter((t) => this.enabledSourceIds.has(t.sourceId));
     }
-    return this.allTracks;
+    return playable;
   }
 
   /**
@@ -261,11 +262,12 @@ export class CloudPlayer {
   }
 
   async playTrackList(tracks: Track[], startIndex = 0): Promise<void> {
-    if (tracks.length === 0) return;
-    this.queue.setManualQueue(tracks);
-    this.queue.setMode('playlist', tracks);
-    const target = tracks[Math.max(0, Math.min(startIndex, tracks.length - 1))];
-    this.queue.playNow(target, tracks);
+    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    if (playable.length === 0) return;
+    this.queue.setManualQueue(playable);
+    this.queue.setMode('playlist', playable);
+    const target = playable[Math.max(0, Math.min(startIndex, playable.length - 1))];
+    this.queue.playNow(target, playable);
     this.notify();
     await this.playWithFallback(target, false);
   }
@@ -341,21 +343,28 @@ export class CloudPlayer {
 
     const alternates = findAlternateCopies(primary, this.allTracks);
     const candidates = [primary, ...alternates];
+    let lastErrMsg = '';
 
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
-      if (candidate.youtubeVideoId || candidate.youtubePlaylistId) continue;
+      if (candidate.youtubeVideoId || candidate.youtubePlaylistId || candidate.mediaKind === 'image') continue;
 
       const provider = this.providers.get(candidate.sourceId);
       if (!provider || provider.authState() !== 'connected') continue;
 
       try {
         const res = await provider.getStreamUrl(candidate);
+        const expectVideo =
+          candidate.mediaKind === 'video' ||
+          /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|VOB|ASF|DIVX|RMVB)$/i.test(
+            candidate.format ?? ''
+          );
         await this.audio.play(res.url, {
           crossfade,
           startAt,
           revokeOnCleanup: res.revokeOnCleanup,
           isLiveStream: res.isLiveStream ?? candidate.isLiveStream,
+          expectVideo,
         });
 
         this.history.record(candidate);
@@ -367,7 +376,8 @@ export class CloudPlayer {
         }
         this.notify();
         return;
-      } catch {
+      } catch (err) {
+        lastErrMsg = err instanceof Error ? err.message : '';
         if (i < candidates.length - 1) {
           this.emitNotice(
             `${candidate.sourceName} unavailable for "${candidate.title}" — trying alternate source…`,
@@ -378,7 +388,9 @@ export class CloudPlayer {
     }
 
     this.emitNotice(
-      `Unable to play "${primary.title}" from any connected source.`,
+      lastErrMsg
+        ? `Unable to play "${primary.title}": ${lastErrMsg}`
+        : `Unable to play "${primary.title}" from any connected source.`,
       'error'
     );
     this.notify();

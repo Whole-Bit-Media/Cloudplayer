@@ -41,6 +41,7 @@ export interface RoomFurnitureItem {
 export interface PublicProfileDoc {
   uid: string;
   displayName: string;
+  fazeHandle?: string;
   status: PresenceStatus;
   isPublic: boolean;
   bio: string;
@@ -53,6 +54,51 @@ export interface PublicProfileDoc {
   nowPlayingArtwork: string;
   nowPlayingMatchKey: string;
   furnitureItems: string[]; // encoded "kind:x:z:rot:color"
+}
+
+export type FazeShareItemType = 'track' | 'video' | 'image' | 'album' | 'artist' | 'playlist';
+
+export interface FazeShareTarget {
+  itemType: FazeShareItemType;
+  title: string;
+  artist?: string;
+  album?: string;
+  sourceName?: string;
+  sourceUrl?: string;
+  artworkUrl?: string;
+  youtubeVideoId?: string;
+  youtubePlaylistId?: string;
+  matchKey?: string;
+}
+
+export interface FazeShareDoc {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  senderHandle: string;
+  recipientHandle: string;
+  recipientUid: string;
+  itemType: FazeShareItemType;
+  title: string;
+  artist: string;
+  album: string;
+  sourceName: string;
+  sourceUrl: string;
+  artworkUrl: string;
+  youtubeVideoId: string;
+  youtubePlaylistId: string;
+  matchKey: string;
+  note: string;
+  createdAtMs: number;
+}
+
+export function normalizeFazeHandle(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, 32);
 }
 
 export interface SocialUserSettings {

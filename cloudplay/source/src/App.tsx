@@ -18,6 +18,7 @@ import {
   Pause,
   Play,
   Plus,
+  Send,
   Settings,
   SkipBack,
   SkipForward,
@@ -37,7 +38,9 @@ import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { JamsAndSocialView } from './components/JamsAndSocialView';
 import { getTrackOriginLabel, LibraryView } from './components/LibraryView';
+import { MediaViewerDock } from './components/MediaViewerDock';
 import { NoteEditorModal, NoteEditorTarget } from './components/NoteEditorModal';
+import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
 import { VisualizerStage } from './components/VisualizerStage';
@@ -46,15 +49,25 @@ import { parseAndMatchPlaylist } from './importer/playlistParser';
 import { CloudPlayer, PlayerNotice } from './player';
 import { PlayMode } from './queue/queue';
 import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
-import { auth, signInWithGoogle, signOutUser } from './social/firebase';
 import {
+  auth,
+  describeFirebaseAuthError,
+  FirebaseAuthDiagnostic,
+  signInWithGoogle,
+  signOutUser,
+} from './social/firebase';
+import {
+  deleteFazeShare,
   ensurePublicProfile,
+  loadLocalFazeShares,
   loadLocalFurniture,
   loadLocalSocialSettings,
   loadRehearsalJournal,
   saveLocalFurniture,
   saveLocalSocialSettings,
   saveRehearsalJournal,
+  sendFazeShare,
+  subscribeFazeShares,
   subscribeJamMessages,
   subscribeJamQueue,
   subscribePublicJams,
@@ -67,9 +80,12 @@ import {
 import {
   AvatarStyle,
   encodeFurnitureItem,
+  FazeShareDoc,
+  FazeShareTarget,
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
+  normalizeFazeHandle,
   PresenceStatus,
   PublicProfileDoc,
   RehearsalJournalNote,
@@ -230,12 +246,18 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<FirebaseAuthDiagnostic | null>(null);
   const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
   const [jams, setJams] = useState<JamRoomDoc[]>([]);
   const [activeJamId, setActiveJamId] = useState<string | null>(null);
   const [jamQueue, setJamQueue] = useState<JamQueueItemDoc[]>([]);
   const [jamMessages, setJamMessages] = useState<JamMessageDoc[]>([]);
   const [worms, setWorms] = useState<WormEntryDoc[]>([]);
+  const [fazeInbox, setFazeInbox] = useState<FazeShareDoc[]>([]);
+  const [fazeSent, setFazeSent] = useState<FazeShareDoc[]>(() => loadLocalFazeShares());
+  const [fazeShareTarget, setFazeShareTarget] = useState<FazeShareTarget | null>(null);
+  const [activeImage, setActiveImage] = useState<Track | null>(null);
+  const [activeImageUrl, setActiveImageUrl] = useState<string | null>(null);
   const [rehearsalNotes, setRehearsalNotes] = useState<RehearsalJournalNote[]>(() =>
     loadRehearsalJournal()
   );
@@ -405,6 +427,35 @@ export default function App() {
     [user, publicProfiles]
   );
 
+  const myFazeHandle = useMemo(() => {
+    if (myProfile?.fazeHandle) return normalizeFazeHandle(myProfile.fazeHandle);
+    if (user?.displayName) return normalizeFazeHandle(user.displayName);
+    if (user?.email) return normalizeFazeHandle(user.email.split('@')[0]);
+    if (user?.uid) return `faze_${user.uid.slice(0, 6).toLowerCase()}`;
+    return '';
+  }, [myProfile?.fazeHandle, user]);
+
+  // Live Firestore subscription for FAZE Direct Drops (Inbox + Sent)
+  useEffect(() => {
+    if (!user) {
+      setFazeInbox([]);
+      setFazeSent(loadLocalFazeShares());
+      return;
+    }
+    const unsub = subscribeFazeShares(
+      user.uid,
+      myFazeHandle,
+      ({ inbox, sent }) => {
+        setFazeInbox(inbox);
+        setFazeSent(sent);
+      },
+      () => {
+        // Keep local sent list if offline
+      }
+    );
+    return () => unsub();
+  }, [user, myFazeHandle]);
+
   const activeJam = useMemo(
     () => (activeJamId ? jams.find((j) => j.id === activeJamId) ?? null : null),
     [activeJamId, jams]
@@ -472,19 +523,21 @@ export default function App() {
   );
 
   const handleSignIn = useCallback(async () => {
+    setAuthError(null);
     try {
       const cred = await signInWithGoogle();
+      setAuthError(null);
       showNotice(`Signed in as ${cred.user.displayName || 'Listener'}`);
     } catch (err) {
-      showNotice(
-        err instanceof Error ? err.message : 'Sign-in was cancelled or blocked by popup settings',
-        'warning'
-      );
+      const diag = describeFirebaseAuthError(err);
+      setAuthError(diag);
+      showNotice(`${diag.title} (${diag.code}) — see Jams tab for fix`, 'warning');
     }
   }, [showNotice]);
 
   const handleSignOut = useCallback(async () => {
     await signOutUser();
+    setAuthError(null);
     setActiveJamId(null);
     showNotice('Signed out — local Solo Rehearsal mode remains active');
   }, [showNotice]);
@@ -522,13 +575,237 @@ export default function App() {
   );
 
   const handleUpdateProfileMeta = useCallback(
-    (patch: { bio?: string; siteUrl?: string; dayMood?: string }) => {
+    (patch: { bio?: string; siteUrl?: string; dayMood?: string; fazeHandle?: string }) => {
       if (!user) return;
       void updatePublicProfile(user.uid, patch)
-        .then(() => showNotice('Profile & MC intro updated'))
+        .then(() =>
+          showNotice(
+            patch.fazeHandle
+              ? `FAZE username updated to @${normalizeFazeHandle(patch.fazeHandle)}`
+              : 'Profile & MC intro updated'
+          )
+        )
         .catch(() => {});
     },
     [user, showNotice]
+  );
+
+  // Special Images Viewer helpers
+  const imageCatalog = useMemo(
+    () =>
+      catalog.filter(
+        (t) =>
+          t.mediaKind === 'image' ||
+          /^(JPG|JPEG|PNG|WEBP|GIF|BMP|SVG|AVIF|ICO|TIF|TIFF|HEIC|HEIF|IMAGE)$/i.test(t.format ?? '')
+      ),
+    [catalog]
+  );
+
+  const activeImageIndex = useMemo(() => {
+    if (!activeImage) return -1;
+    return imageCatalog.findIndex((i) => i.id === activeImage.id);
+  }, [activeImage, imageCatalog]);
+
+  const handleResolveImageUrl = useCallback(
+    async (track: Track): Promise<string | null> => {
+      if (track.artworkUrl) return track.artworkUrl;
+      if (track.streamHint && /^https?:\/\//i.test(track.streamHint)) return track.streamHint;
+      if (track.sourceId === 'local') {
+        return localProvider.resolveImageUrl(track);
+      }
+      return null;
+    },
+    [localProvider]
+  );
+
+  const handleOpenImage = useCallback(
+    (track: Track) => {
+      setActiveImage(track);
+      setActiveImageUrl(track.artworkUrl ?? (track.streamHint && /^https?:\/\//i.test(track.streamHint) ? track.streamHint : null));
+      void handleResolveImageUrl(track).then((url) => {
+        if (url) setActiveImageUrl(url);
+      });
+    },
+    [handleResolveImageUrl]
+  );
+
+  const handlePrevImage = useCallback(() => {
+    if (imageCatalog.length === 0) return;
+    const prevIdx = activeImageIndex <= 0 ? imageCatalog.length - 1 : activeImageIndex - 1;
+    handleOpenImage(imageCatalog[prevIdx]);
+  }, [imageCatalog, activeImageIndex, handleOpenImage]);
+
+  const handleNextImage = useCallback(() => {
+    if (imageCatalog.length === 0) return;
+    const nextIdx = activeImageIndex < 0 || activeImageIndex >= imageCatalog.length - 1 ? 0 : activeImageIndex + 1;
+    handleOpenImage(imageCatalog[nextIdx]);
+  }, [imageCatalog, activeImageIndex, handleOpenImage]);
+
+  // Direct FAZE User Sharing handlers
+  const handleSendTrackToFaze = useCallback((track: Track) => {
+    const isImg =
+      track.mediaKind === 'image' ||
+      /^(JPG|JPEG|PNG|WEBP|GIF|BMP|SVG|AVIF|ICO|TIF|TIFF|HEIC|HEIF|IMAGE)$/i.test(track.format ?? '');
+    const isVid =
+      !isImg &&
+      (track.mediaKind === 'video' ||
+        Boolean(track.youtubeVideoId || track.youtubePlaylistId) ||
+        /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|VOB|ASF|DIVX|RMVB|YOUTUBE|YT VIDEO|YT PLAYLIST)$/i.test(
+          track.format ?? ''
+        ));
+    setFazeShareTarget({
+      itemType: isImg ? 'image' : isVid ? 'video' : 'track',
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      sourceName: track.sourceName,
+      sourceUrl: track.sourceUrl || track.streamHint,
+      artworkUrl: track.artworkUrl,
+      youtubeVideoId: track.youtubeVideoId,
+      youtubePlaylistId: track.youtubePlaylistId,
+      matchKey: track.matchKey,
+    });
+  }, []);
+
+  const handleConfirmSendFazeShare = useCallback(
+    async (recipientHandle: string, recipientUid: string, note: string) => {
+      if (!fazeShareTarget) return;
+      if (!user) {
+        throw new Error('Sign in with Google first to send live drops to another FAZE user.');
+      }
+      await sendFazeShare({
+        senderUid: user.uid,
+        senderName: myProfile?.displayName || user.displayName || 'Listener',
+        senderHandle: myFazeHandle || 'listener',
+        recipientHandle,
+        recipientUid,
+        target: fazeShareTarget,
+        note,
+      });
+      showNotice(`Sent "${fazeShareTarget.title}" to @${recipientHandle}`);
+    },
+    [fazeShareTarget, user, myProfile?.displayName, myFazeHandle, showNotice]
+  );
+
+  const handleVisitArtist = useCallback((artistName: string, albumName: string | null = null) => {
+    const cleanArtist = (artistName || 'Unknown Artist').trim();
+    setActivePlaylistId(null);
+    setViewingHistory(false);
+    setSourceFilterId(null);
+    setSearchQuery('');
+    setSelectedArtist(cleanArtist);
+    setSelectedAlbum(albumName ? albumName.trim() : null);
+    setActiveTab('library');
+  }, []);
+
+  const handleOpenFazeShare = useCallback(
+    (share: FazeShareDoc) => {
+      if (share.itemType === 'artist') {
+        handleVisitArtist(share.artist || share.title, null);
+        return;
+      }
+      if (share.itemType === 'album') {
+        handleVisitArtist(share.artist || 'Unknown Artist', share.album || share.title);
+        return;
+      }
+      if (share.itemType === 'image') {
+        const imgUrl = share.sourceUrl || share.artworkUrl;
+        if (imgUrl && /^https?:\/\//i.test(imgUrl)) {
+          handleOpenImage({
+            id: `faze-img:${share.id}`,
+            sourceId: 'podcasts',
+            sourceName: `FAZE @${share.senderHandle}`,
+            title: share.title,
+            artist: share.artist || share.senderName,
+            album: share.album || 'FAZE Drops',
+            mediaKind: 'image',
+            format: 'IMAGE',
+            artworkUrl: imgUrl,
+            streamHint: imgUrl,
+            sourceUrl: imgUrl,
+          });
+          return;
+        }
+        const localMatch = imageCatalog.find(
+          (i) => i.title.toLowerCase() === share.title.toLowerCase()
+        );
+        if (localMatch) {
+          handleOpenImage(localMatch);
+          return;
+        }
+        showNotice(`Image "${share.title}" was a local file on @${share.senderHandle}'s device.`, 'warning');
+        return;
+      }
+      if (share.youtubeVideoId || share.youtubePlaylistId) {
+        const ytTrack: Track = {
+          id: share.youtubePlaylistId
+            ? `youtube-pl:${share.youtubePlaylistId}`
+            : `youtube:${share.youtubeVideoId}`,
+          sourceId: 'youtube',
+          sourceName: 'YouTube',
+          title: share.title,
+          artist: share.artist || 'YouTube',
+          album: share.album || `Sent by @${share.senderHandle}`,
+          artworkUrl: share.artworkUrl || (share.youtubeVideoId ? `https://i.ytimg.com/vi/${share.youtubeVideoId}/hqdefault.jpg` : undefined),
+          mediaKind: 'video',
+          format: share.youtubePlaylistId ? 'YT PLAYLIST' : 'YT VIDEO',
+          youtubeVideoId: share.youtubeVideoId || undefined,
+          youtubePlaylistId: share.youtubePlaylistId || undefined,
+          streamHint: share.youtubePlaylistId || share.youtubeVideoId,
+          sourceUrl: share.sourceUrl || undefined,
+        };
+        void player.playTrack(ytTrack);
+        showNotice(`Playing drop "${share.title}" from @${share.senderHandle}`);
+        return;
+      }
+      // Match in catalog by matchKey or title
+      const matched = catalog.find(
+        (t) =>
+          (share.matchKey &&
+            (t.matchKey || computeMatchKey(t.title, t.artist).key) === share.matchKey) ||
+          t.title.toLowerCase() === share.title.toLowerCase()
+      );
+      if (matched) {
+        void player.playTrack(matched);
+        showNotice(`Playing "${matched.title}" from @${share.senderHandle}`);
+        return;
+      }
+      if (
+        share.sourceUrl &&
+        /^https?:\/\//i.test(share.sourceUrl) &&
+        /\.(mp3|m4a|aac|wav|flac|ogg|opus|mp4|m4v|mov|webm|ogv|mkv)(\?.*)?$/i.test(share.sourceUrl)
+      ) {
+        const isDirectVid = /\.(mp4|m4v|mov|webm|ogv|mkv)(\?.*)?$/i.test(share.sourceUrl);
+        void player.playTrack({
+          id: `faze-stream:${share.id}`,
+          sourceId: 'podcasts',
+          sourceName: `FAZE @${share.senderHandle}`,
+          title: share.title,
+          artist: share.artist || share.senderName,
+          album: share.album || 'FAZE Drops',
+          artworkUrl: share.artworkUrl || undefined,
+          mediaKind: isDirectVid ? 'video' : 'music',
+          format: isDirectVid ? 'MP4' : 'STREAM',
+          streamHint: share.sourceUrl,
+          sourceUrl: share.sourceUrl,
+        });
+        showNotice(`Streaming drop "${share.title}" from @${share.senderHandle}`);
+        return;
+      }
+      setSearchQuery(share.title);
+      setActiveTab('library');
+      showNotice(`Searching your library & sources for "${share.title}"…`);
+    },
+    [catalog, imageCatalog, handleOpenImage, handleVisitArtist, player, showNotice]
+  );
+
+  const handleDeleteFazeShare = useCallback(
+    (shareId: string) => {
+      void deleteFazeShare(shareId)
+        .then(() => showNotice('Removed FAZE drop'))
+        .catch(() => {});
+    },
+    [showNotice]
   );
 
   const handleAddRehearsalNote = useCallback(
@@ -856,10 +1133,11 @@ export default function App() {
           multiple: true,
           types: [
             {
-              description: 'Audio, Video & Playlists',
+              description: 'Audio, Video, Images & Playlists',
               accept: {
-                'audio/*': ['.mp3', '.flac', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.webm', '.aiff'],
-                'video/*': ['.mp4', '.m4v', '.mov', '.mkv', '.webm', '.ogv'],
+                'audio/*': ['.mp3', '.flac', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.webm', '.aiff', '.alac', '.wma', '.oga'],
+                'video/*': ['.mp4', '.m4v', '.mov', '.mkv', '.webm', '.ogv', '.avi', '.wmv', '.flv', '.f4v', '.mpg', '.mpeg', '.m2ts', '.mts', '.ts', '.3gp', '.3g2', '.vob', '.asf', '.divx', '.rmvb'],
+                'image/*': ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.svg', '.avif', '.ico', '.tif', '.tiff', '.heic', '.heif'],
                 'text/plain': ['.m3u', '.m3u8', '.xml', '.wpl', '.ram', '.rmp', '.opml', '.json', '.html'],
               },
             },
@@ -868,7 +1146,11 @@ export default function App() {
         const mediaHandles: ReadOnlyFileHandle[] = [];
         const otherFiles: File[] = [];
         for (const h of handles) {
-          if (/\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac|mp4|m4v|mov|mkv|ogv)$/i.test(h.name)) {
+          if (
+            /\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac|wma|oga|mp4|m4v|mov|mkv|ogv|avi|wmv|flv|f4v|mpg|mpeg|m2ts|mts|ts|3gp|3g2|vob|asf|divx|rmvb|jpg|jpeg|png|webp|gif|bmp|svg|avif|ico|tif|tiff|heic|heif)$/i.test(
+              h.name
+            )
+          ) {
             mediaHandles.push(h);
           } else {
             otherFiles.push(await h.getFile());
@@ -881,7 +1163,7 @@ export default function App() {
             const dupNote =
               skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate${skippedDuplicates === 1 ? '' : 's'} skipped)` : '';
             showNotice(
-              `Added ${added.length} local ${added.length === 1 ? 'file' : 'files'}${dupNote} — linked without copying`
+              `Imported ${added.length} local media ${added.length === 1 ? 'file' : 'files'}${dupNote} — linked without copying`
             );
           } else if (skippedDuplicates > 0) {
             showNotice(
@@ -918,15 +1200,15 @@ export default function App() {
             lastRefreshAt = now;
             void player.refreshCatalog();
             showNotice(
-              `Scanning "${dirHandle.name}"… ${addedTracks.toLocaleString()} audio tracks (${scannedFiles.toLocaleString()} files checked)`
+              `Scanning "${dirHandle.name}"… ${addedTracks.toLocaleString()} media items (${scannedFiles.toLocaleString()} files checked)`
             );
           }
         });
         await player.refreshCatalog();
         showNotice(
           added.length > 0
-            ? `Linked ${added.length.toLocaleString()} local audio tracks from "${dirHandle.name}" (read-only)`
-            : `No new audio files found in "${dirHandle.name}"`
+            ? `Imported ${added.length.toLocaleString()} local media items from "${dirHandle.name}" (read-only)`
+            : `No new media files found in "${dirHandle.name}"`
         );
         return;
       } catch (err) {
@@ -965,17 +1247,6 @@ export default function App() {
     setMenuNewListName('');
     setAddToMenu({ track, top, left });
   };
-
-  const handleVisitArtist = useCallback((artistName: string, albumName: string | null = null) => {
-    const cleanArtist = (artistName || 'Unknown Artist').trim();
-    setActivePlaylistId(null);
-    setViewingHistory(false);
-    setSourceFilterId(null);
-    setSearchQuery('');
-    setSelectedArtist(cleanArtist);
-    setSelectedAlbum(albumName ? albumName.trim() : null);
-    setActiveTab('library');
-  }, []);
 
   const handleSaveNote = useCallback(
     (target: NoteEditorTarget, body: string) => {
@@ -1167,7 +1438,7 @@ export default function App() {
       <input
         ref={addFilesInputRef}
         type="file"
-        accept="audio/*,video/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac,.aiff,.mp4,.m4v,.mov,.mkv,.webm,.ogv,.m3u,.m3u8,.xml,.wpl,.ram,.rmp,.opml,.json,.html"
+        accept="audio/*,video/*,image/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac,.aiff,.alac,.wma,.oga,.mp4,.m4v,.mov,.mkv,.webm,.ogv,.avi,.wmv,.flv,.f4v,.mpg,.mpeg,.m2ts,.mts,.ts,.3gp,.3g2,.vob,.asf,.divx,.rmvb,.jpg,.jpeg,.png,.webp,.gif,.bmp,.svg,.avif,.ico,.tif,.tiff,.heic,.heif,.m3u,.m3u8,.xml,.wpl,.ram,.rmp,.opml,.json,.html"
         multiple
         hidden
         onChange={(e) => {
@@ -1209,10 +1480,10 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-[#0B0C0E]/90 border-2 border-dashed border-[#E08E45] flex flex-col items-center justify-center pointer-events-none">
           <Upload className="w-10 h-10 text-[#E08E45] mb-3" />
           <div className="text-lg font-display font-semibold text-[#F3F4F6]">
-            Drop audio files, playlists, or YouTube watch-history exports
+            Drop media files (audio, video, images), playlists, or YouTube watch-history
           </div>
           <div className="text-xs text-[#9CA3AF] mt-1">
-            MP3 · FLAC · WAV · M3U8 · iTunes XML · WPL · RAM · OPML · YouTube watch-history.json
+            MP3 · FLAC · WAV · MP4 · MOV · WebM · MKV · JPG · PNG · WebP · GIF · M3U8 · iTunes XML
           </div>
         </div>
       )}
@@ -1323,7 +1594,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
             >
               <FilePlus className="w-3.5 h-3.5" />
-              <span>Add Music</span>
+              <span>Import Media</span>
             </button>
           )}
         </div>
@@ -1407,7 +1678,7 @@ export default function App() {
                 className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap"
               >
                 <FilePlus className="w-3.5 h-3.5 text-[#E08E45]" />
-                <span>Add Files</span>
+                <span>Import Media</span>
               </button>
               <button
                 type="button"
@@ -1415,7 +1686,7 @@ export default function App() {
                 className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap"
               >
                 <FolderPlus className="w-3.5 h-3.5 text-[#E08E45]" />
-                <span>Folder</span>
+                <span>Import Folder</span>
               </button>
             </div>
 
@@ -1785,6 +2056,9 @@ export default function App() {
               onOpenNoteEditor={setNoteEditorTarget}
               onDeleteNote={handleDeleteNote}
               onAddFilesClick={() => void handlePickFiles()}
+              onOpenImage={handleOpenImage}
+              onResolveImageUrl={handleResolveImageUrl}
+              onSendToFaze={setFazeShareTarget}
               onAuditionTrack={handleAuditionTrack}
               auditionSeconds={socialSettings.auditionSeconds}
               onNotify={(msg) => showNotice(msg)}
@@ -1849,23 +2123,30 @@ export default function App() {
                 brandName={socialSettings.brandName}
                 user={user}
                 authReady={authReady}
+                authError={authError}
                 myProfile={myProfile}
+                myFazeHandle={myFazeHandle}
                 publicProfiles={publicProfiles}
                 jams={jams}
                 activeJam={activeJam}
                 jamQueue={jamQueue}
                 jamMessages={jamMessages}
                 worms={worms}
+                fazeInbox={fazeInbox}
+                fazeSent={fazeSent}
                 catalog={catalog}
                 currentTrack={currentTrack}
                 currentTimeSec={timePos.currentTime}
                 settings={socialSettings}
                 rehearsalNotes={rehearsalNotes}
                 onSignIn={handleSignIn}
+                onClearAuthError={() => setAuthError(null)}
                 onSignOut={handleSignOut}
                 onSelectJam={setActiveJamId}
                 onUpdateStatus={handleUpdateStatus}
                 onUpdateProfileMeta={handleUpdateProfileMeta}
+                onOpenFazeShare={handleOpenFazeShare}
+                onDeleteFazeShare={handleDeleteFazeShare}
                 onAuditionTrack={handleAuditionTrack}
                 onPlayTrack={(t) => void player.playTrack(t)}
                 onAddRehearsalNote={handleAddRehearsalNote}
@@ -1914,6 +2195,28 @@ export default function App() {
         currentTrack={currentTrack}
         onStop={() => player.youtube.hardStop()}
         onVideoEnded={() => setActiveTab('visualizer')}
+        onSendTrackToFaze={handleSendTrackToFaze}
+      />
+
+      {/* Unified Floating Media Viewer Dock (Local & Direct Videos + Special Images Viewer) */}
+      <MediaViewerDock
+        engine={engine}
+        audioSnap={audioSnap}
+        currentVideoTrack={currentTrack}
+        youtubeActive={ytSnap.active}
+        activeImage={activeImage}
+        activeImageUrl={activeImageUrl}
+        imageIndex={activeImageIndex}
+        imageTotal={imageCatalog.length}
+        onPrevImage={handlePrevImage}
+        onNextImage={handleNextImage}
+        onCloseImage={() => {
+          setActiveImage(null);
+          setActiveImageUrl(null);
+        }}
+        onStopVideo={() => engine.stop()}
+        onVideoEnded={() => setActiveTab('visualizer')}
+        onSendTrackToFaze={handleSendTrackToFaze}
       />
 
       {/* Active Audition Snippet Preview Banner */}
@@ -2023,6 +2326,17 @@ export default function App() {
         onClose={() => setNoteEditorTarget(null)}
       />
 
+      {/* Direct Send to FAZE Username Modal */}
+      <SendToFazeModal
+        target={fazeShareTarget}
+        myUid={user?.uid ?? null}
+        myHandle={myFazeHandle}
+        publicProfiles={publicProfiles}
+        onSend={handleConfirmSendFazeShare}
+        onSignInRequest={handleSignIn}
+        onClose={() => setFazeShareTarget(null)}
+      />
+
       {/* Bottom Transport Deck */}
       <footer className="h-20 shrink-0 border-t border-white/[0.07] bg-[#111318] px-6 flex items-center justify-between gap-6">
         {/* Left: Now Playing Track, Clickable Artist + Album/Source Origin & Quick Actions */}
@@ -2081,13 +2395,21 @@ export default function App() {
               </div>
             ) : (
               <div className="text-xs text-[#9CA3AF] truncate mt-0.5">
-                Choose any song, YouTube link, or drop audio files
+                Choose any song, video, image, YouTube link, or drop media files
               </div>
             )}
           </div>
 
           {currentTrack && (
             <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSendTrackToFaze(currentTrack)}
+                className="p-1.5 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
+                title="Send playing track to a FAZE user"
+              >
+                <Send className="w-4 h-4" />
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -2139,7 +2461,7 @@ export default function App() {
                   handleOpenAddToMenu(currentTrack, e.currentTarget.getBoundingClientRect());
                 }}
                 className="p-1.5 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/10 transition-colors"
-                title="Add to playlist, visit artist, or note…"
+                title="Add to playlist, send to FAZE, visit artist, or note…"
               >
                 <MoreHorizontal className="w-4 h-4" />
               </button>
@@ -2305,6 +2627,18 @@ export default function App() {
                 playlists.isFavorite(addToMenu.track.id) ? 'fill-current' : ''
               }`}
             />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              handleSendTrackToFaze(addToMenu.track);
+              setAddToMenu(null);
+            }}
+            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6] flex items-center justify-between gap-2"
+          >
+            <span>Send to FAZE User…</span>
+            <Send className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
           </button>
 
           <button

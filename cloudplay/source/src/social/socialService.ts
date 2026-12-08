@@ -22,9 +22,12 @@ import {
   DEFAULT_ROOM_FURNITURE,
   DEFAULT_SOCIAL_SETTINGS,
   encodeFurnitureItem,
+  FazeShareDoc,
+  FazeShareTarget,
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
+  normalizeFazeHandle,
   PublicProfileDoc,
   RehearsalJournalNote,
   RoomFurnitureItem,
@@ -35,6 +38,7 @@ import {
 const SOCIAL_SETTINGS_KEY = 'fazer.socialSettings.v1';
 const REHEARSAL_JOURNAL_KEY = 'fazer.rehearsalJournal.v1';
 const LOCAL_FURNITURE_KEY = 'fazer.proxyFurniture.v1';
+const LOCAL_FAZE_SHARES_KEY = 'fazer.localShares.v1';
 
 function makeSafeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -118,13 +122,20 @@ export async function ensurePublicProfile(params: {
   const ref = doc(db, 'publicProfiles', params.uid);
   try {
     const snap = await getDoc(ref);
+    const defaultHandle =
+      normalizeFazeHandle(params.displayName || '') || `faze_${params.uid.slice(0, 6).toLowerCase()}`;
     if (snap.exists()) {
       const data = snap.data() as PublicProfileDoc;
+      if (!data.fazeHandle) {
+        void updateDoc(ref, { fazeHandle: defaultHandle, updatedAt: serverTimestamp() }).catch(() => {});
+        return { ...data, fazeHandle: defaultHandle };
+      }
       return data;
     }
     const payload = {
       uid: params.uid,
       displayName: clampStr(params.displayName || 'Listener', 60) || 'Listener',
+      fazeHandle: defaultHandle,
       status: 'here' as const,
       isPublic: true,
       bio: 'Listening and mixing in the studio.',
@@ -160,6 +171,10 @@ export async function updatePublicProfile(
   try {
     const cleanPatch: UpdateData<DocumentData> = { updatedAt: serverTimestamp() };
     if (patch.displayName !== undefined) cleanPatch.displayName = clampStr(patch.displayName, 60) || 'Listener';
+    if (patch.fazeHandle !== undefined) {
+      const normalized = normalizeFazeHandle(patch.fazeHandle);
+      if (normalized) cleanPatch.fazeHandle = normalized;
+    }
     if (patch.status !== undefined) cleanPatch.status = patch.status;
     if (patch.isPublic !== undefined) cleanPatch.isPublic = Boolean(patch.isPublic);
     if (patch.bio !== undefined) cleanPatch.bio = clampStr(patch.bio, 180);
@@ -641,5 +656,188 @@ export async function upvoteWormTrack(worm: WormEntryDoc, uid: string): Promise<
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ─── Direct FAZE User Shares (Send anything drilled into or played to @fazeHandle) ───
+
+export function loadLocalFazeShares(): FazeShareDoc[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_FAZE_SHARES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as FazeShareDoc[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalFazeShare(entry: FazeShareDoc): FazeShareDoc[] {
+  const existing = loadLocalFazeShares().filter((s) => s.id !== entry.id);
+  const next = [entry, ...existing].slice(0, 100);
+  try {
+    localStorage.setItem(LOCAL_FAZE_SHARES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+export async function sendFazeShare(params: {
+  senderUid: string;
+  senderName: string;
+  senderHandle: string;
+  recipientHandle: string;
+  recipientUid?: string;
+  target: FazeShareTarget;
+  note?: string;
+}): Promise<FazeShareDoc> {
+  const cleanRecipient = normalizeFazeHandle(params.recipientHandle);
+  if (!cleanRecipient) {
+    throw new Error('Enter a valid FAZE username (letters, numbers, _, ., -)');
+  }
+  const shareId = makeSafeId('fz');
+  const path = `fazeShares/${shareId}`;
+  const safeArt =
+    params.target.artworkUrl && !params.target.artworkUrl.startsWith('blob:')
+      ? clampStr(params.target.artworkUrl, 500)
+      : '';
+  const payload = {
+    senderUid: params.senderUid,
+    senderName: clampStr(params.senderName, 60) || 'Listener',
+    senderHandle: normalizeFazeHandle(params.senderHandle || params.senderName) || 'listener',
+    recipientHandle: cleanRecipient,
+    recipientUid: clampStr(params.recipientUid, 128),
+    itemType: params.target.itemType,
+    title: clampStr(params.target.title, 160) || 'Shared Item',
+    artist: clampStr(params.target.artist, 120),
+    album: clampStr(params.target.album, 120),
+    sourceName: clampStr(params.target.sourceName, 60),
+    sourceUrl: clampStr(params.target.sourceUrl, 500),
+    artworkUrl: safeArt,
+    youtubeVideoId: clampStr(params.target.youtubeVideoId, 32),
+    youtubePlaylistId: clampStr(params.target.youtubePlaylistId, 64),
+    matchKey: clampStr(
+      params.target.matchKey ||
+        (params.target.artist ? computeMatchKey(params.target.title, params.target.artist).key : ''),
+      160
+    ),
+    note: clampStr(params.note, 240),
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'fazeShares', shareId), payload);
+    const localCopy: FazeShareDoc = {
+      id: shareId,
+      ...payload,
+      createdAtMs: Date.now(),
+    };
+    saveLocalFazeShare(localCopy);
+    return localCopy;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeFazeShares(
+  uid: string,
+  myHandle: string,
+  onUpdate: (shares: { inbox: FazeShareDoc[]; sent: FazeShareDoc[] }) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  let inboxByUid: FazeShareDoc[] = [];
+  let inboxByHandle: FazeShareDoc[] = [];
+  let sentDocs: FazeShareDoc[] = [];
+
+  const toDoc = (id: string, data: DocumentData): FazeShareDoc => {
+    const ts = data.createdAt as Timestamp | null | undefined;
+    return {
+      id,
+      senderUid: String(data.senderUid ?? ''),
+      senderName: String(data.senderName ?? 'Listener'),
+      senderHandle: String(data.senderHandle ?? ''),
+      recipientHandle: String(data.recipientHandle ?? ''),
+      recipientUid: String(data.recipientUid ?? ''),
+      itemType: (data.itemType as FazeShareDoc['itemType']) || 'track',
+      title: String(data.title ?? ''),
+      artist: String(data.artist ?? ''),
+      album: String(data.album ?? ''),
+      sourceName: String(data.sourceName ?? ''),
+      sourceUrl: String(data.sourceUrl ?? ''),
+      artworkUrl: String(data.artworkUrl ?? ''),
+      youtubeVideoId: String(data.youtubeVideoId ?? ''),
+      youtubePlaylistId: String(data.youtubePlaylistId ?? ''),
+      matchKey: String(data.matchKey ?? ''),
+      note: String(data.note ?? ''),
+      createdAtMs: ts?.toMillis ? ts.toMillis() : Date.now(),
+    };
+  };
+
+  const emitMerged = () => {
+    const seen = new Map<string, FazeShareDoc>();
+    for (const item of [...inboxByUid, ...inboxByHandle]) {
+      seen.set(item.id, item);
+    }
+    const inbox = Array.from(seen.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const sent = [...sentDocs].sort((a, b) => b.createdAtMs - a.createdAtMs);
+    onUpdate({ inbox, sent });
+  };
+
+  const qUid = query(collection(db, 'fazeShares'), where('recipientUid', '==', uid), limit(30));
+  const qSent = query(collection(db, 'fazeShares'), where('senderUid', '==', uid), limit(30));
+
+  const unsubs: Array<() => void> = [];
+  unsubs.push(
+    onSnapshot(
+      qUid,
+      (snap) => {
+        inboxByUid = snap.docs.map((d) => toDoc(d.id, d.data()));
+        emitMerged();
+      },
+      (err) => onError?.(err)
+    )
+  );
+  unsubs.push(
+    onSnapshot(
+      qSent,
+      (snap) => {
+        sentDocs = snap.docs.map((d) => toDoc(d.id, d.data()));
+        emitMerged();
+      },
+      (err) => onError?.(err)
+    )
+  );
+
+  const normHandle = normalizeFazeHandle(myHandle);
+  if (normHandle) {
+    const qHandle = query(
+      collection(db, 'fazeShares'),
+      where('recipientHandle', '==', normHandle),
+      limit(30)
+    );
+    unsubs.push(
+      onSnapshot(
+        qHandle,
+        (snap) => {
+          inboxByHandle = snap.docs.map((d) => toDoc(d.id, d.data()));
+          emitMerged();
+        },
+        (err) => onError?.(err)
+      )
+    );
+  }
+
+  return () => {
+    for (const u of unsubs) u();
+  };
+}
+
+export async function deleteFazeShare(shareId: string): Promise<void> {
+  const path = `fazeShares/${shareId}`;
+  try {
+    await deleteDoc(doc(db, 'fazeShares', shareId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, ShieldAlert, SkipForward, Tv2, X } from 'lucide-react';
+import { Maximize2, Minimize2, Send, ShieldAlert, SkipForward, Tv2, X } from 'lucide-react';
 import {
   CommercialFadeAction,
   YouTubeDeckController,
@@ -13,6 +13,7 @@ interface YouTubeDockProps {
   currentTrack: Track | null;
   onStop: () => void;
   onVideoEnded?: () => void;
+  onSendTrackToFaze?: (track: Track) => void;
 }
 
 export function YouTubeDock({
@@ -21,6 +22,7 @@ export function YouTubeDock({
   currentTrack,
   onStop,
   onVideoEnded,
+  onSendTrackToFaze,
 }: YouTubeDockProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [sizeMode, setSizeMode] = useState<'compact' | 'expanded' | 'full'>('compact');
@@ -91,6 +93,17 @@ export function YouTubeDock({
             </span>
           </button>
           <div className="flex items-center gap-1 shrink-0">
+            {currentTrack && onSendTrackToFaze && (
+              <button
+                type="button"
+                onClick={() => onSendTrackToFaze(currentTrack)}
+                className="px-2 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06] inline-flex items-center gap-1"
+                title="Send to a FAZE user"
+              >
+                <Send className="w-3 h-3" />
+                <span className="hidden sm:inline">Send</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

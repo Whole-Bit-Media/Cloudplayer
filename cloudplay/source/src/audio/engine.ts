@@ -8,12 +8,13 @@ import {
 
 interface Deck {
   id: 'A' | 'B';
-  el: HTMLAudioElement;
+  el: HTMLVideoElement;
   source: MediaElementAudioSourceNode | null;
   gain: GainNode | null;
   url: string | null;
   revokeOnCleanup: boolean;
   isLiveStream: boolean;
+  expectVideo: boolean;
 }
 
 /**
@@ -63,9 +64,10 @@ export class WebAudioEngine implements IAudioEngine {
   }
 
   private createDeck(id: 'A' | 'B'): Deck {
-    const el = new Audio();
+    const el = document.createElement('video');
     el.preload = 'auto';
-    el.crossOrigin = 'anonymous';
+    el.playsInline = true;
+    el.setAttribute('playsinline', '');
     return {
       id,
       el,
@@ -74,7 +76,12 @@ export class WebAudioEngine implements IAudioEngine {
       url: null,
       revokeOnCleanup: false,
       isLiveStream: false,
+      expectVideo: false,
     };
+  }
+
+  getActiveVideoElement(): HTMLVideoElement {
+    return this.decks[this.activeIdx].el;
   }
 
   private ensureAudioGraph(): void {
@@ -164,6 +171,18 @@ export class WebAudioEngine implements IAudioEngine {
     deck.el.addEventListener('pause', () => {
       if (this.activeIdx === deckIdx) this.emitState();
     });
+
+    deck.el.addEventListener('loadedmetadata', () => {
+      if (this.activeIdx === deckIdx) this.emitState();
+    });
+
+    deck.el.addEventListener('loadeddata', () => {
+      if (this.activeIdx === deckIdx) this.emitState();
+    });
+
+    deck.el.addEventListener('resize', () => {
+      if (this.activeIdx === deckIdx) this.emitState();
+    });
   }
 
   private clearFadeTimer(): void {
@@ -184,6 +203,7 @@ export class WebAudioEngine implements IAudioEngine {
     deck.url = null;
     deck.revokeOnCleanup = false;
     deck.isLiveStream = false;
+    deck.expectVideo = false;
   }
 
   async play(
@@ -193,6 +213,7 @@ export class WebAudioEngine implements IAudioEngine {
       crossfade?: boolean;
       revokeOnCleanup?: boolean;
       isLiveStream?: boolean;
+      expectVideo?: boolean;
     } = {}
   ): Promise<void> {
     this.ensureAudioGraph();
@@ -225,10 +246,15 @@ export class WebAudioEngine implements IAudioEngine {
     nextDeck.url = url;
     nextDeck.revokeOnCleanup = Boolean(options.revokeOnCleanup);
     nextDeck.isLiveStream = Boolean(options.isLiveStream);
-    nextDeck.el.crossOrigin = 'anonymous';
+    nextDeck.expectVideo = Boolean(options.expectVideo);
+    if (/^https?:\/\//i.test(url)) {
+      nextDeck.el.crossOrigin = 'anonymous';
+    } else {
+      nextDeck.el.removeAttribute('crossorigin');
+    }
     nextDeck.el.src = url;
 
-    // Wait for audio to become playable (or fail)
+    // Wait for media to become playable (or fail)
     try {
       await new Promise<void>((resolve, reject) => {
         const onCanPlay = () => {
@@ -237,14 +263,17 @@ export class WebAudioEngine implements IAudioEngine {
         };
         const onError = () => {
           cleanup();
-          reject(new Error('Audio stream failed to decode or blocked by CORS'));
+          const msg = nextDeck.expectVideo
+            ? 'Video codec unsupported by browser/WebView2 (supported natively: MP4 H.264/AAC, WebM, MOV, M4V, OGV; legacy AVI/WMV/DivX/AC-3 MKV need MP4/WebM)'
+            : 'Media stream failed to decode or was blocked by CORS';
+          reject(new Error(msg));
         };
         const timer = window.setTimeout(() => {
           cleanup();
           if (nextDeck.el.readyState >= 2) {
             resolve();
           } else {
-            reject(new Error('Audio stream load timeout'));
+            reject(new Error('Media stream load timeout'));
           }
         }, 12000);
 
@@ -511,6 +540,7 @@ export class WebAudioEngine implements IAudioEngine {
 
   getSnapshot(): AudioStateSnapshot {
     const deck = this.decks[this.activeIdx];
+    const hasVideoFrames = deck.el.videoWidth > 0 && deck.el.videoHeight > 0;
     return {
       playing: Boolean(deck.url) && !deck.el.paused,
       loading: this.loading,
@@ -523,6 +553,7 @@ export class WebAudioEngine implements IAudioEngine {
       isCrossfading: this.isCrossfading,
       activeDeck: deck.id,
       eqGains: [...this.eqGains],
+      hasVideo: Boolean(deck.url) && (hasVideoFrames || deck.expectVideo),
     };
   }
 

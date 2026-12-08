@@ -241,11 +241,11 @@ export function SourcesAndImporterView({
           </div>
           <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors cursor-pointer whitespace-nowrap">
             <FolderOpen className="w-3.5 h-3.5" />
-            <span>Add Local Music / Video</span>
+            <span>Import Local Media</span>
             <input
               ref={audioFilesRef}
               type="file"
-              accept="audio/*,video/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac,.aiff,.mp4,.m4v,.mov,.mkv,.webm,.ogv"
+              accept="audio/*,video/*,image/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac,.aiff,.alac,.wma,.oga,.mp4,.m4v,.mov,.mkv,.webm,.ogv,.avi,.wmv,.flv,.f4v,.mpg,.mpeg,.m2ts,.mts,.ts,.3gp,.3g2,.vob,.asf,.divx,.rmvb,.jpg,.jpeg,.png,.webp,.gif,.bmp,.svg,.avif,.ico,.tif,.tiff,.heic,.heif"
               multiple
               hidden
               onChange={(e) => {

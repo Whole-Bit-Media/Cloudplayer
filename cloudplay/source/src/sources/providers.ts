@@ -23,9 +23,11 @@ export type { ReadOnlyDirectoryHandle, ReadOnlyFileHandle };
 /* 1. Local Files & Folders Provider (Persisted via IndexedDB)                */
 /* -------------------------------------------------------------------------- */
 
-const LOCAL_AUDIO_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|aiff|alac)$/i;
-const LOCAL_VIDEO_EXTS = /\.(mp4|m4v|mov|mkv|webm|ogv)$/i;
-const LOCAL_MEDIA_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|aiff|alac|mp4|m4v|mov|mkv|webm|ogv)$/i;
+const LOCAL_AUDIO_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|aiff|alac|wma|oga)$/i;
+const LOCAL_VIDEO_EXTS = /\.(mp4|m4v|mov|mkv|webm|ogv|avi|wmv|flv|f4v|mpg|mpeg|m2ts|mts|ts|3gp|3g2|vob|asf|divx|rmvb)$/i;
+const LOCAL_IMAGE_EXTS = /\.(jpg|jpeg|png|webp|gif|bmp|svg|avif|ico|tif|tiff|heic|heif)$/i;
+const LOCAL_MEDIA_EXTS =
+  /\.(mp3|flac|wav|ogg|opus|m4a|aac|aiff|alac|wma|oga|mp4|m4v|mov|mkv|webm|ogv|avi|wmv|flv|f4v|mpg|mpeg|m2ts|mts|ts|3gp|3g2|vob|asf|divx|rmvb|jpg|jpeg|png|webp|gif|bmp|svg|avif|ico|tif|tiff|heic|heif)$/i;
 
 const GENERIC_ROOT_FOLDERS =
   /^(itunes|itunes media|music|media|downloads|audio|songs|videos|movies|my music|desktop|documents|local imports)$/i;
@@ -47,20 +49,21 @@ const KNOWN_GENRE_HINTS: Array<[RegExp, string]> = [
   [/\b(podcast|talk|audiobook|lecture|spoken)\b/i, 'Spoken & Podcast'],
 ];
 
-function inferGenreFromText(text: string, isVideo: boolean): string {
+function inferGenreFromText(text: string, mediaKind: 'music' | 'video' | 'image'): string {
   for (const [re, label] of KNOWN_GENRE_HINTS) {
     if (re.test(text)) return label;
   }
-  return isVideo ? 'Video' : 'Uncategorized';
+  if (mediaKind === 'image') return 'Images';
+  return mediaKind === 'video' ? 'Video' : 'Uncategorized';
 }
 
-function parseLocalAudioPath(relPath: string, fileName: string): {
+function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): {
   title: string;
   artist: string;
   album: string;
   genre: string;
   format: string;
-  mediaKind: 'music' | 'video';
+  mediaKind: 'music' | 'video' | 'image';
   isUntitledOrNumbered: boolean;
   isVariousArtists: boolean;
 } {
@@ -72,9 +75,13 @@ function parseLocalAudioPath(relPath: string, fileName: string): {
       ? parts[parts.length - 3]
       : null;
 
-  const isVideo = LOCAL_VIDEO_EXTS.test(leaf);
+  const isImage = LOCAL_IMAGE_EXTS.test(leaf) || mimeType.startsWith('image/');
+  const isVideo = !isImage && (LOCAL_VIDEO_EXTS.test(leaf) || mimeType.startsWith('video/'));
+  const mediaKind: 'music' | 'video' | 'image' = isImage ? 'image' : isVideo ? 'video' : 'music';
   const stem = leaf.replace(/\.[^.]+$/, '').trim();
-  const format = (leaf.match(/\.([^.]+)$/)?.[1] || (isVideo ? 'VIDEO' : 'AUDIO')).toUpperCase();
+  const format = (
+    leaf.match(/\.([^.]+)$/)?.[1] || (isImage ? 'IMAGE' : isVideo ? 'VIDEO' : 'AUDIO')
+  ).toUpperCase();
 
   // Detect purely numbered or untitled filenames before stripping track numbers
   const strippedLeadingNum = stem.replace(/^(?:\d+-)?\d{1,3}[\s._-]+(?=\S)/, '').trim();
@@ -130,7 +137,7 @@ function parseLocalAudioPath(relPath: string, fileName: string): {
     }
   }
 
-  const genre = inferGenreFromText(`${relPath} ${artist} ${rawFolderAlbum}`, isVideo);
+  const genre = inferGenreFromText(`${relPath} ${artist} ${rawFolderAlbum}`, mediaKind);
 
   return {
     title,
@@ -138,7 +145,7 @@ function parseLocalAudioPath(relPath: string, fileName: string): {
     album: rawFolderAlbum,
     genre,
     format,
-    mediaKind: isVideo ? 'video' : 'music',
+    mediaKind,
     isUntitledOrNumbered: isPureNumberOrUntitled,
     isVariousArtists: isVarious || artist === 'Various Artists',
   };
@@ -149,14 +156,21 @@ export class LocalFileProvider implements MusicSourceProvider {
     id: 'local',
     name: 'Local Library',
     category: 'local',
-    description: 'Play MP3, FLAC, WAV, OGG, M4A, MP4, and video files directly from disk without copying or displacing existing tracks.',
+    description:
+      'Import and play audio, video, and image files directly from disk without copying or displacing existing items.',
     protocol: 'File API / IndexedDB / Tauri FS',
-    capabilities: ['Lossless Audio & Video', 'Zero File Copy', 'Duplicate-Safe Multi-Add', 'Persists on Restart'],
+    capabilities: [
+      'Audio, Video & Images',
+      'Zero File Copy',
+      'Duplicate-Safe Multi-Add',
+      'Persists on Restart',
+    ],
     desktopProxyRequired: false,
   };
 
   private files = new Map<string, File>();
   private handles = new Map<string, ReadOnlyFileHandle>();
+  private imageObjectUrls = new Map<string, string>();
   private trackFolderKeys = new Map<string, string>();
   private folderHandles = new Map<string, ReadOnlyDirectoryHandle>();
   private tracks: Track[] = [];
@@ -182,6 +196,10 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   disconnect(): void {
+    for (const url of this.imageObjectUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this.imageObjectUrls.clear();
     this.files.clear();
     this.handles.clear();
     this.trackFolderKeys.clear();
@@ -212,10 +230,25 @@ export class LocalFileProvider implements MusicSourceProvider {
       if (!rec.handle && !rec.file) continue;
 
       // Backfill enriched metadata on tracks saved from earlier versions
+      const extHint = rec.track.format ? `.${rec.track.format}` : '';
+      const inferredKind: 'music' | 'video' | 'image' =
+        rec.track.mediaKind ??
+        (LOCAL_IMAGE_EXTS.test(extHint)
+          ? 'image'
+          : LOCAL_VIDEO_EXTS.test(extHint)
+            ? 'video'
+            : 'music');
+      let artworkUrl = rec.track.artworkUrl;
+      if (inferredKind === 'image' && rec.file && !artworkUrl) {
+        const cached = URL.createObjectURL(rec.file);
+        this.imageObjectUrls.set(rec.id, cached);
+        artworkUrl = cached;
+      }
       const track: Track = {
         ...rec.track,
-        mediaKind: rec.track.mediaKind ?? (LOCAL_VIDEO_EXTS.test(rec.track.format ? `.${rec.track.format}` : '') ? 'video' : 'music'),
-        genre: rec.track.genre ?? inferGenreFromText(`${rec.track.artist} ${rec.track.album}`, rec.track.mediaKind === 'video'),
+        mediaKind: inferredKind,
+        artworkUrl,
+        genre: rec.track.genre ?? inferGenreFromText(`${rec.track.artist} ${rec.track.album}`, inferredKind),
         isVariousArtists: rec.track.isVariousArtists ?? VARIOUS_FOLDER_RE.test(rec.track.artist),
         isUntitledOrNumbered:
           rec.track.isUntitledOrNumbered ??
@@ -249,6 +282,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       const isMedia =
         file.type.startsWith('audio/') ||
         file.type.startsWith('video/') ||
+        file.type.startsWith('image/') ||
         LOCAL_MEDIA_EXTS.test(file.name);
       if (!isMedia) continue;
 
@@ -261,10 +295,16 @@ export class LocalFileProvider implements MusicSourceProvider {
         continue;
       }
 
-      const meta = parseLocalAudioPath(relPath, file.name);
+      const meta = parseLocalAudioPath(relPath, file.name, file.type);
       this.files.set(id, file);
       this.trackIds.add(id);
       this.fileFingerprints.add(fp);
+
+      let artworkUrl: string | undefined;
+      if (meta.mediaKind === 'image') {
+        artworkUrl = URL.createObjectURL(file);
+        this.imageObjectUrls.set(id, artworkUrl);
+      }
 
       const track: Track = {
         id,
@@ -276,6 +316,7 @@ export class LocalFileProvider implements MusicSourceProvider {
         genre: meta.genre,
         format: meta.format,
         mediaKind: meta.mediaKind,
+        artworkUrl,
         addedAt: now,
         fileModifiedAt: file.lastModified || now,
         isUntitledOrNumbered: meta.isUntitledOrNumbered,
@@ -283,7 +324,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       };
       this.tracks.push(track);
       added.push(track);
-      toPersist.push({ id, track, file });
+      toPersist.push({ id, track: { ...track, artworkUrl: undefined }, file });
     }
 
     if (toPersist.length > 0) {
@@ -310,10 +351,11 @@ export class LocalFileProvider implements MusicSourceProvider {
       // Read lightweight metadata (size + lastModified) without copying audio bytes
       let size = 0;
       let lastModified = 0;
+      let fileObj: File | null = null;
       try {
-        const f = await handle.getFile();
-        size = f.size;
-        lastModified = f.lastModified;
+        fileObj = await handle.getFile();
+        size = fileObj.size;
+        lastModified = fileObj.lastModified;
       } catch {
         // Fallback to handle name only if metadata cannot be read immediately
       }
@@ -329,10 +371,16 @@ export class LocalFileProvider implements MusicSourceProvider {
         continue;
       }
 
-      const meta = parseLocalAudioPath(handle.name, handle.name);
+      const meta = parseLocalAudioPath(handle.name, handle.name, fileObj?.type ?? '');
       this.handles.set(id, handle);
       this.trackIds.add(id);
       this.fileFingerprints.add(fp);
+
+      let artworkUrl: string | undefined;
+      if (meta.mediaKind === 'image' && fileObj) {
+        artworkUrl = URL.createObjectURL(fileObj);
+        this.imageObjectUrls.set(id, artworkUrl);
+      }
 
       const track: Track = {
         id,
@@ -344,6 +392,7 @@ export class LocalFileProvider implements MusicSourceProvider {
         genre: meta.genre,
         format: meta.format,
         mediaKind: meta.mediaKind,
+        artworkUrl,
         addedAt: now,
         fileModifiedAt: lastModified || now,
         isUntitledOrNumbered: meta.isUntitledOrNumbered,
@@ -351,7 +400,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       };
       this.tracks.push(track);
       added.push(track);
-      toPersist.push({ id, track, handle });
+      toPersist.push({ id, track: { ...track, artworkUrl: undefined }, handle });
     }
 
     if (toPersist.length > 0) {
@@ -471,6 +520,20 @@ export class LocalFileProvider implements MusicSourceProvider {
           throw new Error('Read permission was declined for this local music folder.');
         }
       }
+    }
+  }
+
+  async resolveImageUrl(track: Track): Promise<string | null> {
+    if (track.artworkUrl && !track.artworkUrl.startsWith('blob:')) return track.artworkUrl;
+    const cached = this.imageObjectUrls.get(track.id);
+    if (cached) return cached;
+    if (track.streamHint && /^https?:\/\//i.test(track.streamHint)) return track.streamHint;
+    try {
+      const res = await this.getStreamUrl(track);
+      this.imageObjectUrls.set(track.id, res.url);
+      return res.url;
+    } catch {
+      return null;
     }
   }
 
@@ -1176,18 +1239,28 @@ export class PodcastRssProvider implements MusicSourceProvider {
     const url = cfg?.feedUrl?.trim();
     if (!url) return false;
 
-    // Direct audio URL shortcut
-    if (/\.(mp3|m4a|ogg|opus|wav|flac)(\?.*)?$/i.test(url)) {
-      const name = decodeURIComponent(url.split('/').pop()?.split('?')[0] || 'Direct Stream');
+    // Direct media URL shortcut (audio, video, or image)
+    const directMediaMatch = url.match(
+      /\.(mp3|m4a|ogg|opus|wav|flac|mp4|m4v|mov|webm|ogv|mkv|jpg|jpeg|png|webp|gif|svg|avif)(\?.*)?$/i
+    );
+    if (directMediaMatch) {
+      const ext = directMediaMatch[1].toLowerCase();
+      const isVid = /^(mp4|m4v|mov|webm|ogv|mkv)$/.test(ext);
+      const isImg = /^(jpg|jpeg|png|webp|gif|svg|avif)$/.test(ext);
+      const name = decodeURIComponent(url.split('/').pop()?.split('?')[0] || 'Direct Media');
       this.tracks.unshift({
         id: `podcasts:direct:${Date.now()}`,
         sourceId: this.descriptor.id,
         sourceName: this.descriptor.name,
         title: name.replace(/\.[^.]+$/, ''),
         artist: new URL(url).hostname,
-        album: 'Direct Audio Stream',
-        format: 'URL',
+        album: isImg ? 'Direct Image URL' : isVid ? 'Direct Video Stream' : 'Direct Audio Stream',
+        format: ext.toUpperCase(),
+        mediaKind: isImg ? 'image' : isVid ? 'video' : 'music',
+        artworkUrl: isImg ? url : undefined,
         streamHint: url,
+        sourceUrl: url,
+        sourceOrigin: isImg ? 'Direct Image URL' : isVid ? 'Direct Video URL' : 'Direct Audio URL',
       });
       return true;
     }

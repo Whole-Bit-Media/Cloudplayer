@@ -31,6 +31,7 @@ export interface AudioStateSnapshot {
   isCrossfading: boolean;
   activeDeck: 'A' | 'B';
   eqGains: number[];
+  hasVideo: boolean;
 }
 
 export type AudioEngineEventMap = {
@@ -66,6 +67,7 @@ export interface IAudioEngine {
       crossfade?: boolean;
       revokeOnCleanup?: boolean;
       isLiveStream?: boolean;
+      expectVideo?: boolean;
     }
   ): Promise<void>;
   pause(): void;

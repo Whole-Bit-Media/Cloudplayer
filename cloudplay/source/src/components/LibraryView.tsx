@@ -10,12 +10,14 @@ import {
   Headphones,
   Heart,
   HelpCircle,
+  Image as ImageIcon,
   ImagePlus,
   ListMusic,
   MoreHorizontal,
   Music2,
   Play,
   Search,
+  Send,
   Sparkles,
   StickyNote,
   Trash2,
@@ -23,6 +25,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { FazeShareTarget } from '../social/types';
 import { Track } from '../sources/types';
 import {
   ArtistPhotoMap,
@@ -51,6 +54,7 @@ export type LibrarySubtab =
   | 'playlists'
   | 'music'
   | 'video'
+  | 'images'
   | 'genre'
   | 'date'
   | 'untitled'
@@ -87,6 +91,9 @@ interface LibraryViewProps {
   onOpenNoteEditor: (target: NoteEditorTarget) => void;
   onDeleteNote: (key: string) => void;
   onAddFilesClick: () => void;
+  onOpenImage: (track: Track) => void;
+  onResolveImageUrl: (track: Track) => Promise<string | null>;
+  onSendToFaze: (target: FazeShareTarget) => void;
   onAuditionTrack?: (track: Track) => void;
   auditionSeconds?: number;
   onNotify?: (message: string) => void;
@@ -113,10 +120,18 @@ function formatDateShort(ms?: number): string {
   }
 }
 
+function isImageTrack(t: Track): boolean {
+  if (t.mediaKind === 'image') return true;
+  return /^(JPG|JPEG|PNG|WEBP|GIF|BMP|SVG|AVIF|ICO|TIF|TIFF|HEIC|HEIF|IMAGE)$/i.test(t.format ?? '');
+}
+
 function isVideoTrack(t: Track): boolean {
+  if (isImageTrack(t)) return false;
   if (t.mediaKind === 'video') return true;
   if (t.youtubeVideoId || t.youtubePlaylistId) return true;
-  return /^(MP4|M4V|MOV|MKV|WEBM|OGV|YOUTUBE)$/i.test(t.format ?? '');
+  return /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|VOB|ASF|DIVX|RMVB|YOUTUBE|YT VIDEO|YT PLAYLIST)$/i.test(
+    t.format ?? ''
+  );
 }
 
 function isUntitledOrVariousTrack(t: Track): boolean {
@@ -208,6 +223,9 @@ export function LibraryView({
   onOpenNoteEditor,
   onDeleteNote,
   onAddFilesClick,
+  onOpenImage,
+  onResolveImageUrl,
+  onSendToFaze,
   onAuditionTrack,
   auditionSeconds = 12,
   onNotify,
@@ -218,6 +236,7 @@ export function LibraryView({
   const [dateSort, setDateSort] = useState<DateSortMode>('added-desc');
   const [photoSize, setPhotoSize] = useState<ArtistPhotoSize>('md');
   const [artistPhotos, setArtistPhotos] = useState<ArtistPhotoMap>(() => loadAllArtistPhotos());
+  const [resolvedImageUrls, setResolvedImageUrls] = useState<Record<string, string>>({});
   const [fetchingWebPhotos, setFetchingWebPhotos] = useState(false);
   const [showItunesTip, setShowItunesTip] = useState(false);
   const [visibleCount, setVisibleCount] = useState(200);
@@ -387,16 +406,24 @@ export function LibraryView({
 
     let list = tracks;
     if (subtab === 'music') {
-      list = list.filter((t) => !isVideoTrack(t));
+      list = list.filter((t) => !isVideoTrack(t) && !isImageTrack(t));
     } else if (subtab === 'video') {
       list = list.filter((t) => isVideoTrack(t));
+    } else if (subtab === 'images') {
+      list = list.filter((t) => isImageTrack(t));
     } else if (subtab === 'untitled') {
       list = list.filter((t) => isUntitledOrVariousTrack(t));
     } else if (subtab === 'genre' && selectedGenre) {
       list = list.filter((t) => {
         const g =
           t.genre ||
-          (isVideoTrack(t) ? 'Video' : t.isLiveStream ? 'Live Radio' : 'Uncategorized');
+          (isImageTrack(t)
+            ? 'Images'
+            : isVideoTrack(t)
+              ? 'Video'
+              : t.isLiveStream
+                ? 'Live Radio'
+                : 'Uncategorized');
         return g === selectedGenre;
       });
     }
@@ -427,7 +454,31 @@ export function LibraryView({
     [tracks]
   );
   const videoCount = useMemo(() => tracks.filter((t) => isVideoTrack(t)).length, [tracks]);
+  const imageTracks = useMemo(() => tracks.filter((t) => isImageTrack(t)), [tracks]);
+  const imageCount = imageTracks.length;
   const totalNotesCount = Object.keys(notesMap).length;
+
+  // Lazily resolve object URLs for local image handles when viewing the Images tab
+  useEffect(() => {
+    if (subtab !== 'images' || imageTracks.length === 0) return;
+    let cancelled = false;
+    const toResolve = imageTracks
+      .slice(0, 80)
+      .filter((img) => !img.artworkUrl && !resolvedImageUrls[img.id]);
+    if (toResolve.length === 0) return;
+    void (async () => {
+      for (const img of toResolve) {
+        if (cancelled) return;
+        const url = await onResolveImageUrl(img);
+        if (url && !cancelled) {
+          setResolvedImageUrls((prev) => (prev[img.id] ? prev : { ...prev, [img.id]: url }));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [subtab, imageTracks, onResolveImageUrl, resolvedImageUrls]);
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (remainingCount <= 0) return;
@@ -487,8 +538,9 @@ export function LibraryView({
     { id: 'artists', label: 'Artists', count: artistEntries.length },
     { id: 'albums', label: 'Albums', count: allAlbums.length },
     { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
-    { id: 'music', label: 'Music', count: Math.max(0, tracks.length - videoCount) },
+    { id: 'music', label: 'Music', count: Math.max(0, tracks.length - videoCount - imageCount) },
     { id: 'video', label: 'Video', count: videoCount },
+    { id: 'images', label: 'Images', count: imageCount },
     { id: 'genre', label: 'Genre', count: genreEntries.length },
     { id: 'date', label: 'Date' },
     { id: 'untitled', label: 'Untitled / Various', count: untitledVariousCount },
@@ -498,6 +550,7 @@ export function LibraryView({
   const showArtistGrid = subtab === 'artists' && !selectedArtist && !activePlaylist;
   const showAlbumGrid = subtab === 'albums' && !selectedArtist && !activePlaylist;
   const showPlaylistGrid = subtab === 'playlists' && !selectedArtist && !activePlaylist;
+  const showImagesGrid = subtab === 'images' && !selectedArtist && !activePlaylist;
   const showNotesView = subtab === 'notes' && !selectedArtist && !activePlaylist;
 
   const selectedArtistNote = selectedArtist ? notesMap[makeArtistNoteKey(selectedArtist)] : undefined;
@@ -585,7 +638,7 @@ export function LibraryView({
           ) : (
             <>
               <h1 className="text-lg font-display font-semibold text-[#F3F4F6] whitespace-nowrap">
-                {sourceFilter ? sourceFilter : 'Unified Music Library'}
+                {sourceFilter ? sourceFilter : 'Unified Media Library'}
               </h1>
               <span className="text-xs font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
                 {filteredTracks.length.toLocaleString()} {filteredTracks.length === 1 ? 'item' : 'items'}
@@ -612,19 +665,44 @@ export function LibraryView({
               type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search tracks, artists, albums…"
+              placeholder="Search tracks, videos, images, artists…"
               className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
             />
           </div>
 
-          {filteredTracks.length > 0 && !showArtistGrid && !showAlbumGrid && !showPlaylistGrid && !showNotesView && (
+          {filteredTracks.length > 0 &&
+            !showArtistGrid &&
+            !showAlbumGrid &&
+            !showPlaylistGrid &&
+            !showImagesGrid &&
+            !showNotesView && (
+              <button
+                type="button"
+                onClick={() => onPlayAll(filteredTracks)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Play All</span>
+              </button>
+            )}
+
+          {activePlaylist && !selectedArtist && (
             <button
               type="button"
-              onClick={() => onPlayAll(filteredTracks)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              onClick={() =>
+                onSendToFaze({
+                  itemType: 'playlist',
+                  title: activePlaylist.name,
+                  artist: `${activePlaylist.tracks.length} tracks`,
+                  sourceName: 'FAZER Playlist',
+                  artworkUrl: activePlaylist.tracks.find((t) => t.artworkUrl)?.artworkUrl,
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors whitespace-nowrap shrink-0"
+              title="Send this playlist to a FAZE user"
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Play All</span>
+              <Send className="w-3.5 h-3.5" />
+              <span>Send to FAZE</span>
             </button>
           )}
 
@@ -674,7 +752,7 @@ export function LibraryView({
           </div>
 
           {/* Contextual Controls per Subtab */}
-          {showArtistGrid && (
+          {(showArtistGrid || showImagesGrid) && (
             <div className="flex items-center gap-2.5">
               <div className="flex items-center gap-1 bg-[#12141A] p-0.5 rounded-md border border-white/[0.07]">
                 {(['sm', 'md', 'lg', 'xl'] as ArtistPhotoSize[]).map((sz) => (
@@ -687,21 +765,33 @@ export function LibraryView({
                         ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
                         : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
                     }`}
-                    title={`Display artist photos at ${sz.toUpperCase()} size`}
+                    title={`Display tiles at ${sz.toUpperCase()} size`}
                   >
                     {sz}
                   </button>
                 ))}
               </div>
-              <button
-                type="button"
-                disabled={fetchingWebPhotos}
-                onClick={() => void handleFetchWebArtistPhotos()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 disabled:opacity-50 transition-colors whitespace-nowrap"
-              >
-                <Globe className="w-3.5 h-3.5 text-[#E08E45]" />
-                <span>{fetchingWebPhotos ? 'Searching web…' : 'Fetch Web Photos'}</span>
-              </button>
+              {showArtistGrid && (
+                <button
+                  type="button"
+                  disabled={fetchingWebPhotos}
+                  onClick={() => void handleFetchWebArtistPhotos()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <Globe className="w-3.5 h-3.5 text-[#E08E45]" />
+                  <span>{fetchingWebPhotos ? 'Searching web…' : 'Fetch Web Photos'}</span>
+                </button>
+              )}
+              {showImagesGrid && (
+                <button
+                  type="button"
+                  onClick={onAddFilesClick}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap"
+                >
+                  <ImagePlus className="w-3.5 h-3.5 text-[#E08E45]" />
+                  <span>Import Media</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -877,6 +967,25 @@ export function LibraryView({
                       <StickyNote className="w-3.5 h-3.5" />
                       <span>{selectedAlbumNote ? 'Edit Album Note' : 'Add Album Note'}</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSendToFaze({
+                          itemType: 'album',
+                          title: selectedAlbum,
+                          artist: selectedArtist,
+                          album: selectedAlbum,
+                          sourceName: selectedAlbumEntry
+                            ? Array.from(selectedAlbumEntry.sources).join(', ')
+                            : undefined,
+                          artworkUrl: selectedAlbumEntry?.artworkUrl || selectedArtistPhoto,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send Album to FAZE</span>
+                    </button>
                   </div>
                   {selectedAlbumNote && (
                     <div className="mt-2 rounded-lg bg-[#14171F] border border-white/[0.08] px-3.5 py-2.5 text-xs text-[#D1D5DB] leading-relaxed whitespace-pre-wrap">
@@ -969,6 +1078,22 @@ export function LibraryView({
                     >
                       <StickyNote className="w-3.5 h-3.5" />
                       <span>{selectedArtistNote ? 'Edit Artist Note' : 'Add Artist Note'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSendToFaze({
+                          itemType: 'artist',
+                          title: selectedArtist,
+                          artist: selectedArtist,
+                          sourceName: selectedArtistSources.join(', '),
+                          artworkUrl: selectedArtistPhoto,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send Artist to FAZE</span>
                     </button>
                   </div>
                   {selectedArtistNote && (
@@ -1362,6 +1487,116 @@ export function LibraryView({
               })}
             </div>
           </div>
+        ) : showImagesGrid ? (
+          <div className="px-7 py-6 space-y-5">
+            {imageTracks.length === 0 ? (
+              <div className="py-16 text-center space-y-2.5 flex flex-col items-center">
+                <ImageIcon className="w-10 h-10 text-[#4B5563]" />
+                <h2 className="text-base font-display font-medium text-[#F3F4F6]">
+                  No images imported yet
+                </h2>
+                <p className="text-xs text-[#9CA3AF] max-w-md">
+                  Import local JPG, PNG, WebP, GIF, SVG, or AVIF images (or paste direct image URLs in Sources) to open them in the floating &amp; full-stage Image Viewer while your music keeps playing.
+                </p>
+                <button
+                  type="button"
+                  onClick={onAddFilesClick}
+                  className="mt-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors"
+                >
+                  Import Media
+                </button>
+              </div>
+            ) : (
+              <div className={`grid ${PHOTO_SIZE_GRID[photoSize]}`}>
+                {imageTracks.map((img) => {
+                  const thumb = img.artworkUrl || resolvedImageUrls[img.id];
+                  const imgNote = notesMap[makeTrackNoteKey(img.id)];
+                  return (
+                    <div
+                      key={img.id}
+                      className="group rounded-xl bg-[#111318] border border-white/[0.08] hover:border-[#E08E45]/55 overflow-hidden flex flex-col transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenImage(img)}
+                        className="aspect-square w-full bg-[#0B0C0E] overflow-hidden relative flex items-center justify-center"
+                        title={`Open "${img.title}" in Image Viewer`}
+                      >
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt={img.title}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                          />
+                        ) : (
+                          <ImageIcon className="w-8 h-8 text-[#4B5563]" />
+                        )}
+                        <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/65 font-mono text-[10px] text-[#D1D5DB]">
+                          {img.format || 'IMG'}
+                        </span>
+                      </button>
+                      <div className="p-2.5 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenImage(img)}
+                          className="min-w-0 text-left flex-1"
+                        >
+                          <div className="text-xs font-medium text-[#F3F4F6] truncate">
+                            {img.title}
+                          </div>
+                          <div className="text-[11px] text-[#6B7280] truncate">
+                            {img.album || img.sourceName}
+                          </div>
+                        </button>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenNoteEditor({
+                                key: makeTrackNoteKey(img.id),
+                                targetType: 'track',
+                                targetId: img.id,
+                                title: img.title,
+                                subtitle: `Image · ${img.album || img.sourceName}`,
+                                artistName: img.artist,
+                                albumName: img.album,
+                                sourceName: img.sourceName,
+                              })
+                            }
+                            className={`p-1 rounded hover:bg-white/10 ${
+                              imgNote ? 'text-[#E08E45]' : 'text-[#6B7280] hover:text-white'
+                            }`}
+                            title={imgNote ? `Note: ${imgNote.body}` : 'Add image note'}
+                          >
+                            <StickyNote className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSendToFaze({
+                                itemType: 'image',
+                                title: img.title,
+                                artist: img.artist,
+                                album: img.album,
+                                sourceName: img.sourceName,
+                                sourceUrl: img.sourceUrl || img.streamHint,
+                                artworkUrl: img.artworkUrl,
+                              })
+                            }
+                            className="p-1 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10"
+                            title="Send image to a FAZE user"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         ) : showNotesView ? (
           <div className="px-7 py-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1516,18 +1751,18 @@ export function LibraryView({
             </h2>
             <p className="text-xs text-[#9CA3AF] mt-1 max-w-sm">
               {subtab === 'video'
-                ? 'Add local MP4/WebM/MOV files or paste YouTube links from the sidebar to see video tracks here.'
+                ? 'Import local MP4, WebM, MOV, M4V, MKV, AVI, or WMV files or paste YouTube links from the sidebar to watch video tracks here.'
                 : activePlaylist
                   ? 'Use the Heart or Add to… menu on any song from any source to collect tracks here.'
-                  : 'Add multiple MP3, FLAC, WAV, MP4, or iTunes XML/M3U8 files without copying or displacing existing tracks.'}
+                  : 'Import audio, video, images, or iTunes XML/M3U8 playlists without copying or displacing existing items.'}
             </p>
-            {!activePlaylist && !searchQuery && subtab === 'all' && !selectedArtist && (
+            {!activePlaylist && !searchQuery && (subtab === 'all' || subtab === 'video') && !selectedArtist && (
               <button
                 type="button"
                 onClick={onAddFilesClick}
                 className="mt-4 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors"
               >
-                Add Local Media
+                Import Media
               </button>
             )}
           </div>
@@ -1551,14 +1786,16 @@ export function LibraryView({
                 const isCurrent = currentTrack?.id === track.id;
                 const fav = isFavorite(track.id);
                 const video = isVideoTrack(track);
+                const image = isImageTrack(track);
                 const artistPic = artistPhotos[normalizeArtistKey(track.artist || '')];
                 const origin = getTrackOriginLabel(track);
                 const trackNote = notesMap[makeTrackNoteKey(track.id)];
                 const syncRec = nativeLikeSyncMap[track.id];
+                const openOrPlay = () => (image ? onOpenImage(track) : onPlayTrack(track));
                 return (
                   <tr
                     key={`${track.id}-${idx}`}
-                    onDoubleClick={() => onPlayTrack(track)}
+                    onDoubleClick={openOrPlay}
                     className={`group transition-colors ${
                       isCurrent ? 'bg-[#E08E45]/[0.09]' : 'hover:bg-white/[0.03]'
                     }`}
@@ -1566,12 +1803,14 @@ export function LibraryView({
                     <td className="py-2.5 pl-7 pr-2 font-mono text-xs tabular-nums text-[#6B7280]">
                       <button
                         type="button"
-                        onClick={() => onPlayTrack(track)}
+                        onClick={openOrPlay}
                         className="w-7 h-7 rounded flex items-center justify-center hover:bg-white/10 transition-colors"
-                        aria-label={`Play ${track.title}`}
+                        aria-label={image ? `View ${track.title}` : `Play ${track.title}`}
                       >
                         {isCurrent && isPlaying ? (
                           <Volume2 className="w-3.5 h-3.5 text-[#E08E45]" />
+                        ) : image ? (
+                          <ImageIcon className="w-3.5 h-3.5 text-[#9CA3AF] group-hover:text-[#E08E45]" />
                         ) : (
                           <>
                             <span className="group-hover:hidden">{idx + 1}</span>
@@ -1584,13 +1823,15 @@ export function LibraryView({
                     <td className="py-2.5 px-3 max-w-[300px]">
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-9 h-9 rounded bg-[#181B22] border border-white/[0.07] overflow-hidden shrink-0 flex items-center justify-center">
-                          {track.artworkUrl || artistPic ? (
+                          {track.artworkUrl || resolvedImageUrls[track.id] || artistPic ? (
                             <img
-                              src={track.artworkUrl || artistPic}
+                              src={track.artworkUrl || resolvedImageUrls[track.id] || artistPic}
                               alt={track.album}
                               referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
+                          ) : image ? (
+                            <ImageIcon className="w-4 h-4 text-[#E08E45]" />
                           ) : video ? (
                             <Film className="w-4 h-4 text-[#6B7280]" />
                           ) : (
@@ -1599,7 +1840,7 @@ export function LibraryView({
                         </div>
                         <button
                           type="button"
-                          onClick={() => onPlayTrack(track)}
+                          onClick={openOrPlay}
                           className="text-left min-w-0"
                         >
                           <div
@@ -1610,7 +1851,7 @@ export function LibraryView({
                             {track.title}
                           </div>
                           <div className="text-[11px] font-mono text-[#6B7280] truncate">
-                            {video ? 'VIDEO' : track.format || 'AUDIO'}
+                            {image ? `IMAGE · ${track.format || 'IMG'}` : video ? `VIDEO · ${track.format || 'VID'}` : track.format || 'AUDIO'}
                             {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
                             <span className="md:hidden"> · {origin.primary}</span>
                             {track.isVariousArtists
@@ -1689,7 +1930,7 @@ export function LibraryView({
 
                     <td className="py-2.5 pl-2 pr-7 text-right">
                       <div className="inline-flex items-center justify-end gap-1">
-                        {onAuditionTrack && (
+                        {onAuditionTrack && !image && (
                           <button
                             type="button"
                             onClick={() => onAuditionTrack(track)}
@@ -1699,6 +1940,27 @@ export function LibraryView({
                             <Headphones className="w-3.5 h-3.5" />
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSendToFaze({
+                              itemType: image ? 'image' : video ? 'video' : 'track',
+                              title: track.title,
+                              artist: track.artist,
+                              album: track.album,
+                              sourceName: track.sourceName,
+                              sourceUrl: track.sourceUrl || track.streamHint,
+                              artworkUrl: track.artworkUrl,
+                              youtubeVideoId: track.youtubeVideoId,
+                              youtubePlaylistId: track.youtubePlaylistId,
+                              matchKey: track.matchKey,
+                            })
+                          }
+                          className="p-1.5 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
+                          title="Send to a FAZE user"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                        </button>
                         <button
                           type="button"
                           onClick={() =>
@@ -1741,7 +2003,7 @@ export function LibraryView({
                             onOpenAddToMenu(track, e.currentTarget.getBoundingClientRect());
                           }}
                           className="p-1.5 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/10 transition-colors"
-                          title="Add to playlist or queue…"
+                          title="Add to playlist, send to FAZE, or queue…"
                         >
                           <MoreHorizontal className="w-4 h-4" />
                         </button>
@@ -1753,7 +2015,7 @@ export function LibraryView({
             </tbody>
           </table>
         )}
-        {remainingCount > 0 && !searching && !showArtistGrid && !showAlbumGrid && !showPlaylistGrid && !showNotesView && (
+        {remainingCount > 0 && !searching && !showArtistGrid && !showAlbumGrid && !showPlaylistGrid && !showImagesGrid && !showNotesView && (
           <div className="px-7 py-4 border-t border-white/[0.06] flex items-center justify-between text-xs text-[#9CA3AF]">
             <span className="font-mono tabular-nums">
               Showing {visibleTracks.length.toLocaleString()} of{' '}

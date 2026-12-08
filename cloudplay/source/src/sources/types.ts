@@ -10,7 +10,7 @@ export interface Track {
   artist: string;
   album: string;
   genre?: string;
-  mediaKind?: 'music' | 'video';
+  mediaKind?: 'music' | 'video' | 'image';
   durationSec?: number;
   artworkUrl?: string;
   format?: string;
