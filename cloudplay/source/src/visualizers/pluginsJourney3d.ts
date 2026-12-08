@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { detectSoftwareWebGL } from './plugins3d';
-import { AudioFrame, VisualizerContext, VisualizerPlugin } from './types';
+import { AudioFrame, VisualizerContext, VisualizerPaletteId, VisualizerPlugin } from './types';
 
 const TAU = Math.PI * 2;
 
@@ -17,6 +17,33 @@ const _euler = new THREE.Euler();
 const _scale = new THREE.Vector3();
 const _color = new THREE.Color();
 const _colorB = new THREE.Color();
+
+function setPaletteHSL(
+  out: THREE.Color,
+  palette: VisualizerPaletteId,
+  rawHue: number,
+  sat: number,
+  light: number
+): void {
+  const h = ((rawHue % 1) + 1) % 1;
+  switch (palette) {
+    case 'solar':
+      out.setHSL((0.02 + h * 0.14) % 1, Math.min(1, sat * 1.05), light);
+      break;
+    case 'biolum':
+      out.setHSL((0.38 + h * 0.24) % 1, sat, light);
+      break;
+    case 'ultraviolet':
+      out.setHSL((0.72 + h * 0.24) % 1, Math.min(1, sat * 1.04), light);
+      break;
+    case 'obsidian':
+      out.setHSL((0.07 + h * 0.06) % 1, sat * 0.72, light * 0.96);
+      break;
+    default:
+      out.setHSL(h, sat, light);
+      break;
+  }
+}
 
 /* -------------------------------------------------------------------------- */
 /* Shared Studio Renderer, Procedural Glow Sprite & Interactive Orbit Rig     */
@@ -395,10 +422,13 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
     const dt = frame.delta;
     const t = frame.elapsed;
     const sig = frame.hasSignal ? 1 : 0.35;
+    const chaos = frame.creative.chaosIntensity;
+    const flow = frame.creative.flowSpeed;
+    const palette = frame.creative.palette;
     this.beatPulse = Math.max(frame.beat, THREE.MathUtils.damp(this.beatPulse, 0, 5.5, dt));
 
-    // Continuous forward travel speed driven by sub/bass
-    const speed = 1.65 + (frame.bass * 3.2 + frame.sub * 2.4 + this.beatPulse * 1.4) * sig;
+    // Continuous forward travel speed driven by sub/bass + flow speed control
+    const speed = (1.65 + (frame.bass * 3.2 + frame.sub * 2.4 + this.beatPulse * 1.4) * sig) * flow;
     this.travel += dt * speed;
 
     const layers = this.layers;
@@ -407,10 +437,10 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
     const fracTravel = ((this.travel % 1) + 1) % 1;
     const layerOffset = Math.floor(this.travel);
 
-    // Negative curvature |K| expands the hyperbolic throat on bass drops
-    const curvature = 0.85 + frame.sub * 0.95 * sig + this.beatPulse * 0.35;
+    // Negative curvature |K| expands the hyperbolic throat on bass drops & chaos slider
+    const curvature = (0.85 + frame.sub * 0.95 * sig + this.beatPulse * 0.35) * (0.65 + chaos * 0.35);
     const pOrder = 5;
-    const qOrder = 4 + Math.floor(frame.mid * 3);
+    const qOrder = 4 + Math.floor(frame.mid * 3 * chaos);
     const jump = Math.max(1, Math.round(qOrder / 2));
 
     // 1. Compute 3D coordinates of all negatively-curved Coxeter rings
@@ -420,8 +450,8 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
       const z = 12 - depth * stepZ;
 
       // Winding curved hyperbolic corridor centerline
-      const bendX = Math.sin(worldLayer * 0.19 + t * 0.35) * (1.35 + frame.mid * 1.1);
-      const bendY = Math.cos(worldLayer * 0.14 - t * 0.28) * (1.05 + frame.bass * 0.8);
+      const bendX = Math.sin(worldLayer * 0.19 + t * 0.35) * (1.35 + frame.mid * 1.1) * chaos;
+      const bendY = Math.cos(worldLayer * 0.14 - t * 0.28) * (1.05 + frame.bass * 0.8) * chaos;
 
       // Frequency bin mapped along tunnel depth so sound waves physically rush down the corridor
       const bin = Math.min(frame.freq.length - 1, 2 + ((worldLayer * 5) % 140));
@@ -429,20 +459,20 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
 
       // Exponential hyperbolic flare near front + rhythmic chamber expansion
       const flare = 1 + Math.pow(Math.max(0, 1 - depth / layers), 2.1) * 0.65;
-      const baseRadius = (2.15 + curvature * 0.85 + fftVal * 1.25 + Math.sin(worldLayer * 0.55 + t) * 0.35) * flare;
-      const twist = worldLayer * (TAU / (qOrder + 5)) * 0.52 + t * 0.22 + frame.high * 0.35;
+      const baseRadius = (2.15 + curvature * 0.85 + fftVal * 1.25 * chaos + Math.sin(worldLayer * 0.55 + t) * 0.35) * flare;
+      const twist = worldLayer * (TAU / (qOrder + 5)) * 0.52 * chaos + t * 0.22 + frame.high * 0.35;
 
       // Central harmonic spine point
       const spA = t * 1.2 + worldLayer * 0.48;
-      const spR = 0.26 + fftVal * 0.42;
+      const spR = (0.26 + fftVal * 0.42) * chaos;
       this.spinePositions[l * 3] = bendX + Math.cos(spA) * spR;
       this.spinePositions[l * 3 + 1] = bendY + Math.sin(spA) * spR;
       this.spinePositions[l * 3 + 2] = z;
 
       for (let k = 0; k < sides; k++) {
         const a = (k / sides) * TAU + twist;
-        const ripple = 1 + (0.12 + fftVal * 0.16) * Math.sin(qOrder * a + t * 1.4 + worldLayer * 0.35);
-        const zFold = Math.sin(pOrder * a + t) * (0.28 + frame.mid * 0.25);
+        const ripple = 1 + (0.12 + fftVal * 0.16) * chaos * Math.sin(qOrder * a + t * 1.4 + worldLayer * 0.35);
+        const zFold = Math.sin(pOrder * a + t) * (0.28 + frame.mid * 0.25) * chaos;
         const idx = (l * sides + k) * 3;
         this.ringCache[idx] = bendX + baseRadius * ripple * Math.cos(a);
         this.ringCache[idx + 1] = bendY + baseRadius * ripple * Math.sin(a);
@@ -499,16 +529,16 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
         const i0 = (l * sides + k) * 3;
         const iNext = (l * sides + ((k + 1) % sides)) * 3;
 
-        // Cyan -> Violet -> Copper-Gold hyperbolic harmonic palette
+        // Palette-mapped hyperbolic harmonic coloration
         const hue = (0.54 + (worldLayer * 0.025 + k / sides * 0.25 + t * 0.04 + frame.high * 0.14)) % 1;
         const sat = 0.85;
         const light = (0.44 + waveGlow * 0.22 + this.beatPulse * 0.16) * depthFade;
-        _color.setHSL(hue, sat, light);
+        setPaletteHSL(_color, palette, hue, sat, light);
         pushSeg(i0, iNext, _color.r, _color.g, _color.b);
 
         if (l < layers - 1) {
           const iDown = ((l + 1) * sides + k) * 3;
-          _colorB.setHSL((hue + 0.12) % 1, 0.88, light * 0.9);
+          setPaletteHSL(_colorB, palette, hue + 0.12, 0.88, light * 0.9);
           pushSeg(i0, iDown, _colorB.r, _colorB.g, _colorB.b);
 
           // Coxeter diagonal fold & translucent chamber facet on alternating cells
@@ -533,7 +563,7 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
           _scale.setScalar(sc);
           _mat4.compose(_v0, _quat, _scale);
           this.cuspNodes.setMatrixAt(cuspIdx, _mat4);
-          _color.setHSL((hue + 0.08) % 1, 0.9, 0.66);
+          setPaletteHSL(_color, palette, hue + 0.08, 0.9, 0.66);
           this.cuspNodes.setColorAt(cuspIdx, _color);
           cuspIdx++;
         }
@@ -813,15 +843,17 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
     this.positions[i3 + 2] = zPos;
     this.branchIds[idx] = branch;
 
-    // Apophysis flame palette (cyan / magenta-rose / molten gold-copper)
+    // Apophysis flame palette (palette-shifted dynamically)
     const hueBase = branch === 0 ? 0.54 : branch === 1 ? 0.87 : 0.09;
     const hue = (hueBase + t * 0.03 + r * 0.07 + high * 0.1) % 1;
     const light = 0.48 + Math.min(0.32, r * 0.12 + high * 0.18);
-    _color.setHSL(hue, 0.92, light);
+    setPaletteHSL(_color, this.activePalette, hue, 0.92, light);
     this.colors[i3] = _color.r;
     this.colors[i3 + 1] = _color.g;
     this.colors[i3 + 2] = _color.b;
   }
+
+  private activePalette: VisualizerPaletteId = 'harmonic';
 
   resize(width: number, height: number, dpr: number): void {
     if (!this.renderer || !this.camera) return;
@@ -838,10 +870,13 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
     const dt = frame.delta;
     const t = frame.elapsed;
     const sig = frame.hasSignal ? 1 : 0.4;
+    const chaos = frame.creative.chaosIntensity;
+    const flow = frame.creative.flowSpeed;
+    this.activePalette = frame.creative.palette;
     this.beatEnergy = Math.max(frame.beat, THREE.MathUtils.damp(this.beatEnergy, 0, 5, dt));
 
     // Cycle Apophysis variation combinations periodically or on heavy beats
-    this.morphTimer += dt + frame.beat * 0.55;
+    this.morphTimer += (dt + frame.beat * 0.55) * (0.6 + chaos * 0.4);
     if (this.morphTimer > 9.5) {
       this.morphTimer = 0;
       this.varIdxA = (this.varIdxA + 1) % APO_VARIATIONS.length;
@@ -849,8 +884,8 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
       this.varIdxC = (this.varIdxC + 1) % APO_VARIATIONS.length;
     }
 
-    const advectSpeed = (6.8 + (frame.bass * 12 + frame.sub * 8 + this.beatEnergy * 7) * sig) * dt;
-    const swirlStep = dt * (0.28 + frame.mid * 0.75 * sig);
+    const advectSpeed = (6.8 + (frame.bass * 12 + frame.sub * 8 + this.beatEnergy * 7) * sig) * flow * dt;
+    const swirlStep = dt * (0.28 + frame.mid * 0.75 * sig) * chaos;
     const cs = Math.cos(swirlStep);
     const sn = Math.sin(swirlStep);
 
@@ -860,7 +895,7 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
       let z = this.positions[i3 + 2] + advectSpeed;
       if (z > 14) {
         this.zOffsets[i] = -30 - (z - 14);
-        this.iterateChaosParticle(i, t, frame.bass * sig, frame.mid * sig, frame.high * sig);
+        this.iterateChaosParticle(i, t, frame.bass * sig * chaos, frame.mid * sig * chaos, frame.high * sig);
       } else {
         const px = this.positions[i3];
         const py = this.positions[i3 + 1];
@@ -876,7 +911,7 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
       const idx = this.cursor;
       this.cursor = (this.cursor + 1) % this.count;
       this.zOffsets[idx] = this.positions[idx * 3 + 2];
-      this.iterateChaosParticle(idx, t, frame.bass * sig, frame.mid * sig, frame.high * sig);
+      this.iterateChaosParticle(idx, t, frame.bass * sig * chaos, frame.mid * sig * chaos, frame.high * sig);
     }
 
     this.pointsMat.size = 0.17 + frame.high * 0.12 * sig + this.beatEnergy * 0.08;
@@ -1120,9 +1155,12 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
     const dt = frame.delta;
     const t = frame.elapsed;
     const sig = frame.hasSignal ? 1 : 0.38;
+    const chaos = frame.creative.chaosIntensity;
+    const flow = frame.creative.flowSpeed;
+    const palette = frame.creative.palette;
     this.beatPulse = Math.max(frame.beat, THREE.MathUtils.damp(this.beatPulse, 0, 5.2, dt));
 
-    this.travelS += dt * (2.2 + (frame.bass * 2.8 + frame.sub * 2.1 + this.beatPulse * 1.5) * sig);
+    this.travelS += dt * (2.2 + (frame.bass * 2.8 + frame.sub * 2.1 + this.beatPulse * 1.5) * sig) * flow;
     const sStep = 0.56;
     const baseS = this.travelS - 4.5;
 
@@ -1143,7 +1181,7 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
 
       const bin = Math.min(frame.freq.length - 1, 2 + ((Math.floor(s * 2) % 120) + 120) % 120);
       const fft = frame.hasSignal ? frame.freq[bin] / 255 : 0.24 + 0.12 * Math.sin(t * 1.9 + s * 0.45);
-      const baseRadius = 2.05 + fft * 1.05 + this.beatPulse * 0.24;
+      const baseRadius = 2.05 + fft * 1.05 * chaos + this.beatPulse * 0.24;
 
       for (let k = 0; k < this.radSegs; k++) {
         const theta = (k / this.radSegs) * TAU;
@@ -1159,7 +1197,7 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
           Math.sin(gy) * Math.cos(gz) +
           Math.sin(gz) * Math.cos(gx);
 
-        const rad = baseRadius + gyroid * (0.36 + frame.mid * 0.45 * sig);
+        const rad = baseRadius + gyroid * (0.36 + frame.mid * 0.45 * sig) * chaos;
         const px = _v0.x + (_v2.x * ct + _v3.x * st) * rad;
         const py = _v0.y + (_v2.y * ct + _v3.y * st) * rad;
         const pz = _v0.z + (_v2.z * ct + _v3.z * st) * rad;
@@ -1169,9 +1207,9 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
         this.tubePositions[vi + 1] = py;
         this.tubePositions[vi + 2] = pz;
 
-        // Organic bioluminescent emerald -> cyan -> amber-coral gradient
+        // Palette-mapped organic gyroid gradient
         const hue = (0.44 + gyroid * 0.08 + fft * 0.22 + s * 0.012) % 1;
-        _color.setHSL(hue < 0 ? hue + 1 : hue, 0.82, 0.36 + fft * 0.32);
+        setPaletteHSL(_color, palette, hue, 0.82, 0.36 + fft * 0.32);
         this.tubeColors[vi] = _color.r;
         this.tubeColors[vi + 1] = _color.g;
         this.tubeColors[vi + 2] = _color.b;
@@ -1617,10 +1655,13 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
     const dt = frame.delta;
     const t = frame.elapsed;
     const sig = frame.hasSignal ? 1 : 0.42;
+    const chaos = frame.creative.chaosIntensity;
+    const flow = frame.creative.flowSpeed;
+    const palette = frame.creative.palette;
     this.beatPulse = Math.max(frame.beat, THREE.MathUtils.damp(this.beatPulse, 0, 5.5, dt));
 
     // Smoothly morph between PNAS/Torus/Woven knot topologies every ~12 seconds
-    this.morphTime += dt * (0.14 + frame.mid * 0.08 * sig);
+    this.morphTime += dt * (0.14 + frame.mid * 0.08 * sig) * flow;
     if (this.morphTime >= 1) {
       this.morphTime -= 1;
       this.variantA = this.variantB;
@@ -1629,7 +1670,7 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
     // Smoothstep hold then blend during the last 35% of each cycle
     const blendRaw = THREE.MathUtils.clamp((this.morphTime - 0.65) / 0.35, 0, 1);
     const blend = blendRaw * blendRaw * (3 - 2 * blendRaw);
-    const phase = t * 0.45 + frame.sub * 0.4;
+    const phase = t * 0.45 * flow + frame.sub * 0.4 * chaos;
 
     // 1. Rebuild dynamic banded knot tube vertices in-place
     const segs = this.spineSegs;
@@ -1647,13 +1688,13 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
       const bin = Math.min(frame.freq.length - 1, 2 + Math.floor(u * 160));
       const fft = frame.hasSignal ? frame.freq[bin] / 255 : 0.22 + 0.12 * Math.sin(u * TAU * 4 + t * 2);
 
-      // Rhythmic taper banding inspired by knotTaper / knotTaperPoints in the user's HTML
-      const taper = 0.72 + 0.28 * Math.sin(u * TAU * 6 - t * 2.2);
-      const radius = (0.16 + fft * 0.16 + this.beatPulse * 0.06) * taper;
+      // Rhythmic taper banding amplified by Chaos/Fold slider
+      const taper = 0.72 + 0.28 * Math.sin(u * TAU * 6 - t * 2.2) * Math.min(1.4, chaos);
+      const radius = (0.16 + fft * 0.16 * chaos + this.beatPulse * 0.06) * taper;
 
-      // Metallic copper-gold to steel-blue harmonic banding
+      // Palette-mapped harmonic banding
       const bandHue = (0.08 + 0.48 * (0.5 + 0.5 * Math.sin(u * TAU * 3 + t * 0.7)) + frame.high * 0.1) % 1;
-      _color.setHSL(bandHue, 0.78, 0.42 + fft * 0.28);
+      setPaletteHSL(_color, palette, bandHue, 0.78, 0.42 + fft * 0.28);
 
       for (let j = 0; j < radSegs; j++) {
         const a = (j / radSegs) * TAU;
@@ -1673,7 +1714,7 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
     this.knotGeo.computeVertexNormals();
 
     // 2. Update Gold + Cyan orbiting follower streamers traversing the knot
-    const streamSpeed = t * (0.28 + frame.mid * 0.14 * sig);
+    const streamSpeed = t * (0.28 + frame.mid * 0.14 * sig) * flow;
     this.updateStreamerRibbon(
       this.goldRibbon,
       this.goldOrb,
@@ -1681,7 +1722,7 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
       phase,
       blend,
       0,
-      0.34 + frame.bass * 0.18,
+      (0.34 + frame.bass * 0.18) * chaos,
       0.11,
       0.04,
       t,
@@ -1694,7 +1735,7 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
       phase,
       blend,
       Math.PI,
-      0.38 + frame.high * 0.18,
+      (0.38 + frame.high * 0.18) * chaos,
       0.52,
       0.78,
       t,
@@ -1708,7 +1749,7 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
     this.knotGroup.position.y = Math.cos(t * 0.38) * 0.32;
 
     // 3. Rush background star-field & spatial gates past the knot to give exhilarating forward motion
-    const warp = (11 + (frame.bass * 18 + this.beatPulse * 14) * sig) * dt;
+    const warp = (11 + (frame.bass * 18 + this.beatPulse * 14) * sig) * flow * dt;
     for (let i = 0; i < this.starCount; i++) {
       const iz = i * 3 + 2;
       this.starPos[iz] += warp;
@@ -1942,18 +1983,21 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
     const dt = frame.delta;
     const t = frame.elapsed;
     const sig = frame.hasSignal ? 1 : 0.4;
+    const chaos = frame.creative.chaosIntensity;
+    const flow = frame.creative.flowSpeed;
+    const palette = frame.creative.palette;
     this.beatPulse = Math.max(frame.beat, THREE.MathUtils.damp(this.beatPulse, 0, 5.2, dt));
 
-    this.presetTimer += dt + frame.beat * 0.4;
+    this.presetTimer += (dt + frame.beat * 0.4) * (0.65 + chaos * 0.35);
     if (this.presetTimer > 12) {
       this.presetTimer = 0;
       this.activePreset = (this.activePreset + 1) % 3;
     }
 
-    const speed = (9.5 + (frame.bass * 15 + frame.sub * 10 + this.beatPulse * 11) * sig) * dt;
+    const speed = (9.5 + (frame.bass * 15 + frame.sub * 10 + this.beatPulse * 11) * sig) * flow * dt;
     const petals = 4 + (this.activePreset === 1 ? 1 : 0);
-    const winding = 3 + frame.mid * 2.4 * sig;
-    const radial = 5 + frame.high * 2.2 * sig;
+    const winding = (3 + frame.mid * 2.4 * sig) * (0.7 + chaos * 0.3);
+    const radial = (5 + frame.high * 2.2 * sig) * (0.7 + chaos * 0.3);
 
     // 1. Update cascading Spirograph portal loops
     for (let p = 0; p < this.portals.length; p++) {
@@ -1966,12 +2010,12 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
       const bin = Math.min(frame.freq.length - 1, 2 + Math.floor(depthNorm * 140));
       const fft = frame.hasSignal ? frame.freq[bin] / 255 : 0.24 + 0.14 * Math.sin(t * 2 + p * 0.45);
 
-      const scale = (2.15 + fft * 1.45 + this.beatPulse * 0.35) * (0.75 + 0.45 * (1 - depthNorm));
-      const twist = portal.z * 0.11 + t * 0.65;
+      const scale = (2.15 + fft * 1.45 * chaos + this.beatPulse * 0.35) * (0.75 + 0.45 * (1 - depthNorm));
+      const twist = portal.z * 0.11 * chaos + t * 0.65 * flow;
       const ct = Math.cos(twist);
       const st = Math.sin(twist);
-      const bendX = Math.sin(portal.z * 0.09 + t * 0.5) * 1.3;
-      const bendY = Math.cos(portal.z * 0.08 - t * 0.42) * 1.1;
+      const bendX = Math.sin(portal.z * 0.09 + t * 0.5) * 1.3 * chaos;
+      const bendY = Math.cos(portal.z * 0.08 - t * 0.42) * 1.1 * chaos;
 
       for (let k = 0; k < this.portalPts; k++) {
         const u = k / this.portalPts;
@@ -1986,7 +2030,7 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
         portal.pos[i3 + 2] = portal.z;
 
         const hue = (u + depthNorm * 0.55 + t * 0.07) % 1;
-        _color.setHSL(hue, 0.92, (0.48 + fft * 0.24) * Math.max(0.15, fade));
+        setPaletteHSL(_color, palette, hue, 0.92, (0.48 + fft * 0.24) * Math.max(0.15, fade));
         portal.col[i3] = _color.r;
         portal.col[i3 + 1] = _color.g;
         portal.col[i3 + 2] = _color.b;
@@ -2002,14 +2046,14 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
       for (let i = 0; i <= this.streamerSegs; i++) {
         const frac = i / this.streamerSegs;
         const z = 11 - frac * 50;
-        const bendX = Math.sin(z * 0.09 + t * 0.5) * 1.3;
-        const bendY = Math.cos(z * 0.08 - t * 0.42) * 1.1;
+        const bendX = Math.sin(z * 0.09 + t * 0.5) * 1.3 * chaos;
+        const bendY = Math.cos(z * 0.08 - t * 0.42) * 1.1 * chaos;
 
         const bin = Math.min(frame.freq.length - 1, 2 + Math.floor(frac * 150));
         const fft = frame.hasSignal ? frame.freq[bin] / 255 : 0.26 + 0.14 * Math.sin(t * 2.4 + frac * 6);
 
-        const swirl = armAngle + frac * TAU * (1.8 + frame.mid * 0.8) - t * (1.45 + frame.bass * 0.6);
-        const rad = 1.65 + fft * 1.7 + Math.sin(frac * TAU * 3 - t * 3 + stObj.arm) * 0.45;
+        const swirl = armAngle + frac * TAU * (1.8 + frame.mid * 0.8) * chaos - t * (1.45 + frame.bass * 0.6) * flow;
+        const rad = 1.65 + fft * 1.7 * chaos + Math.sin(frac * TAU * 3 - t * 3 + stObj.arm) * 0.45 * chaos;
         const cx = bendX + Math.cos(swirl) * rad;
         const cy = bendY + Math.sin(swirl) * rad;
 
@@ -2027,7 +2071,7 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
 
         const fade = Math.sin(frac * Math.PI);
         const hue = (stObj.arm / this.streamerCount + frac * 0.45 + t * 0.09) % 1;
-        _color.setHSL(hue, 0.95, (0.52 + fft * 0.2) * fade);
+        setPaletteHSL(_color, palette, hue, 0.95, (0.52 + fft * 0.2) * fade);
         stObj.col[idx] = _color.r;
         stObj.col[idx + 1] = _color.g;
         stObj.col[idx + 2] = _color.b;

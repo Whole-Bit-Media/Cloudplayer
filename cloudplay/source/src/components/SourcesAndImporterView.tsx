@@ -1,5 +1,19 @@
 import { useRef, useState } from 'react';
-import { Check, FileUp, FolderOpen, Link2, Plug, Plus, Radio, Server } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FileUp,
+  FolderOpen,
+  HelpCircle,
+  KeyRound,
+  Link2,
+  Plug,
+  Plus,
+  Radio,
+  Server,
+  Sparkles,
+} from 'lucide-react';
 import {
   parseAndMatchPlaylist,
   PlaylistImportResult,
@@ -14,8 +28,20 @@ interface SourcesAndImporterViewProps {
   onDisconnectProvider: (providerId: string) => void;
   onAddFiles: (files: FileList) => void;
   onSaveImportedPlaylist: (name: string, tracks: Track[]) => void;
-  onOpenRepoTab: () => void;
+  onOpenRepoTab?: () => void;
 }
+
+const INSTANT_SOURCE_IDS = new Set([
+  'local',
+  'studio',
+  'youtube',
+  'audius',
+  'radio',
+  'internet-archive',
+  'podcast',
+]);
+
+const PASSWORD_SERVER_IDS = new Set(['jellyfin', 'subsonic']);
 
 export function SourcesAndImporterView({
   providers,
@@ -30,6 +56,8 @@ export function SourcesAndImporterView({
   const [formValues, setFormValues] = useState<Record<string, Record<string, string>>>({});
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [showAdvancedApis, setShowAdvancedApis] = useState(false);
+  const [showItunesTip, setShowItunesTip] = useState(false);
 
   // Playlist Importer state
   const [importResult, setImportResult] = useState<PlaylistImportResult | null>(null);
@@ -57,7 +85,7 @@ export function SourcesAndImporterView({
       setExpandedConfigId(null);
     } else {
       setConnectError(
-        `Could not connect to ${provider.descriptor.name}. Verify URL, CORS headers, or credentials.`
+        `Could not connect to ${provider.descriptor.name}. Double-check the server URL, login details, or token.`
       );
     }
   };
@@ -81,291 +109,309 @@ export function SourcesAndImporterView({
     setImportResult(res);
   };
 
-  const liveProviders = providers.filter((p) => !p.descriptor.desktopProxyRequired);
-  const desktopProxyProviders = providers.filter((p) => p.descriptor.desktopProxyRequired);
+  // Tier 1: Zero setup, no API key or login needed
+  const instantProviders = providers.filter((p) => INSTANT_SOURCE_IDS.has(p.descriptor.id));
+  // Tier 2: Free self-hosted servers with standard URL + username + password
+  const passwordServerProviders = providers.filter((p) => PASSWORD_SERVER_IDS.has(p.descriptor.id));
+  // Tier 3: Cloud APIs that require OAuth tokens or developer keys
+  const advancedApiProviders = providers.filter(
+    (p) => !INSTANT_SOURCE_IDS.has(p.descriptor.id) && !PASSWORD_SERVER_IDS.has(p.descriptor.id)
+  );
+
+  const renderProviderCard = (provider: MusicSourceProvider, compact = false) => {
+    const { descriptor } = provider;
+    const state = provider.authState();
+    const isConnected = state === 'connected';
+    const isExpanded = expandedConfigId === descriptor.id;
+    const count = catalog.filter((t) => t.sourceId === descriptor.id).length;
+
+    return (
+      <div
+        key={descriptor.id}
+        className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-4"
+      >
+        <div className="space-y-2">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h3
+                className={`${
+                  compact ? 'text-sm' : 'text-base'
+                } font-display font-semibold text-[#F3F4F6] truncate`}
+              >
+                {descriptor.name}
+              </h3>
+              <div className="text-xs text-[#6B7280] mt-0.5">
+                {descriptor.protocol}
+                <span className="mx-1.5" aria-hidden="true">
+                  ·
+                </span>
+                <span className={isConnected ? 'text-emerald-400' : 'text-[#9CA3AF]'}>
+                  {isConnected ? `Connected (${count} tracks)` : 'Not connected'}
+                </span>
+              </div>
+            </div>
+
+            {descriptor.id === 'local' || descriptor.id === 'studio' ? (
+              <span className="text-xs font-mono text-emerald-400 shrink-0">Active</span>
+            ) : isConnected ? (
+              <button
+                type="button"
+                onClick={() => onDisconnectProvider(descriptor.id)}
+                className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1B1F27] text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                Disconnect
+              </button>
+            ) : descriptor.configFields ? (
+              <button
+                type="button"
+                onClick={() => setExpandedConfigId(isExpanded ? null : descriptor.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plug className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>{PASSWORD_SERVER_IDS.has(descriptor.id) ? 'Sign In' : 'Configure'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={connectingId === descriptor.id}
+                onClick={() => void handleConnectSubmit(provider)}
+                className="px-3 py-1.5 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                {connectingId === descriptor.id ? 'Loading…' : 'Enable'}
+              </button>
+            )}
+          </div>
+
+          <p className="text-xs text-[#9CA3AF] leading-relaxed">{descriptor.description}</p>
+
+          <div className="text-[11px] text-[#6B7280] pt-0.5">
+            {descriptor.capabilities.join(' · ')}
+          </div>
+        </div>
+
+        {isExpanded && descriptor.configFields && (
+          <div className="pt-3 border-t border-white/[0.07] space-y-3">
+            {descriptor.configFields.map((field) => (
+              <label key={field.key} className="block space-y-1">
+                <span className="text-xs text-[#9CA3AF]">{field.label}</span>
+                <input
+                  type={field.secret ? 'password' : 'text'}
+                  placeholder={field.placeholder}
+                  value={formValues[descriptor.id]?.[field.key] ?? ''}
+                  onChange={(e) => handleFieldChange(descriptor.id, field.key, e.target.value)}
+                  className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+                />
+              </label>
+            ))}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setExpandedConfigId(null)}
+                className="px-3 py-1.5 text-xs text-[#9CA3AF] hover:text-[#F3F4F6]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={connectingId === descriptor.id}
+                onClick={() => void handleConnectSubmit(provider)}
+                className="px-3.5 py-1.5 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
+              >
+                {connectingId === descriptor.id ? 'Connecting…' : 'Connect'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-8 py-7">
       <div className="max-w-6xl mx-auto space-y-10">
-        {/* Section 1: Live Web & Self-Hosted Sources */}
+        {/* Page Header + Multi-file Add */}
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.07] pb-5">
+          <div>
+            <h1 className="text-2xl font-display font-semibold tracking-tight text-[#F3F4F6]">
+              Music Sources &amp; Playlist Importer
+            </h1>
+            <p className="text-sm text-[#9CA3AF] mt-1">
+              Most sources work immediately with zero accounts or keys. Only optional cloud drives require an OAuth token.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors cursor-pointer whitespace-nowrap">
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Add Local Music / Video</span>
+            <input
+              ref={audioFilesRef}
+              type="file"
+              accept="audio/*,video/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac,.aiff,.mp4,.m4v,.mov,.mkv,.webm,.ogv"
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onAddFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+          </label>
+        </div>
+
+        {connectError && (
+          <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-4 py-2.5 text-xs text-red-300">
+            {connectError}
+          </div>
+        )}
+
+        {/* Tier 1: Works Right Now — No Account or API Key */}
         <section className="space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.07] pb-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[#E08E45]" />
             <div>
-              <h1 className="text-2xl font-display font-semibold tracking-tight text-[#F3F4F6]">
-                Music Sources &amp; Cloud Connectors
-              </h1>
-              <p className="text-sm text-[#9CA3AF] mt-1">
-                Every source implements the decoupled <code className="text-[#D1D5DB]">MusicSourceProvider</code> interface for unified search, cross-source fallback, and equal-power crossfade.
+              <h2 className="text-base font-display font-semibold text-[#F3F4F6]">
+                Ready Right Now — No Account or API Key Needed
+              </h2>
+              <p className="text-xs text-[#9CA3AF]">
+                Play your own files (multi-select appends without copying or displacing existing tracks), YouTube links, Internet Archive concerts, Audius, live radio, or RSS podcasts immediately.
               </p>
             </div>
-            <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors cursor-pointer whitespace-nowrap">
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>Add Local Audio</span>
-              <input
-                ref={audioFilesRef}
-                type="file"
-                accept="audio/*"
-                multiple
-                hidden
-                onChange={(e) => {
-                  if (e.target.files && e.target.files.length > 0) {
-                    onAddFiles(e.target.files);
-                    e.target.value = '';
-                  }
-                }}
-              />
-            </label>
           </div>
-
-          {connectError && (
-            <div className="rounded-lg bg-red-500/10 border border-red-500/25 px-4 py-2.5 text-xs text-red-300">
-              {connectError}
-            </div>
-          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {liveProviders.map((provider) => {
-              const { descriptor } = provider;
-              const state = provider.authState();
-              const isConnected = state === 'connected';
-              const isExpanded = expandedConfigId === descriptor.id;
-              const count = catalog.filter((t) => t.sourceId === descriptor.id).length;
-
-              return (
-                <div
-                  key={descriptor.id}
-                  className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-4"
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <h3 className="text-base font-display font-semibold text-[#F3F4F6]">
-                          {descriptor.name}
-                        </h3>
-                        <div className="text-xs text-[#6B7280] mt-0.5">
-                          {descriptor.protocol}
-                          <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className={isConnected ? 'text-emerald-400' : 'text-[#9CA3AF]'}>
-                            {isConnected ? `Connected (${count} tracks)` : 'Not connected'}
-                          </span>
-                        </div>
-                      </div>
-
-                      {descriptor.id === 'local' || descriptor.id === 'studio' ? (
-                        <span className="text-xs font-mono text-[#9CA3AF]">Active</span>
-                      ) : isConnected ? (
-                        <button
-                          type="button"
-                          onClick={() => onDisconnectProvider(descriptor.id)}
-                          className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1B1F27] text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap"
-                        >
-                          Disconnect
-                        </button>
-                      ) : descriptor.configFields ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedConfigId(isExpanded ? null : descriptor.id)
-                          }
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap"
-                        >
-                          <Plug className="w-3.5 h-3.5 text-[#E08E45]" />
-                          <span>Configure</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void handleConnectSubmit(provider)}
-                          className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59] transition-colors whitespace-nowrap"
-                        >
-                          Connect
-                        </button>
-                      )}
-                    </div>
-
-                    <p className="text-xs text-[#9CA3AF] leading-relaxed">
-                      {descriptor.description}
-                    </p>
-
-                    <div className="text-xs text-[#6B7280] pt-1">
-                      {descriptor.capabilities.join(' · ')}
-                    </div>
-                  </div>
-
-                  {isExpanded && descriptor.configFields && (
-                    <div className="pt-3 border-t border-white/[0.07] space-y-3">
-                      {descriptor.configFields.map((field) => (
-                        <label key={field.key} className="block space-y-1">
-                          <span className="text-xs text-[#9CA3AF]">{field.label}</span>
-                          <input
-                            type={field.secret ? 'password' : 'text'}
-                            placeholder={field.placeholder}
-                            value={formValues[descriptor.id]?.[field.key] ?? ''}
-                            onChange={(e) =>
-                              handleFieldChange(descriptor.id, field.key, e.target.value)
-                            }
-                            className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
-                          />
-                        </label>
-                      ))}
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedConfigId(null)}
-                          className="px-3 py-1.5 text-xs text-[#9CA3AF] hover:text-[#F3F4F6]"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={connectingId === descriptor.id}
-                          onClick={() => void handleConnectSubmit(provider)}
-                          className="px-3.5 py-1.5 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
-                        >
-                          {connectingId === descriptor.id ? 'Connecting…' : 'Connect Source'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {instantProviders.map((provider) => renderProviderCard(provider))}
           </div>
         </section>
 
-        {/* Section 2: Additional Cloud & Self-Hosted Services (Rust Loopback Proxy) */}
+        {/* Tier 2: Free Self-Hosted Media Servers — Normal Username & Password */}
         <section className="space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.07] pb-4">
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-[#E08E45]" />
             <div>
-              <h2 className="text-lg font-display font-semibold text-[#F3F4F6]">
-                Desktop Loopback Proxy Services
+              <h2 className="text-base font-display font-semibold text-[#F3F4F6]">
+                Free Home Media Servers — Normal Username &amp; Password
               </h2>
-              <p className="text-xs text-[#9CA3AF] mt-1">
-                Includes the handoff targets (Google Drive, SoundCloud) plus expanded providers (Plex, Dropbox, OneDrive/WebDAV, Internet Archive, Qobuz/TIDAL) wired via <code className="text-[#D1D5DB]">127.0.0.1</code> OAuth proxy &amp; OS <code className="text-[#D1D5DB]">keyring</code>.
+              <p className="text-xs text-[#9CA3AF]">
+                Run free open-source <span className="text-[#D1D5DB]">Jellyfin</span> or{' '}
+                <span className="text-[#D1D5DB]">Navidrome</span> on your computer to stream your entire home collection anywhere using a standard username &amp; password (no developer keys).
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onOpenRepoTab}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#171A21] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap"
-            >
-              <Server className="w-3.5 h-3.5 text-[#E08E45]" />
-              <span>Inspect Rust Loopback Code</span>
-            </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {desktopProxyProviders.map((provider) => {
-              const { descriptor } = provider;
-              const state = provider.authState();
-              const isConnected = state === 'connected';
-              const isExpanded = expandedConfigId === descriptor.id;
-              const count = catalog.filter((t) => t.sourceId === descriptor.id).length;
-
-              return (
-                <div
-                  key={descriptor.id}
-                  className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-3.5"
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-display font-semibold text-[#F3F4F6]">
-                          {descriptor.name}
-                        </h3>
-                        <div className="text-[11px] font-mono text-[#E08E45] mt-0.5">
-                          {isConnected ? (
-                            <span className="text-emerald-400">
-                              Connected{count > 0 ? ` (${count} tracks)` : ''}
-                            </span>
-                          ) : (
-                            descriptor.protocol
-                          )}
-                        </div>
-                      </div>
-
-                      {isConnected ? (
-                        <button
-                          type="button"
-                          onClick={() => onDisconnectProvider(descriptor.id)}
-                          className="px-2.5 py-1 rounded-md text-xs font-medium bg-[#1B1F27] text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Disconnect
-                        </button>
-                      ) : descriptor.configFields ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedConfigId(isExpanded ? null : descriptor.id)
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          <Plug className="w-3 h-3 text-[#E08E45]" />
-                          <span>Configure</span>
-                        </button>
-                      ) : (
-                        <Radio className="w-3.5 h-3.5 text-[#6B7280] shrink-0" />
-                      )}
-                    </div>
-
-                    <p className="text-xs text-[#9CA3AF] leading-relaxed">
-                      {descriptor.description}
-                    </p>
-                    <div className="text-[11px] text-[#6B7280] pt-1">
-                      {descriptor.capabilities.join(' · ')}
-                    </div>
-                  </div>
-
-                  {isExpanded && descriptor.configFields && (
-                    <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
-                      {descriptor.configFields.map((field) => (
-                        <label key={field.key} className="block space-y-1">
-                          <span className="text-[11px] text-[#9CA3AF]">{field.label}</span>
-                          <input
-                            type={field.secret ? 'password' : 'text'}
-                            placeholder={field.placeholder}
-                            value={formValues[descriptor.id]?.[field.key] ?? ''}
-                            onChange={(e) =>
-                              handleFieldChange(descriptor.id, field.key, e.target.value)
-                            }
-                            className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
-                          />
-                        </label>
-                      ))}
-                      <div className="flex justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedConfigId(null)}
-                          className="px-2.5 py-1 text-xs text-[#9CA3AF] hover:text-[#F3F4F6]"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={connectingId === descriptor.id}
-                          onClick={() => void handleConnectSubmit(provider)}
-                          className="px-3 py-1 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
-                        >
-                          {connectingId === descriptor.id ? 'Connecting…' : 'Connect'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {passwordServerProviders.map((provider) => renderProviderCard(provider))}
           </div>
         </section>
 
-        {/* Section 3: Playlist Importer & Cross-Source Track Matcher */}
+        {/* Tier 3: Optional Advanced Cloud APIs (Collapsed by Default) */}
+        <section className="rounded-xl bg-[#0F1116] border border-white/[0.07] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowAdvancedApis((v) => !v)}
+            className="w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:bg-white/[0.02] transition-colors"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              {showAdvancedApis ? (
+                <ChevronDown className="w-4 h-4 text-[#9CA3AF] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[#9CA3AF] shrink-0" />
+              )}
+              <KeyRound className="w-4 h-4 text-[#6B7280] shrink-0" />
+              <div className="min-w-0">
+                <div className="text-sm font-display font-semibold text-[#D1D5DB]">
+                  Advanced Cloud APIs ({advancedApiProviders.length} optional connectors)
+                </div>
+                <div className="text-xs text-[#6B7280] mt-0.5">
+                  Google Drive, SoundCloud, Plex, Dropbox, Bandcamp, OneDrive &amp; WebDAV — requires an OAuth token or API key
+                </div>
+              </div>
+            </div>
+            <span className="text-xs text-[#9CA3AF] shrink-0 whitespace-nowrap">
+              {showAdvancedApis ? 'Hide' : 'Show'}
+            </span>
+          </button>
+
+          {showAdvancedApis && (
+            <div className="px-5 pb-5 pt-2 border-t border-white/[0.06] space-y-4">
+              <div className="rounded-lg bg-[#14171F] border border-white/[0.07] px-4 py-3 text-xs text-[#9CA3AF] leading-relaxed flex flex-wrap items-center justify-between gap-3">
+                <p className="max-w-3xl">
+                  <strong className="text-[#D1D5DB]">Why do these ask for a token instead of my password?</strong>{' '}
+                  Companies like Google, Dropbox, and SoundCloud block third-party apps from accepting your email &amp; password directly for security reasons. Instead, they require an OAuth access token or developer key. You can ignore this section completely unless you specifically want to link a cloud drive.
+                </p>
+                {onOpenRepoTab && (
+                  <button
+                    type="button"
+                    onClick={onOpenRepoTab}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Radio className="w-3.5 h-3.5 text-[#E08E45]" />
+                    <span>Inspect Rust Proxy</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {advancedApiProviders.map((provider) => renderProviderCard(provider, true))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Section 4: Playlist Importer & Cross-Source Track Matcher */}
         <section className="space-y-4">
           <div className="border-b border-white/[0.07] pb-4 flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <h2 className="text-lg font-display font-semibold text-[#F3F4F6]">
-                Playlist Importer &amp; Track Matcher
-              </h2>
-              <p className="text-xs text-[#9CA3AF] mt-1">
-                Parses M3U/M3U8, iTunes XML, Windows Media WPL, RealPlayer RAM/RMP, Podcast OPML, and SoundCloud JSON using NFD Unicode folding and version-word matching.
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-lg font-display font-semibold text-[#F3F4F6]">
+                  Playlist Importer &amp; Track Matcher
+                </h2>
+
+                {/* Grey iTunes Playlist Location Tooltip */}
+                <div
+                  className="relative inline-flex items-center"
+                  onMouseEnter={() => setShowItunesTip(true)}
+                  onMouseLeave={() => setShowItunesTip(false)}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShowItunesTip((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs text-[#9CA3AF] hover:text-[#D1D5DB] transition-colors"
+                    aria-label="Where are iTunes playlists kept?"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 text-[#6B7280]" />
+                    <span>Where are iTunes playlists kept?</span>
+                  </button>
+                  {showItunesTip && (
+                    <div className="absolute left-0 top-full mt-2 z-30 w-96 max-w-[90vw] rounded-lg bg-[#232730] border border-white/15 px-3.5 py-3 text-xs text-[#D1D5DB] shadow-2xl space-y-2 leading-relaxed">
+                      <div className="font-semibold text-[#F3F4F6]">
+                        Where to find your iTunes / Apple Music playlists
+                      </div>
+                      <p className="text-[#9CA3AF]">
+                        <strong className="text-[#D1D5DB]">Windows:</strong>{' '}
+                        <code className="font-mono text-[11px] text-[#E5E7EB]">
+                          C:\Users\&lt;YourName&gt;\Music\iTunes\iTunes Music Library.xml
+                        </code>
+                      </p>
+                      <p className="text-[#9CA3AF]">
+                        <strong className="text-[#D1D5DB]">macOS:</strong>{' '}
+                        <code className="font-mono text-[11px] text-[#E5E7EB]">
+                          ~/Music/iTunes/iTunes Music Library.xml
+                        </code>
+                      </p>
+                      <p className="text-[#9CA3AF]">
+                        If the XML file is missing, open iTunes / Apple Music and choose{' '}
+                        <span className="text-[#E5E7EB]">
+                          File → Library → Export Library… (XML)
+                        </span>{' '}
+                        or{' '}
+                        <span className="text-[#E5E7EB]">Export Playlist… (.m3u8)</span>, then import it here.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <p className="text-xs text-[#9CA3AF]">
+                Imports M3U/M3U8, iTunes XML, Windows Media WPL, RealPlayer RAM/RMP, Podcast OPML, and SoundCloud JSON — automatically matching tracks across your library.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -442,59 +488,56 @@ export function SourcesAndImporterView({
                   </p>
                 </div>
               ) : (
-                <>
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between border-b border-white/[0.06] pb-3">
-                      <div>
-                        <div className="text-sm font-display font-semibold text-[#F3F4F6]">
-                          {importResult.playlistName}
-                        </div>
-                        <div className="text-xs text-[#9CA3AF] font-mono tabular-nums mt-0.5">
-                          {importResult.format.toUpperCase()} · {importResult.matchedCount} / {importResult.entries.length} matched
-                        </div>
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between border-b border-white/[0.06] pb-3">
+                    <div>
+                      <div className="text-sm font-display font-semibold text-[#F3F4F6]">
+                        {importResult.playlistName}
                       </div>
-                      <button
-                        type="button"
-                        disabled={importResult.matchedCount === 0}
-                        onClick={() => {
-                          const tracks = importResult.matchedRows
-                            .map((r) => r.matchedTrack)
-                            .filter((t): t is Track => t !== null);
-                          onSaveImportedPlaylist(importResult.playlistName, tracks);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40 whitespace-nowrap"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Save Playlist</span>
-                      </button>
+                      <div className="text-xs text-[#9CA3AF] font-mono tabular-nums mt-0.5">
+                        {importResult.format.toUpperCase()} · {importResult.matchedCount} /{' '}
+                        {importResult.entries.length} matched
+                      </div>
                     </div>
-
-                    <div className="max-h-48 overflow-y-auto divide-y divide-white/[0.05] text-xs">
-                      {importResult.matchedRows.map((row, idx) => (
-                        <div key={idx} className="py-2 flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="text-[#F3F4F6] truncate">
-                              {row.entry.rawTitle}
-                            </div>
-                            <div className="text-[11px] text-[#6B7280] truncate font-mono">
-                              {row.entry.rawArtist || 'Unknown'} · key: {row.entry.matchKey}
-                            </div>
-                          </div>
-                          {row.matchedTrack ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-400 shrink-0 whitespace-nowrap">
-                              <Check className="w-3.5 h-3.5" />
-                              <span>{row.matchedTrack.sourceName}</span>
-                            </span>
-                          ) : (
-                            <span className="text-[#6B7280] shrink-0 whitespace-nowrap">
-                              Unmatched
-                            </span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
+                    <button
+                      type="button"
+                      disabled={importResult.matchedCount === 0}
+                      onClick={() => {
+                        const tracks = importResult.matchedRows
+                          .map((r) => r.matchedTrack)
+                          .filter((t): t is Track => t !== null);
+                        onSaveImportedPlaylist(importResult.playlistName, tracks);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Save Playlist</span>
+                    </button>
                   </div>
-                </>
+
+                  <div className="max-h-48 overflow-y-auto divide-y divide-white/[0.05] text-xs">
+                    {importResult.matchedRows.map((row, idx) => (
+                      <div key={idx} className="py-2 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-[#F3F4F6] truncate">{row.entry.rawTitle}</div>
+                          <div className="text-[11px] text-[#6B7280] truncate font-mono">
+                            {row.entry.rawArtist || 'Unknown'} · key: {row.entry.matchKey}
+                          </div>
+                        </div>
+                        {row.matchedTrack ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-400 shrink-0 whitespace-nowrap">
+                            <Check className="w-3.5 h-3.5" />
+                            <span>{row.matchedTrack.sourceName}</span>
+                          </span>
+                        ) : (
+                          <span className="text-[#6B7280] shrink-0 whitespace-nowrap">
+                            Unmatched
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           </div>

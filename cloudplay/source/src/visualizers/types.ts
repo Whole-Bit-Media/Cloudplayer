@@ -1,5 +1,34 @@
 export type VisualizerQuality = 'low' | 'med' | 'high';
 
+export type VisualizerPaletteId = 'harmonic' | 'solar' | 'biolum' | 'ultraviolet' | 'obsidian';
+
+export interface VisualizerCreativeParams {
+  palette: VisualizerPaletteId;
+  /** 0.3..2.2 — amplifies mathematical folding, curvature, gyroid ripple & IFS turbulence */
+  chaosIntensity: number;
+  /** 0.25..2.5 — controls forward tunnel traversal & advection speed */
+  flowSpeed: number;
+  /** 0.5..2.0 — scales audio-to-geometry responsiveness */
+  reactivity: number;
+  /** Live EQ band tilt (-1..+1) coupled directly from the 10-band EQ */
+  eqLow: number;
+  eqMid: number;
+  eqHigh: number;
+  /** Instantaneous user/game shockwave impulse (0..1, decays smoothly) */
+  shockwave: number;
+}
+
+export const DEFAULT_CREATIVE_PARAMS: VisualizerCreativeParams = {
+  palette: 'harmonic',
+  chaosIntensity: 1.0,
+  flowSpeed: 1.0,
+  reactivity: 1.15,
+  eqLow: 0,
+  eqMid: 0,
+  eqHigh: 0,
+  shockwave: 0,
+};
+
 export interface AudioFrame {
   /** Reused FFT magnitude buffer (0..255), zero per-frame allocation */
   freq: Uint8Array<ArrayBuffer>;
@@ -25,6 +54,8 @@ export interface AudioFrame {
   delta: number;
   /** Total elapsed seconds */
   elapsed: number;
+  /** Real-time creative & EQ-coupled modulation parameters */
+  creative: VisualizerCreativeParams;
 }
 
 export interface VisualizerContext {
@@ -61,6 +92,8 @@ export class AudioFrameProcessor {
   private avgEnergy = 0.08;
   private elapsed = 0;
 
+  private readonly creative: VisualizerCreativeParams = { ...DEFAULT_CREATIVE_PARAMS };
+
   private readonly frame: AudioFrame = {
     freq: this.freq,
     wave: this.wave,
@@ -74,20 +107,44 @@ export class AudioFrameProcessor {
     hasSignal: false,
     delta: 0.016,
     elapsed: 0,
+    creative: this.creative,
   };
+
+  triggerShockwave(strength = 1): void {
+    this.creative.shockwave = Math.min(1.5, Math.max(this.creative.shockwave, strength));
+  }
 
   process(
     sample: { rms: number; peak: number; hasSignal: boolean },
-    deltaSec: number
+    deltaSec: number,
+    creativeOverrides?: Partial<VisualizerCreativeParams>
   ): AudioFrame {
     const dt = Math.min(0.1, Math.max(0.001, deltaSec));
     this.elapsed += dt;
 
+    if (creativeOverrides) {
+      if (creativeOverrides.palette !== undefined) this.creative.palette = creativeOverrides.palette;
+      if (creativeOverrides.chaosIntensity !== undefined) this.creative.chaosIntensity = creativeOverrides.chaosIntensity;
+      if (creativeOverrides.flowSpeed !== undefined) this.creative.flowSpeed = creativeOverrides.flowSpeed;
+      if (creativeOverrides.reactivity !== undefined) this.creative.reactivity = creativeOverrides.reactivity;
+      if (creativeOverrides.eqLow !== undefined) this.creative.eqLow = creativeOverrides.eqLow;
+      if (creativeOverrides.eqMid !== undefined) this.creative.eqMid = creativeOverrides.eqMid;
+      if (creativeOverrides.eqHigh !== undefined) this.creative.eqHigh = creativeOverrides.eqHigh;
+    }
+
+    // Decay user/game shockwave pulse smoothly
+    this.creative.shockwave = Math.max(0, this.creative.shockwave - dt * 1.9);
+
     // Average FFT slices (at 44.1kHz / 2048 FFT, each bin is ~21.5 Hz)
-    const rawSub = this.bandAverage(1, 4);
-    const rawBass = this.bandAverage(4, 12);
-    const rawMid = this.bandAverage(12, 92);
-    const rawHigh = this.bandAverage(92, 420);
+    const react = this.creative.reactivity;
+    const eqL = Math.max(0.4, 1 + this.creative.eqLow * 0.45);
+    const eqM = Math.max(0.4, 1 + this.creative.eqMid * 0.45);
+    const eqH = Math.max(0.4, 1 + this.creative.eqHigh * 0.45);
+
+    const rawSub = Math.min(1.4, this.bandAverage(1, 4) * react * eqL);
+    const rawBass = Math.min(1.4, this.bandAverage(4, 12) * react * eqL);
+    const rawMid = Math.min(1.4, this.bandAverage(12, 92) * react * eqM);
+    const rawHigh = Math.min(1.4, this.bandAverage(92, 420) * react * eqH);
 
     // Subtle idle ambient breathing when paused so 3D scenes never look dead
     const idlePulse = sample.hasSignal ? 0 : 0.06 + 0.03 * Math.sin(this.elapsed * 1.4);
@@ -98,7 +155,7 @@ export class AudioFrameProcessor {
     this.mid += (Math.max(rawMid, idlePulse * 0.7) - this.mid) * smooth;
     this.high += (Math.max(rawHigh, idlePulse * 0.5) - this.high) * smooth;
 
-    // Adaptive beat onset detector on sub+bass energy
+    // Adaptive beat onset detector on sub+bass energy + manual shockwave trigger
     const lowEnergy = rawSub * 0.65 + rawBass * 0.35;
     this.avgEnergy = this.avgEnergy * 0.94 + lowEnergy * 0.06;
     if (sample.hasSignal && lowEnergy > Math.max(0.22, this.avgEnergy * 1.38)) {
@@ -113,7 +170,7 @@ export class AudioFrameProcessor {
     this.frame.bass = this.bass;
     this.frame.mid = this.mid;
     this.frame.high = this.high;
-    this.frame.beat = this.beat;
+    this.frame.beat = Math.min(1.4, Math.max(this.beat, this.creative.shockwave));
     this.frame.hasSignal = sample.hasSignal;
     this.frame.delta = dt;
     this.frame.elapsed = this.elapsed;

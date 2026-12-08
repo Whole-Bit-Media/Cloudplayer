@@ -1,0 +1,201 @@
+export type PresenceStatus = 'here' | 'busy' | 'gone' | 'bot';
+export type AvatarStyle = 'silhouette' | 'monolith' | 'prisma' | 'classic';
+export type LooseBrandName =
+  | 'FAZER'
+  | 'Parti'
+  | 'Playa'
+  | 'KAI'
+  | 'Mello'
+  | 'Particle'
+  | 'CloudPlay';
+
+export const BRAND_OPTIONS: LooseBrandName[] = [
+  'FAZER',
+  'Parti',
+  'Playa',
+  'KAI',
+  'Mello',
+  'Particle',
+  'CloudPlay',
+];
+
+export type FurnitureKind =
+  | 'sofa'
+  | 'monitors'
+  | 'lamp'
+  | 'vinyl-rack'
+  | 'synth-desk'
+  | 'rug'
+  | 'plant'
+  | 'wall-art';
+
+export interface RoomFurnitureItem {
+  id: string;
+  kind: FurnitureKind;
+  x: number;
+  z: number;
+  rot: number;
+  color: string;
+}
+
+export interface PublicProfileDoc {
+  uid: string;
+  displayName: string;
+  status: PresenceStatus;
+  isPublic: boolean;
+  bio: string;
+  siteUrl: string;
+  dayMood: string;
+  avatarStyle: AvatarStyle;
+  avatarColor: string;
+  nowPlayingTitle: string;
+  nowPlayingArtist: string;
+  nowPlayingArtwork: string;
+  nowPlayingMatchKey: string;
+  furnitureItems: string[]; // encoded "kind:x:z:rot:color"
+}
+
+export interface SocialUserSettings {
+  brandName: LooseBrandName;
+  friendRadius: 'local' | 'regional' | 'world';
+  auditionSeconds: number;
+  suggestionLimit: '1' | '2' | '3' | 'all';
+  workPlayMode: 'play' | 'work';
+  mcAnnouncerEnabled: boolean;
+  chameleonOpacity: number;
+  chameleonEnabled: boolean;
+  safetyStrictness: 'family' | 'standard' | 'relaxed';
+  fontScale: 'compact' | 'standard' | 'large';
+}
+
+export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
+  brandName: 'FAZER',
+  friendRadius: 'world',
+  auditionSeconds: 12,
+  suggestionLimit: '3',
+  workPlayMode: 'play',
+  mcAnnouncerEnabled: true,
+  chameleonOpacity: 0.72,
+  chameleonEnabled: false,
+  safetyStrictness: 'standard',
+  fontScale: 'standard',
+};
+
+export interface JamRoomDoc {
+  id: string;
+  hostUid: string;
+  hostName: string;
+  title: string;
+  visibility: 'public' | 'friends' | 'family';
+  ageRating: 'all' | '13+' | '18+';
+  videosOnly: boolean;
+  mentality: string;
+  genre: string;
+  flirtLevel: 'off' | 'light' | 'open';
+  energyLevel: 'chill' | 'groove' | 'peak';
+  maxMessageLength: number;
+  cooldownSeconds: number;
+  scheduleLabel: string;
+  promoLabel: string;
+  promoUrl: string;
+  activeTrackTitle: string;
+  activeTrackArtist: string;
+  activeTrackArtwork: string;
+  activeTrackSource: string;
+  activeTrackPurchaseUrl: string;
+  activeTrackIsNew: boolean;
+  speakerUids: string[];
+  mixInRequests: string[]; // "uid:displayName"
+  status: 'live' | 'scheduled' | 'ghost-train';
+}
+
+export interface JamQueueItemDoc {
+  id: string;
+  jamId: string;
+  requesterUid: string;
+  requesterName: string;
+  title: string;
+  artist: string;
+  album: string;
+  sourceName: string;
+  artworkUrl: string;
+  previewUrl: string;
+  youtubeVideoId: string;
+  matchKey: string;
+  purchaseUrl: string;
+  isNewRelease: boolean;
+  queueStatus: 'audition' | 'queued' | 'playing' | 'played';
+  upvotes: number;
+  voterUids: string[];
+  safetyStatus: 'verified' | 'host-review';
+}
+
+export interface JamMessageDoc {
+  id: string;
+  jamId: string;
+  queueItemId: string;
+  parentMessageId: string;
+  authorUid: string;
+  authorName: string;
+  authorStatus: PresenceStatus;
+  text: string;
+  reasonTag: string;
+  safetyVerified: boolean;
+  createdAtMs: number;
+}
+
+export interface WormEntryDoc {
+  id: string;
+  submitterUid: string;
+  submitterName: string;
+  title: string;
+  artist: string;
+  album: string;
+  genre: string;
+  sourceName: string;
+  artworkUrl: string;
+  matchKey: string;
+  upvotes: number;
+  voterUids: string[];
+  stage: 'worm' | 'virus-station';
+}
+
+export interface RehearsalJournalNote {
+  id: string;
+  trackId: string;
+  trackTitle: string;
+  trackArtist: string;
+  timestampSec: number;
+  text: string;
+  starred: boolean;
+  createdAt: string;
+}
+
+export function encodeFurnitureItem(item: RoomFurnitureItem): string {
+  return `${item.kind}:${item.x.toFixed(2)}:${item.z.toFixed(2)}:${item.rot.toFixed(2)}:${item.color}`;
+}
+
+export function decodeFurnitureItems(raw: string[]): RoomFurnitureItem[] {
+  const out: RoomFurnitureItem[] = [];
+  raw.forEach((entry, idx) => {
+    const parts = entry.split(':');
+    if (parts.length < 5) return;
+    const kind = parts[0] as FurnitureKind;
+    const x = Number(parts[1]);
+    const z = Number(parts[2]);
+    const rot = Number(parts[3]);
+    const color = parts.slice(4).join(':') || '#E08E45';
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    out.push({ id: `f-${idx}-${kind}`, kind, x, z, rot: Number.isFinite(rot) ? rot : 0, color });
+  });
+  return out;
+}
+
+export const DEFAULT_ROOM_FURNITURE: RoomFurnitureItem[] = [
+  { id: 'f-0', kind: 'rug', x: 0, z: 0.2, rot: 0, color: '#272B36' },
+  { id: 'f-1', kind: 'sofa', x: 0, z: 1.8, rot: 0, color: '#3B3F4C' },
+  { id: 'f-2', kind: 'synth-desk', x: -2.1, z: -0.6, rot: 0.35, color: '#E08E45' },
+  { id: 'f-3', kind: 'monitors', x: -2.3, z: -1.7, rot: 0.25, color: '#22D3EE' },
+  { id: 'f-4', kind: 'vinyl-rack', x: 2.2, z: -0.8, rot: -0.35, color: '#C084FC' },
+  { id: 'f-5', kind: 'lamp', x: 2.1, z: 1.5, rot: 0, color: '#F59E0B' },
+];

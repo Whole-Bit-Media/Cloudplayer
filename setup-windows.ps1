@@ -1,4 +1,4 @@
-# CloudPlay v0.4 — Windows Setup & Launch Helper
+# FAZER / CloudPlay v0.7.0 — Windows Setup & Launch Helper
 $ErrorActionPreference = "Stop"
 
 Write-Host "Checking prerequisites for CloudPlay Desktop (Tauri 2.0 + Rust)..." -ForegroundColor Cyan
@@ -21,7 +21,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
   Write-Host "  Then open http://localhost:1420" -ForegroundColor Gray
   Write-Host ""
   Write-Host "Option C — Build Windows .msi/.exe in GitHub Actions (zero local Rust setup):" -ForegroundColor White
-  Write-Host "  Push this repo to GitHub and push tag v0.4.0." -ForegroundColor Green
+  Write-Host "  Push this repo to GitHub and push tag v0.7.0." -ForegroundColor Green
   exit 0
 }
 

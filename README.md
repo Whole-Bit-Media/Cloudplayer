@@ -1,4 +1,4 @@
-# CloudPlay v0.4 — Extensible Desktop Cloud Music Player
+# FAZER / CloudPlay v0.7.0 — Social Multi-Source Music & 3D Proxy Room Studio
 
 Built with **Tauri 2.0 (Rust)** + **TypeScript / React / Web Audio / Three.js**.
 
@@ -40,11 +40,13 @@ npm.cmd run tauri build    # Build Windows .msi / .exe installer
 ## Option 3: Build Windows .msi / .exe Automatically on GitHub (Zero Local Rust Install)
 Push this folder to a GitHub repository and push a version tag:
 ```bash
-git init && git add . && git commit -m "CloudPlay v0.4"
+git init && git add . && git commit -m "FAZER / CloudPlay v0.7.0"
 gh repo create cloudplay-desktop --public --source=. --push
-git tag v0.4.0 && git push origin v0.4.0
+git tag v0.7.0 && git push origin v0.7.0
 ```
 GitHub Actions (`.github/workflows/release-desktop.yml`) will automatically compile the Rust backend and attach ready-to-download Windows `.msi`/`.exe` and macOS `.dmg` installers to your GitHub Release.
+
+See `DOSSIER_AND_ROADMAP.md` in the repository root for the full investor & community feature dossier and phased roadmap.
 
 ## Verification Commands
 ```bash

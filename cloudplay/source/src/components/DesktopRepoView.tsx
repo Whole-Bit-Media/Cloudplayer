@@ -10,7 +10,22 @@ export function DesktopRepoView() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const selectedFile =
-    CLOUDPLAY_REPO_FILES.find((f) => f.path === selectedPath) ?? CLOUDPLAY_REPO_FILES[0];
+    CLOUDPLAY_REPO_FILES.find((f) => f.path === selectedPath) ?? CLOUDPLAY_REPO_FILES[0] ?? null;
+
+  if (!selectedFile) {
+    return (
+      <div className="flex-1 min-h-0 flex items-center justify-center p-8 text-center">
+        <div className="max-w-md space-y-2">
+          <h2 className="text-base font-display font-semibold text-[#F3F4F6]">
+            CloudPlay Desktop Runtime
+          </h2>
+          <p className="text-xs text-[#9CA3AF]">
+            You are running inside the installed CloudPlay desktop app. Source repository browsing is only needed in the web preview.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   const handleDownload = async () => {
     setDownloading(true);
@@ -34,11 +49,10 @@ export function DesktopRepoView() {
   const windowsRustCmd = `winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`;
 
-  const gitBootstrapCmd = `unzip cloudplay-v0.4-tauri-repo.zip
-cd cloudplay-desktop-repo
-git init && git add . && git commit -m "CloudPlay v0.4 desktop app"
+  const gitBootstrapCmd = `unzip cloudplay-v0.6.0-tauri-repo.zip
+git init && git add . && git commit -m "CloudPlay v0.6.0 desktop app"
 gh repo create cloudplay-desktop --public --source=. --push
-git tag v0.4.0 && git push origin v0.4.0`;
+git tag v0.6.0 && git push origin v0.6.0`;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">

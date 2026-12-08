@@ -9,17 +9,27 @@ export interface Track {
   title: string;
   artist: string;
   album: string;
+  genre?: string;
+  mediaKind?: 'music' | 'video';
   durationSec?: number;
   artworkUrl?: string;
   format?: string;
   bitrateKbps?: number;
   isLiveStream?: boolean;
+  addedAt?: number;
+  fileModifiedAt?: number;
+  isUntitledOrNumbered?: boolean;
+  isVariousArtists?: boolean;
   /** Present when track plays through CloudPlay's YouTube video deck */
   youtubeVideoId?: string;
   /** Present when track represents a selected YouTube playlist link */
   youtubePlaylistId?: string;
   /** Optional direct URL or source-specific handle */
   streamHint?: string;
+  /** Optional canonical artist::title match key for cross-source & social song matching */
+  matchKey?: string;
+  /** Optional direct preview stream URL */
+  previewUrl?: string;
 }
 
 export interface StreamResolution {

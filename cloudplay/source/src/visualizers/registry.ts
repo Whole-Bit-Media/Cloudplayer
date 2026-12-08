@@ -7,6 +7,10 @@ import {
   OrganicTubeMaze3DPlugin,
   SpiroFractalVortex3DPlugin,
 } from './pluginsJourney3d';
+import {
+  ProxyRoomVisualizerPlugin,
+  VoxelRunnerVisualizerPlugin,
+} from './pluginsSocial3d';
 import { VisualizerPlugin } from './types';
 
 export interface VisualizerDescriptor {
@@ -19,6 +23,22 @@ export interface VisualizerDescriptor {
 }
 
 export const VISUALIZER_PLUGINS: VisualizerDescriptor[] = [
+  {
+    id: '3d-proxy-room',
+    name: 'Proxy Room',
+    kind: '3d',
+    orbitable: true,
+    subtitle: 'Furnishable low-key 3D listening room with customizable avatar and cover-art silhouette visitors outside',
+    create: () => new ProxyRoomVisualizerPlugin(),
+  },
+  {
+    id: '3d-voxel-runner',
+    name: 'Voxel Runner',
+    kind: '3d',
+    orbitable: true,
+    subtitle: 'Ambient avatar cruising across an audio-reactive landscape of shifting voxel-tetris block formations',
+    create: () => new VoxelRunnerVisualizerPlugin(),
+  },
   {
     id: '3d-hyperbolic-tunnel',
     name: 'Hyperbolic Space',

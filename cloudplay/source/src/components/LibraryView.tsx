@@ -1,20 +1,53 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Calendar,
   Disc3,
+  Film,
+  Globe,
+  Headphones,
   Heart,
+  HelpCircle,
+  ImagePlus,
+  ListMusic,
   MoreHorizontal,
+  Music2,
   Play,
   Search,
+  Sparkles,
   Trash2,
+  User,
   Volume2,
   X,
 } from 'lucide-react';
 import { Track } from '../sources/types';
+import {
+  ArtistPhotoMap,
+  ArtistPhotoSize,
+  fetchArtistPhotoFromWeb,
+  isGenericArtistName,
+  loadAllArtistPhotos,
+  normalizeArtistKey,
+  resizeUploadedArtistImage,
+  saveCustomArtistPhoto,
+} from '../storage/artistArtworkStore';
 import { SavedPlaylist } from '../storage/stores';
+
+export type LibrarySubtab =
+  | 'all'
+  | 'artists'
+  | 'playlists'
+  | 'music'
+  | 'video'
+  | 'genre'
+  | 'date'
+  | 'untitled';
+
+type DateSortMode = 'added-desc' | 'modified-desc' | 'modified-asc' | 'title-asc';
 
 interface LibraryViewProps {
   tracks: Track[];
+  allPlaylists: SavedPlaylist[];
   currentTrack: Track | null;
   isPlaying: boolean;
   searchQuery: string;
@@ -25,12 +58,16 @@ interface LibraryViewProps {
   onSearchChange: (q: string) => void;
   onClearSourceFilter: () => void;
   onBackToLibrary: () => void;
+  onSelectPlaylist: (playlistId: string) => void;
   onPlayTrack: (track: Track) => void;
   onPlayAll: (tracks: Track[]) => void;
   onDeletePlaylist: (playlistId: string) => void;
   onToggleFavorite: (track: Track) => void;
   onOpenAddToMenu: (track: Track, rect: DOMRect) => void;
   onAddFilesClick: () => void;
+  onAuditionTrack?: (track: Track) => void;
+  auditionSeconds?: number;
+  onNotify?: (message: string) => void;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -41,8 +78,58 @@ function formatDuration(sec?: number, isLive?: boolean): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
+function formatDateShort(ms?: number): string {
+  if (!ms || !Number.isFinite(ms)) return '—';
+  try {
+    return new Date(ms).toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return '—';
+  }
+}
+
+function isVideoTrack(t: Track): boolean {
+  if (t.mediaKind === 'video') return true;
+  if (t.youtubeVideoId || t.youtubePlaylistId) return true;
+  return /^(MP4|M4V|MOV|MKV|WEBM|OGV|YOUTUBE)$/i.test(t.format ?? '');
+}
+
+function isUntitledOrVariousTrack(t: Track): boolean {
+  if (t.isUntitledOrNumbered || t.isVariousArtists) return true;
+  if (isGenericArtistName(t.artist)) return true;
+  return /^(?:track|untitled|audio|cd\s*track|\d{1,4})\b/i.test(t.title.trim());
+}
+
+function artistInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+}
+
+function artistGradient(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) | 0;
+  }
+  const h1 = Math.abs(hash) % 360;
+  const h2 = (h1 + 38) % 360;
+  return `linear-gradient(135deg, hsl(${h1} 36% 20%), hsl(${h2} 28% 12%))`;
+}
+
+const PHOTO_SIZE_GRID: Record<ArtistPhotoSize, string> = {
+  sm: 'grid-cols-2 sm:grid-cols-4 md:grid-cols-6 xl:grid-cols-8 gap-3',
+  md: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-4',
+  lg: 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-5',
+  xl: 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6',
+};
+
 export function LibraryView({
   tracks,
+  allPlaylists,
   currentTrack,
   isPlaying,
   searchQuery,
@@ -53,34 +140,244 @@ export function LibraryView({
   onSearchChange,
   onClearSourceFilter,
   onBackToLibrary,
+  onSelectPlaylist,
   onPlayTrack,
   onPlayAll,
   onDeletePlaylist,
   onToggleFavorite,
   onOpenAddToMenu,
   onAddFilesClick,
+  onAuditionTrack,
+  auditionSeconds = 12,
+  onNotify,
 }: LibraryViewProps) {
+  const [subtab, setSubtab] = useState<LibrarySubtab>('all');
+  const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
+  const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
+  const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
+  const [dateSort, setDateSort] = useState<DateSortMode>('added-desc');
+  const [photoSize, setPhotoSize] = useState<ArtistPhotoSize>('md');
+  const [artistPhotos, setArtistPhotos] = useState<ArtistPhotoMap>(() => loadAllArtistPhotos());
+  const [fetchingWebPhotos, setFetchingWebPhotos] = useState(false);
+  const [showItunesTip, setShowItunesTip] = useState(false);
   const [visibleCount, setVisibleCount] = useState(200);
+
+  const uploadTargetArtistRef = useRef<string | null>(null);
+  const artistFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setVisibleCount(200);
-  }, [activePlaylist?.id, sourceFilter, searchQuery]);
+  }, [activePlaylist?.id, sourceFilter, searchQuery, subtab, selectedArtist, selectedAlbum, selectedGenre, dateSort]);
 
-  const visibleTracks = tracks.slice(0, visibleCount);
-  const remainingCount = Math.max(0, tracks.length - visibleTracks.length);
+  // Reset sub-filters when switching to a specific playlist from sidebar
+  useEffect(() => {
+    if (activePlaylist) {
+      setSubtab('all');
+      setSelectedArtist(null);
+      setSelectedAlbum(null);
+      setSelectedGenre(null);
+    }
+  }, [activePlaylist?.id]);
+
+  // Aggregate unique artists with counts, representative artwork, and exception flags
+  const artistEntries = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        name: string;
+        key: string;
+        tracks: Track[];
+        fallbackArtwork?: string;
+        isSpecial: boolean;
+      }
+    >();
+    for (const t of tracks) {
+      const label = (t.artist || 'Unknown Artist').trim();
+      const key = normalizeArtistKey(label);
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          name: label,
+          key,
+          tracks: [],
+          fallbackArtwork: t.artworkUrl,
+          isSpecial: isGenericArtistName(label) || Boolean(t.isVariousArtists || t.isUntitledOrNumbered),
+        };
+        map.set(key, entry);
+      }
+      entry.tracks.push(t);
+      if (!entry.fallbackArtwork && t.artworkUrl) {
+        entry.fallbackArtwork = t.artworkUrl;
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      // Keep named artists sorted A-Z first, special collections (Various/Untitled) neatly grouped at end
+      if (a.isSpecial !== b.isSpecial) return a.isSpecial ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [tracks]);
+
+  // Aggregate genres
+  const genreEntries = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of tracks) {
+      const g =
+        t.genre ||
+        (isVideoTrack(t)
+          ? 'Video'
+          : t.isLiveStream
+            ? 'Live Radio'
+            : 'Uncategorized');
+      counts.set(g, (counts.get(g) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [tracks]);
+
+  // Aggregate albums for the currently selected artist (click artist -> albums -> album tracks)
+  const artistAlbums = useMemo(() => {
+    if (!selectedArtist) return [];
+    const artistKey = normalizeArtistKey(selectedArtist);
+    const map = new Map<string, { name: string; tracks: Track[]; artworkUrl?: string }>();
+    for (const t of tracks) {
+      if (normalizeArtistKey(t.artist || 'Unknown Artist') !== artistKey) continue;
+      const albumName = (t.album || 'Singles & Loose Tracks').trim();
+      let entry = map.get(albumName);
+      if (!entry) {
+        entry = { name: albumName, tracks: [], artworkUrl: t.artworkUrl };
+        map.set(albumName, entry);
+      }
+      entry.tracks.push(t);
+      if (!entry.artworkUrl && t.artworkUrl) entry.artworkUrl = t.artworkUrl;
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [tracks, selectedArtist]);
+
+  // Compute tracks after applying the active library subtab & secondary filters
+  const filteredTracks = useMemo(() => {
+    let list = tracks;
+
+    if (selectedArtist) {
+      const key = normalizeArtistKey(selectedArtist);
+      list = list.filter((t) => normalizeArtistKey(t.artist || 'Unknown Artist') === key);
+      if (selectedAlbum) {
+        list = list.filter((t) => (t.album || 'Singles & Loose Tracks').trim() === selectedAlbum);
+      }
+    } else if (subtab === 'music') {
+      list = list.filter((t) => !isVideoTrack(t));
+    } else if (subtab === 'video') {
+      list = list.filter((t) => isVideoTrack(t));
+    } else if (subtab === 'untitled') {
+      list = list.filter((t) => isUntitledOrVariousTrack(t));
+    } else if (subtab === 'genre' && selectedGenre) {
+      list = list.filter((t) => {
+        const g =
+          t.genre ||
+          (isVideoTrack(t) ? 'Video' : t.isLiveStream ? 'Live Radio' : 'Uncategorized');
+        return g === selectedGenre;
+      });
+    }
+
+    if (subtab === 'date') {
+      list = [...list].sort((a, b) => {
+        if (dateSort === 'added-desc') return (b.addedAt ?? 0) - (a.addedAt ?? 0);
+        if (dateSort === 'modified-desc') return (b.fileModifiedAt ?? b.addedAt ?? 0) - (a.fileModifiedAt ?? a.addedAt ?? 0);
+        if (dateSort === 'modified-asc') return (a.fileModifiedAt ?? a.addedAt ?? 0) - (b.fileModifiedAt ?? b.addedAt ?? 0);
+        return a.title.localeCompare(b.title);
+      });
+    }
+
+    return list;
+  }, [tracks, subtab, selectedArtist, selectedAlbum, selectedGenre, dateSort]);
+
+  const visibleTracks = filteredTracks.slice(0, visibleCount);
+  const remainingCount = Math.max(0, filteredTracks.length - visibleTracks.length);
+
+  const untitledVariousCount = useMemo(
+    () => tracks.filter((t) => isUntitledOrVariousTrack(t)).length,
+    [tracks]
+  );
+  const videoCount = useMemo(() => tracks.filter((t) => isVideoTrack(t)).length, [tracks]);
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (remainingCount <= 0) return;
     const el = e.currentTarget;
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 420) {
-      setVisibleCount((c) => Math.min(tracks.length, c + 200));
+      setVisibleCount((c) => Math.min(filteredTracks.length, c + 200));
     }
   };
 
+  const handleUploadArtistPhoto = (artistName: string) => {
+    uploadTargetArtistRef.current = artistName;
+    artistFileInputRef.current?.click();
+  };
+
+  const handleArtistPhotoFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const artist = uploadTargetArtistRef.current;
+    e.target.value = '';
+    if (!file || !artist) return;
+    try {
+      const dataUrl = await resizeUploadedArtistImage(file);
+      const updated = saveCustomArtistPhoto(artist, dataUrl);
+      setArtistPhotos(updated);
+      onNotify?.(`Saved custom photo for ${artist}`);
+    } catch {
+      onNotify?.('Could not load that image file');
+    }
+  };
+
+  const handleFetchWebArtistPhotos = async () => {
+    if (fetchingWebPhotos) return;
+    setFetchingWebPhotos(true);
+    let found = 0;
+    try {
+      const candidates = artistEntries
+        .filter((a) => !a.isSpecial && !artistPhotos[a.key])
+        .slice(0, 18);
+      for (const artist of candidates) {
+        const url = await fetchArtistPhotoFromWeb(artist.name);
+        if (url) {
+          found += 1;
+          setArtistPhotos((prev) => ({ ...prev, [artist.key]: url }));
+        }
+      }
+      onNotify?.(
+        found > 0
+          ? `Found ${found} artist ${found === 1 ? 'photo' : 'photos'} from web sources`
+          : 'No additional artist photos found online — you can upload custom photos on any artist card'
+      );
+    } finally {
+      setFetchingWebPhotos(false);
+    }
+  };
+
+  const subtabs: Array<{ id: LibrarySubtab; label: string; count?: number }> = [
+    { id: 'all', label: 'All', count: tracks.length },
+    { id: 'artists', label: 'Artists', count: artistEntries.length },
+    { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
+    { id: 'music', label: 'Music', count: Math.max(0, tracks.length - videoCount) },
+    { id: 'video', label: 'Video', count: videoCount },
+    { id: 'genre', label: 'Genre', count: genreEntries.length },
+    { id: 'date', label: 'Date' },
+    { id: 'untitled', label: 'Untitled / Various', count: untitledVariousCount },
+  ];
+
+  const showArtistGrid = subtab === 'artists' && !selectedArtist;
+  const showPlaylistGrid = subtab === 'playlists' && !activePlaylist;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      {/* Hidden input for uploading custom artist portrait photos */}
+      <input
+        ref={artistFileInputRef}
+        type="file"
+        accept="image/*"
+        hidden
+        onChange={(e) => void handleArtistPhotoFileSelected(e)}
+      />
+
       {/* Contextual Workspace Toolbar */}
-      <div className="px-7 py-4 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-4 shrink-0 bg-[#0D0F13]">
+      <div className="px-7 py-3.5 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-4 shrink-0 bg-[#0D0F13]">
         <div className="flex items-center gap-3 min-w-0">
           {activePlaylist ? (
             <>
@@ -97,7 +394,44 @@ export function LibraryView({
                 {activePlaylist.name}
               </h1>
               <span className="text-xs font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
-                {tracks.length} tracks
+                {filteredTracks.length} tracks
+              </span>
+            </>
+          ) : selectedArtist ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedArtist(null);
+                  setSelectedAlbum(null);
+                }}
+                className="inline-flex items-center gap-1.5 text-xs text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Artists</span>
+              </button>
+              <span className="text-[#4B5563]" aria-hidden="true">/</span>
+              {selectedAlbum ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAlbum(null)}
+                    className="text-sm font-display font-medium text-[#9CA3AF] hover:text-[#F3F4F6] truncate transition-colors"
+                  >
+                    {selectedArtist}
+                  </button>
+                  <span className="text-[#4B5563]" aria-hidden="true">/</span>
+                  <h1 className="text-lg font-display font-semibold text-[#F3F4F6] truncate">
+                    {selectedAlbum}
+                  </h1>
+                </>
+              ) : (
+                <h1 className="text-lg font-display font-semibold text-[#F3F4F6] truncate">
+                  {selectedArtist}
+                </h1>
+              )}
+              <span className="text-xs font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
+                {filteredTracks.length} {filteredTracks.length === 1 ? 'track' : 'tracks'}
               </span>
             </>
           ) : (
@@ -106,7 +440,7 @@ export function LibraryView({
                 {sourceFilter ? sourceFilter : 'Unified Music Library'}
               </h1>
               <span className="text-xs font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
-                {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}
+                {filteredTracks.length.toLocaleString()} {filteredTracks.length === 1 ? 'item' : 'items'}
               </span>
               {sourceFilter && (
                 <button
@@ -124,21 +458,21 @@ export function LibraryView({
 
         <div className="flex items-center gap-3">
           {/* Global Multi-Source Search */}
-          <div className="relative w-72">
+          <div className="relative w-64 sm:w-72">
             <Search className="w-3.5 h-3.5 text-[#6B7280] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search local, Audius, radio…"
+              placeholder="Search local, artists, radio…"
               className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
             />
           </div>
 
-          {tracks.length > 0 && (
+          {filteredTracks.length > 0 && !showArtistGrid && !showPlaylistGrid && (
             <button
               type="button"
-              onClick={() => onPlayAll(tracks)}
+              onClick={() => onPlayAll(filteredTracks)}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
@@ -159,36 +493,381 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* High-Density Audiophile Track Table */}
+      {/* Library Subtabs Row */}
+      {!activePlaylist && (
+        <div className="px-7 py-2.5 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-1">
+            {subtabs.map((tab) => {
+              const active = subtab === tab.id && !selectedArtist;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setSubtab(tab.id);
+                    setSelectedArtist(null);
+                    setSelectedAlbum(null);
+                    if (tab.id !== 'genre') setSelectedGenre(null);
+                  }}
+                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-[#1D212B] text-[#F3F4F6] border border-white/10'
+                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] border border-transparent'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  {typeof tab.count === 'number' && (
+                    <span className="ml-1.5 font-mono text-[11px] tabular-nums text-[#6B7280]">
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Contextual Controls per Subtab */}
+          {showArtistGrid && (
+            <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-1 bg-[#12141A] p-0.5 rounded-md border border-white/[0.07]">
+                {(['sm', 'md', 'lg', 'xl'] as ArtistPhotoSize[]).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => setPhotoSize(sz)}
+                    className={`px-2 py-1 text-[11px] font-mono uppercase rounded transition-colors ${
+                      photoSize === sz
+                        ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                        : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                    }`}
+                    title={`Display artist photos at ${sz.toUpperCase()} size`}
+                  >
+                    {sz}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={fetchingWebPhotos}
+                onClick={() => void handleFetchWebArtistPhotos()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Globe className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>{fetchingWebPhotos ? 'Searching web…' : 'Fetch Web Photos'}</span>
+              </button>
+            </div>
+          )}
+
+          {subtab === 'date' && (
+            <div className="flex items-center gap-2">
+              <Calendar className="w-3.5 h-3.5 text-[#6B7280]" />
+              <select
+                value={dateSort}
+                onChange={(e) => setDateSort(e.target.value as DateSortMode)}
+                aria-label="Sort by date"
+                className="rounded-md bg-[#14171E] border border-white/10 px-2.5 py-1 text-xs text-[#F3F4F6] focus:outline-none focus:border-[#E08E45]"
+              >
+                <option value="added-desc">Recently Added</option>
+                <option value="modified-desc">File Date (Newest)</option>
+                <option value="modified-asc">File Date (Oldest)</option>
+                <option value="title-asc">Title (A–Z)</option>
+              </select>
+            </div>
+          )}
+
+          {showPlaylistGrid && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowItunesTip((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors whitespace-nowrap"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-[#6B7280]" />
+                <span>Where are iTunes playlists kept?</span>
+              </button>
+              {showItunesTip && (
+                <div className="absolute right-0 top-7 z-30 w-96 rounded-lg bg-[#161920] border border-white/12 p-3.5 text-xs text-[#9CA3AF] shadow-2xl space-y-2">
+                  <div className="font-medium text-[#D1D5DB]">iTunes Playlist Locations</div>
+                  <p className="leading-relaxed">
+                    <span className="text-[#D1D5DB]">Windows:</span>{' '}
+                    <code className="font-mono text-[11px] text-[#9CA3AF]">
+                      C:\Users\&lt;Name&gt;\Music\iTunes\iTunes Music Library.xml
+                    </code>
+                  </p>
+                  <p className="leading-relaxed">
+                    <span className="text-[#D1D5DB]">macOS:</span>{' '}
+                    <code className="font-mono text-[11px] text-[#9CA3AF]">
+                      ~/Music/iTunes/iTunes Music Library.xml
+                    </code>
+                  </p>
+                  <p className="text-[11px] text-[#6B7280] leading-relaxed">
+                    If the XML file is missing, open iTunes → Edit → Preferences → Advanced → enable &ldquo;Share iTunes Library XML&rdquo;, or export any playlist via File → Library → Export Playlist (.m3u8 / .xml) and drag it onto CloudPlay.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Genre filter row when Genre subtab is selected */}
+      {subtab === 'genre' && !activePlaylist && !selectedArtist && (
+        <div className="px-7 py-2.5 border-b border-white/[0.05] bg-[#0D0F13] flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSelectedGenre(null)}
+            className={`px-2.5 py-1 rounded text-xs transition-colors ${
+              selectedGenre === null
+                ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                : 'bg-[#151820] text-[#9CA3AF] hover:text-[#F3F4F6]'
+            }`}
+          >
+            All Genres
+          </button>
+          {genreEntries.map(([g, count]) => (
+            <button
+              key={g}
+              type="button"
+              onClick={() => setSelectedGenre(g === selectedGenre ? null : g)}
+              className={`px-2.5 py-1 rounded text-xs transition-colors ${
+                selectedGenre === g
+                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                  : 'bg-[#151820] text-[#9CA3AF] hover:text-[#F3F4F6]'
+              }`}
+            >
+              {g}{' '}
+              <span className="font-mono text-[10px] opacity-70 tabular-nums">{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Artist Albums Drill-Down Strip when an Artist is selected */}
+      {selectedArtist && artistAlbums.length > 0 && !activePlaylist && (
+        <div className="px-7 py-3 border-b border-white/[0.06] bg-[#0D0F13] shrink-0 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-display font-semibold text-[#D1D5DB]">
+              Albums by {selectedArtist}
+            </span>
+            {selectedAlbum && (
+              <button
+                type="button"
+                onClick={() => setSelectedAlbum(null)}
+                className="text-[11px] text-[#E08E45] hover:text-[#EB9F59]"
+              >
+                Show all tracks
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+            {artistAlbums.map((alb) => {
+              const active = selectedAlbum === alb.name;
+              return (
+                <button
+                  key={alb.name}
+                  type="button"
+                  onClick={() => setSelectedAlbum(active ? null : alb.name)}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg border text-left transition-colors shrink-0 max-w-[230px] ${
+                    active
+                      ? 'bg-[#1D212B] border-[#E08E45]/70 text-[#F3F4F6]'
+                      : 'bg-[#12141A] border-white/[0.07] text-[#D1D5DB] hover:border-white/20'
+                  }`}
+                >
+                  <div className="w-9 h-9 rounded bg-[#181B22] overflow-hidden shrink-0 flex items-center justify-center">
+                    {alb.artworkUrl ? (
+                      <img
+                        src={alb.artworkUrl}
+                        alt={alb.name}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <Disc3 className="w-4 h-4 text-[#6B7280]" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium truncate">{alb.name}</div>
+                    <div className="text-[10px] font-mono tabular-nums text-[#6B7280]">
+                      {alb.tracks.length} {alb.tracks.length === 1 ? 'track' : 'tracks'}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Area: Artist Grid OR Playlists Grid OR Track Table */}
       <div className="flex-1 min-h-0 overflow-y-auto" onScroll={handleScroll}>
-        {searching ? (
+        {showArtistGrid ? (
+          <div className="px-7 py-6 space-y-5">
+            {artistEntries.length === 0 ? (
+              <div className="py-16 text-center text-xs text-[#9CA3AF]">
+                Add local music or connect a source to browse artists.
+              </div>
+            ) : (
+              <div className={`grid ${PHOTO_SIZE_GRID[photoSize]}`}>
+                {artistEntries.map((artist) => {
+                  const photoUrl = artistPhotos[artist.key] || artist.fallbackArtwork;
+                  return (
+                    <div
+                      key={artist.key}
+                      className="group rounded-xl bg-[#111318] border border-white/[0.07] hover:border-white/20 transition-colors overflow-hidden flex flex-col"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedArtist(artist.name);
+                          setSelectedAlbum(null);
+                        }}
+                        className="relative aspect-square w-full overflow-hidden bg-[#161922] text-left"
+                      >
+                        {photoUrl ? (
+                          <img
+                            src={photoUrl}
+                            alt={artist.name}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                          />
+                        ) : (
+                          <div
+                            className="w-full h-full flex flex-col items-center justify-center p-4"
+                            style={{ background: artistGradient(artist.name) }}
+                          >
+                            {artist.isSpecial ? (
+                              <Sparkles className="w-7 h-7 text-[#E08E45]/80 mb-1.5" />
+                            ) : (
+                              <span className="text-2xl font-display font-bold text-white/80 tracking-tight">
+                                {artistInitials(artist.name)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/80 via-black/35 to-transparent pointer-events-none" />
+                        <div className="absolute bottom-2 left-2.5 right-2.5 flex items-end justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-display font-semibold text-white truncate">
+                              {artist.name}
+                            </div>
+                            <div className="text-[11px] font-mono tabular-nums text-white/70">
+                              {artist.tracks.length}{' '}
+                              {artist.tracks.length === 1 ? 'track' : 'tracks'}
+                              {artist.isSpecial ? ' · Collection' : ''}
+                            </div>
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="px-2.5 py-2 flex items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0F1116]">
+                        <button
+                          type="button"
+                          onClick={() => onPlayAll(artist.tracks)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[#E08E45] hover:text-[#EB9F59]"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>Play</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUploadArtistPhoto(artist.name)}
+                          className="inline-flex items-center gap-1 text-[11px] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+                          title={`Upload photo for ${artist.name}`}
+                        >
+                          <ImagePlus className="w-3 h-3" />
+                          <span>Photo</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : showPlaylistGrid ? (
+          <div className="px-7 py-6 space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {allPlaylists.map((pl) => (
+                <div
+                  key={pl.id}
+                  className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-4 hover:border-white/20 transition-colors"
+                >
+                  <div>
+                    <div className="flex items-center gap-2.5">
+                      <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
+                      <h3 className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
+                        {pl.name}
+                      </h3>
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-[#6B7280] mt-1">
+                      {pl.tracks.length} {pl.tracks.length === 1 ? 'track' : 'tracks'}
+                      {pl.builtIn ? ' · Built-in' : ''}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+                    <button
+                      type="button"
+                      onClick={() => onSelectPlaylist(pl.id)}
+                      className="text-xs text-[#D1D5DB] hover:text-white transition-colors"
+                    >
+                      Open Playlist
+                    </button>
+                    {pl.tracks.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onPlayAll(pl.tracks)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>Play</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : searching ? (
           <div className="px-7 py-10 space-y-2.5">
             {[1, 2, 3, 4, 5].map((n) => (
               <div key={n} className="h-10 rounded bg-white/[0.03] animate-pulse" />
             ))}
           </div>
-        ) : tracks.length === 0 ? (
+        ) : filteredTracks.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-6 py-16">
-            <Disc3 className="w-10 h-10 text-[#4B5563] mb-3" />
+            {subtab === 'video' ? (
+              <Film className="w-10 h-10 text-[#4B5563] mb-3" />
+            ) : subtab === 'untitled' ? (
+              <User className="w-10 h-10 text-[#4B5563] mb-3" />
+            ) : (
+              <Disc3 className="w-10 h-10 text-[#4B5563] mb-3" />
+            )}
             <h2 className="text-base font-display font-medium text-[#F3F4F6]">
               {activePlaylist
                 ? `No songs in ${activePlaylist.name} yet`
-                : searchQuery
-                  ? `No tracks matching "${searchQuery}"`
-                  : 'Your library is ready'}
+                : subtab === 'video'
+                  ? 'No video tracks in your library yet'
+                  : subtab === 'untitled'
+                    ? 'No untitled, numbered, or Various Artists items found'
+                    : searchQuery
+                      ? `No tracks matching "${searchQuery}"`
+                      : 'Your library is ready'}
             </h2>
             <p className="text-xs text-[#9CA3AF] mt-1 max-w-sm">
-              {activePlaylist
-                ? 'Use the Add to… menu on any song in your library or search results to collect tracks here.'
-                : 'Drop MP3, FLAC, WAV, or M3U8 files anywhere on the window, or add local music folders.'}
+              {subtab === 'video'
+                ? 'Add local MP4/WebM/MOV files or paste YouTube links from the sidebar to see video tracks here.'
+                : activePlaylist
+                  ? 'Use the Add to… menu on any song in your library to collect tracks here.'
+                  : 'Add multiple MP3, FLAC, WAV, MP4, or iTunes XML/M3U8 files without copying or displacing existing tracks.'}
             </p>
-            {!activePlaylist && !searchQuery && (
+            {!activePlaylist && !searchQuery && subtab === 'all' && (
               <button
                 type="button"
                 onClick={onAddFilesClick}
                 className="mt-4 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors"
               >
-                Add Local Music
+                Add Local Media
               </button>
             )}
           </div>
@@ -199,24 +878,26 @@ export function LibraryView({
                 <th className="py-2.5 pl-7 pr-2 w-12">#</th>
                 <th className="py-2.5 px-3">Title</th>
                 <th className="py-2.5 px-3">Artist</th>
-                <th className="py-2.5 px-3 hidden lg:table-cell">Album</th>
+                <th className="py-2.5 px-3 hidden lg:table-cell">
+                  {subtab === 'date' ? 'Date' : 'Album / Genre'}
+                </th>
                 <th className="py-2.5 px-3">Source</th>
                 <th className="py-2.5 px-3 text-right w-20">Time</th>
-                <th className="py-2.5 pl-2 pr-7 text-right w-24">Actions</th>
+                <th className="py-2.5 pl-2 pr-7 text-right w-32">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.04] text-sm">
               {visibleTracks.map((track, idx) => {
                 const isCurrent = currentTrack?.id === track.id;
                 const fav = isFavorite(track.id);
+                const video = isVideoTrack(track);
+                const artistPic = artistPhotos[normalizeArtistKey(track.artist || '')];
                 return (
                   <tr
                     key={`${track.id}-${idx}`}
                     onDoubleClick={() => onPlayTrack(track)}
                     className={`group transition-colors ${
-                      isCurrent
-                        ? 'bg-[#E08E45]/[0.09]'
-                        : 'hover:bg-white/[0.03]'
+                      isCurrent ? 'bg-[#E08E45]/[0.09]' : 'hover:bg-white/[0.03]'
                     }`}
                   >
                     <td className="py-2.5 pl-7 pr-2 font-mono text-xs tabular-nums text-[#6B7280]">
@@ -240,15 +921,17 @@ export function LibraryView({
                     <td className="py-2.5 px-3 max-w-[300px]">
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-9 h-9 rounded bg-[#181B22] border border-white/[0.07] overflow-hidden shrink-0 flex items-center justify-center">
-                          {track.artworkUrl ? (
+                          {track.artworkUrl || artistPic ? (
                             <img
-                              src={track.artworkUrl}
+                              src={track.artworkUrl || artistPic}
                               alt={track.album}
                               referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
+                          ) : video ? (
+                            <Film className="w-4 h-4 text-[#6B7280]" />
                           ) : (
-                            <Disc3 className="w-4 h-4 text-[#4B5563]" />
+                            <Music2 className="w-4 h-4 text-[#4B5563]" />
                           )}
                         </div>
                         <button
@@ -263,22 +946,46 @@ export function LibraryView({
                           >
                             {track.title}
                           </div>
-                          {track.format && (
-                            <div className="text-[11px] font-mono text-[#6B7280] truncate">
-                              {track.format}
-                              {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
-                            </div>
-                          )}
+                          <div className="text-[11px] font-mono text-[#6B7280] truncate">
+                            {video ? 'VIDEO' : track.format || 'AUDIO'}
+                            {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
+                            {track.isVariousArtists
+                              ? ' · Various'
+                              : track.isUntitledOrNumbered
+                                ? ' · Numbered'
+                                : ''}
+                          </div>
                         </button>
                       </div>
                     </td>
 
                     <td className="py-2.5 px-3 text-xs text-[#D1D5DB] max-w-[200px] truncate">
-                      {track.artist}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSubtab('artists');
+                          setSelectedArtist(track.artist);
+                          setSelectedAlbum(null);
+                        }}
+                        className="hover:text-[#E08E45] transition-colors truncate max-w-full text-left"
+                      >
+                        {track.artist}
+                      </button>
                     </td>
 
-                    <td className="py-2.5 px-3 text-xs text-[#9CA3AF] hidden lg:table-cell max-w-[200px] truncate">
-                      {track.album}
+                    <td className="py-2.5 px-3 text-xs text-[#9CA3AF] hidden lg:table-cell max-w-[220px] truncate">
+                      {subtab === 'date' ? (
+                        <span className="font-mono tabular-nums text-[11px]">
+                          {formatDateShort(track.fileModifiedAt ?? track.addedAt)}
+                        </span>
+                      ) : (
+                        <>
+                          <span>{track.album}</span>
+                          {track.genre && track.genre !== 'Uncategorized' && (
+                            <span className="text-[#6B7280]"> · {track.genre}</span>
+                          )}
+                        </>
+                      )}
                     </td>
 
                     <td className="py-2.5 px-3 text-xs text-[#9CA3AF] whitespace-nowrap">
@@ -291,6 +998,16 @@ export function LibraryView({
 
                     <td className="py-2.5 pl-2 pr-7 text-right">
                       <div className="inline-flex items-center justify-end gap-1">
+                        {onAuditionTrack && (
+                          <button
+                            type="button"
+                            onClick={() => onAuditionTrack(track)}
+                            className="p-1.5 rounded text-[#6B7280] hover:text-[#22D3EE] hover:bg-white/10 transition-colors"
+                            title={`Audition ${auditionSeconds}s snippet before queuing`}
+                          >
+                            <Headphones className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onToggleFavorite(track)}
@@ -319,14 +1036,15 @@ export function LibraryView({
             </tbody>
           </table>
         )}
-        {remainingCount > 0 && !searching && (
+        {remainingCount > 0 && !searching && !showArtistGrid && !showPlaylistGrid && (
           <div className="px-7 py-4 border-t border-white/[0.06] flex items-center justify-between text-xs text-[#9CA3AF]">
             <span className="font-mono tabular-nums">
-              Showing {visibleTracks.length.toLocaleString()} of {tracks.length.toLocaleString()} tracks
+              Showing {visibleTracks.length.toLocaleString()} of{' '}
+              {filteredTracks.length.toLocaleString()} items
             </span>
             <button
               type="button"
-              onClick={() => setVisibleCount((c) => Math.min(tracks.length, c + 500))}
+              onClick={() => setVisibleCount((c) => Math.min(filteredTracks.length, c + 500))}
               className="px-3 py-1.5 rounded-md bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors"
             >
               Load more ({remainingCount.toLocaleString()} remaining)

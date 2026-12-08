@@ -1,36 +1,77 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Clock,
   Disc3,
   Download,
+  Eye,
   FilePlus,
   FolderPlus,
+  Headphones,
   Heart,
+  HelpCircle,
   ListMusic,
   MoreHorizontal,
   Pause,
   Play,
   Plus,
+  Settings,
   SkipBack,
   SkipForward,
   Tv2,
   Upload,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { WebAudioEngine } from './audio/engine';
 import { AudioStateSnapshot, EQ_PRESETS, EqPresetName } from './audio/types';
 import { YouTubeDeckSnapshot } from './audio/youtubeDeck';
+import { BrandEmblem } from './components/BrandEmblem';
 import { DesktopRepoView } from './components/DesktopRepoView';
-import { EqualizerView } from './components/EqualizerView';
+import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { JamsAndSocialView } from './components/JamsAndSocialView';
 import { LibraryView } from './components/LibraryView';
+import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
 import { VisualizerStage } from './components/VisualizerStage';
 import { YouTubeDock } from './components/YouTubeDock';
 import { parseAndMatchPlaylist } from './importer/playlistParser';
 import { CloudPlayer, PlayerNotice } from './player';
 import { PlayMode } from './queue/queue';
-import { downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
+import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
+import { auth, signInWithGoogle, signOutUser } from './social/firebase';
+import {
+  ensurePublicProfile,
+  loadLocalFurniture,
+  loadLocalSocialSettings,
+  loadRehearsalJournal,
+  saveLocalFurniture,
+  saveLocalSocialSettings,
+  saveRehearsalJournal,
+  subscribeJamMessages,
+  subscribeJamQueue,
+  subscribePublicJams,
+  subscribePublicProfiles,
+  subscribeWormsPool,
+  syncUserSettingsToCloud,
+  updateJamActiveTrack,
+  updatePublicProfile,
+} from './social/socialService';
+import {
+  AvatarStyle,
+  encodeFurnitureItem,
+  JamMessageDoc,
+  JamQueueItemDoc,
+  JamRoomDoc,
+  PresenceStatus,
+  PublicProfileDoc,
+  RehearsalJournalNote,
+  RoomFurnitureItem,
+  SocialUserSettings,
+  WormEntryDoc,
+} from './social/types';
 import {
   AudiusProvider,
   createDesktopCloudStubs,
@@ -45,6 +86,7 @@ import {
   SubsonicProvider,
   YouTubeProvider,
 } from './sources/providers';
+import { computeMatchKey } from './sources/match';
 import { Track } from './sources/types';
 import {
   FAVORITES_ID,
@@ -54,9 +96,14 @@ import {
   SavedPlaylist,
   saveSettings,
 } from './storage/stores';
+import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
 import { VisualizerQuality } from './visualizers/types';
 
-type AppTab = 'library' | 'visualizer' | 'eq' | 'sources' | 'repo';
+type AppTab = 'library' | 'visualizer' | 'jams' | 'dossier' | 'sources' | 'repo';
+
+const IS_TAURI_DESKTOP =
+  typeof window !== 'undefined' &&
+  ('__TAURI_INTERNALS__' in window || CLOUDPLAY_REPO_FILES.length <= 1);
 
 function formatClock(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '0:00';
@@ -139,19 +186,51 @@ export default function App() {
   const [searching, setSearching] = useState(false);
 
   const [visualizerId, setVisualizerId] = useState<string>(
-    savedInit.visualizerId || '3d-hyperbolic-tunnel'
+    savedInit.visualizerId || '3d-proxy-room'
   );
   const [visualizerQuality, setVisualizerQuality] = useState<VisualizerQuality>(
     savedInit.visualizerQuality || 'high'
   );
 
+  // Social, Firebase, Proxy Room, Audition, and Chameleon Transparency state
+  const [socialSettings, setSocialSettings] = useState<SocialUserSettings>(() =>
+    loadLocalSocialSettings()
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
+  const [jams, setJams] = useState<JamRoomDoc[]>([]);
+  const [activeJamId, setActiveJamId] = useState<string | null>(null);
+  const [jamQueue, setJamQueue] = useState<JamQueueItemDoc[]>([]);
+  const [jamMessages, setJamMessages] = useState<JamMessageDoc[]>([]);
+  const [worms, setWorms] = useState<WormEntryDoc[]>([]);
+  const [rehearsalNotes, setRehearsalNotes] = useState<RehearsalJournalNote[]>(() =>
+    loadRehearsalJournal()
+  );
+  const [furniture, setFurniture] = useState<RoomFurnitureItem[]>(() => loadLocalFurniture());
+  const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>('silhouette');
+  const [avatarColor, setAvatarColor] = useState<string>('#E08E45');
+  const [peekingProfile, setPeekingProfile] = useState<PublicProfileDoc | null>(null);
+
+  // Audition snippet preview state
+  const [auditionState, setAuditionState] = useState<{
+    track: Track;
+    endsAt: number;
+    previousTrack: Track | null;
+    previousTime: number;
+  } | null>(null);
+  const auditionTimerRef = useRef<number | null>(null);
+  const matchedSongNoticeRef = useRef<string>('');
+
   const [historyCount, setHistoryCount] = useState(() => history.list().length);
   const [notice, setNotice] = useState<PlayerNotice | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
-  // Inline new playlist input in sidebar
+  // Inline new playlist input & iTunes location tooltip in sidebar
   const [creatingList, setCreatingList] = useState(false);
   const [newListName, setNewListName] = useState('');
+  const [showSidebarItunesTip, setShowSidebarItunesTip] = useState(false);
 
   // Quick YouTube Video / Playlist Link / History Drawer in Sidebar
   const [showYtDrawer, setShowYtDrawer] = useState(false);
@@ -226,6 +305,318 @@ export default function App() {
     const t = window.setTimeout(() => setNotice(null), 4000);
     return () => window.clearTimeout(t);
   }, [notice]);
+
+  // Firebase Auth listener + ensure user's public profile & Proxy Room
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setUser(fbUser);
+      setAuthReady(true);
+      if (fbUser) {
+        void ensurePublicProfile({
+          uid: fbUser.uid,
+          displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Listener',
+          furniture: loadLocalFurniture(),
+        })
+          .then((profile) => {
+            if (profile.avatarStyle) setAvatarStyle(profile.avatarStyle);
+            if (profile.avatarColor) setAvatarColor(profile.avatarColor);
+          })
+          .catch(() => {
+            // Non-blocking fallback when offline
+          });
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Live Firestore subscriptions for public profiles, public jams, and Worms discovery pool
+  useEffect(() => {
+    if (!authReady) return;
+    const unsubProfiles = subscribePublicProfiles(
+      (list) => setPublicProfiles(list),
+      () => {
+        // Offline / rules fallback stays silent
+      }
+    );
+    const unsubJams = subscribePublicJams(
+      (list) => setJams(list),
+      () => {}
+    );
+    const unsubWorms = subscribeWormsPool(
+      (list) => setWorms(list),
+      () => {}
+    );
+    return () => {
+      unsubProfiles();
+      unsubJams();
+      unsubWorms();
+    };
+  }, [authReady]);
+
+  // Subscribe to the active Jam's live queue & song-attached messages
+  useEffect(() => {
+    if (!activeJamId) {
+      setJamQueue([]);
+      setJamMessages([]);
+      return;
+    }
+    const unsubQueue = subscribeJamQueue(activeJamId, setJamQueue, () => {});
+    const unsubMessages = subscribeJamMessages(activeJamId, setJamMessages, () => {});
+    return () => {
+      unsubQueue();
+      unsubMessages();
+    };
+  }, [activeJamId]);
+
+  // Sync live Now Playing track to user's PublicProfile & active Jam (when host)
+  const myProfile = useMemo(
+    () => (user ? publicProfiles.find((p) => p.uid === user.uid) ?? null : null),
+    [user, publicProfiles]
+  );
+
+  const activeJam = useMemo(
+    () => (activeJamId ? jams.find((j) => j.id === activeJamId) ?? null : null),
+    [activeJamId, jams]
+  );
+
+  useEffect(() => {
+    const t = queueSnap.current;
+    if (!t || !user) return;
+    const mk = t.matchKey || computeMatchKey(t.title, t.artist).key;
+    void updatePublicProfile(user.uid, {
+      nowPlayingTitle: t.title,
+      nowPlayingArtist: t.artist,
+      nowPlayingArtwork: t.artworkUrl || '',
+      nowPlayingMatchKey: mk,
+    }).catch(() => {});
+    if (activeJam && activeJam.hostUid === user.uid) {
+      void updateJamActiveTrack(activeJam.id, t).catch(() => {});
+    }
+  }, [queueSnap.current?.id, user?.uid, activeJam?.id, activeJam?.hostUid]);
+
+  // "Uh… we both heard the same song at the same time today!" live match callout
+  useEffect(() => {
+    const t = queueSnap.current;
+    if (!t) return;
+    const mk = t.matchKey || computeMatchKey(t.title, t.artist).key;
+    if (!mk) return;
+    const matchPeer = publicProfiles.find(
+      (p) => p.uid !== user?.uid && p.nowPlayingMatchKey && p.nowPlayingMatchKey === mk
+    );
+    if (matchPeer) {
+      const sig = `${matchPeer.uid}:${mk}`;
+      if (matchedSongNoticeRef.current !== sig) {
+        matchedSongNoticeRef.current = sig;
+        showNotice(`Sync moment: You and ${matchPeer.displayName} are listening to "${t.title}" right now!`);
+      }
+    }
+  }, [queueSnap.current?.id, publicProfiles, user?.uid, showNotice]);
+
+  // Keep the 3D Proxy Room scene synced with furniture, avatar, and outside cover-art silhouettes
+  useEffect(() => {
+    const outsideVisitors = publicProfiles.filter((p) => p.uid !== user?.uid);
+    updateProxyRoomSceneState({
+      furniture,
+      avatarStyle,
+      avatarColor,
+      visitors: outsideVisitors,
+      peekingProfile,
+      onSelectVisitor: (profile) => {
+        setPeekingProfile(profile);
+        showNotice(`Peeking into ${profile.displayName}'s Proxy Room`);
+      },
+    });
+  }, [furniture, avatarStyle, avatarColor, publicProfiles, user?.uid, peekingProfile, showNotice]);
+
+  // Social & Room handlers
+  const handleUpdateSocialSettings = useCallback(
+    (patch: Partial<SocialUserSettings>) => {
+      const next = saveLocalSocialSettings(patch);
+      setSocialSettings(next);
+      if (user) {
+        void syncUserSettingsToCloud(user.uid, next).catch(() => {});
+      }
+    },
+    [user]
+  );
+
+  const handleSignIn = useCallback(async () => {
+    try {
+      const cred = await signInWithGoogle();
+      showNotice(`Signed in as ${cred.user.displayName || 'Listener'}`);
+    } catch (err) {
+      showNotice(
+        err instanceof Error ? err.message : 'Sign-in was cancelled or blocked by popup settings',
+        'warning'
+      );
+    }
+  }, [showNotice]);
+
+  const handleSignOut = useCallback(async () => {
+    await signOutUser();
+    setActiveJamId(null);
+    showNotice('Signed out — local Solo Rehearsal mode remains active');
+  }, [showNotice]);
+
+  const handleUpdateFurniture = useCallback(
+    (items: RoomFurnitureItem[]) => {
+      setFurniture(items);
+      saveLocalFurniture(items);
+      if (user) {
+        void updatePublicProfile(user.uid, {
+          furnitureItems: items.slice(0, 24).map(encodeFurnitureItem),
+        }).catch(() => {});
+      }
+    },
+    [user]
+  );
+
+  const handleUpdateAvatar = useCallback(
+    (patch: { avatarStyle?: AvatarStyle; avatarColor?: string }) => {
+      if (patch.avatarStyle) setAvatarStyle(patch.avatarStyle);
+      if (patch.avatarColor) setAvatarColor(patch.avatarColor);
+      if (user) {
+        void updatePublicProfile(user.uid, patch).catch(() => {});
+      }
+    },
+    [user]
+  );
+
+  const handleUpdateStatus = useCallback(
+    (status: PresenceStatus) => {
+      if (!user) return;
+      void updatePublicProfile(user.uid, { status }).catch(() => {});
+    },
+    [user]
+  );
+
+  const handleUpdateProfileMeta = useCallback(
+    (patch: { bio?: string; siteUrl?: string; dayMood?: string }) => {
+      if (!user) return;
+      void updatePublicProfile(user.uid, patch)
+        .then(() => showNotice('Profile & MC intro updated'))
+        .catch(() => {});
+    },
+    [user, showNotice]
+  );
+
+  const handleAddRehearsalNote = useCallback(
+    (text: string, starred: boolean) => {
+      const track = queueSnap.current;
+      const note: RehearsalJournalNote = {
+        id: `rn_${Date.now().toString(36)}`,
+        trackId: track?.id || 'solo',
+        trackTitle: track?.title || 'Solo Session',
+        trackArtist: track?.artist || 'Rehearsal',
+        timestampSec: Math.floor(timePos.currentTime),
+        text,
+        starred,
+        createdAt: new Date().toISOString(),
+      };
+      setRehearsalNotes((prev) => {
+        const next = [note, ...prev];
+        saveRehearsalJournal(next);
+        return next;
+      });
+      showNotice(starred ? 'Starred in Haunted House archive' : 'Added Rehearsal journal note');
+    },
+    [queueSnap.current, timePos.currentTime, showNotice]
+  );
+
+  const handleToggleRehearsalStar = useCallback((noteId: string) => {
+    setRehearsalNotes((prev) => {
+      const next = prev.map((n) => (n.id === noteId ? { ...n, starred: !n.starred } : n));
+      saveRehearsalJournal(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenProxyRoom = useCallback((profile?: PublicProfileDoc) => {
+    setVisualizerId('3d-proxy-room');
+    saveSettings({ visualizerId: '3d-proxy-room' });
+    setPeekingProfile(profile ?? null);
+    setActiveTab('visualizer');
+  }, []);
+
+  const handlePlayVisitorSong = useCallback(
+    (profile: PublicProfileDoc) => {
+      if (!profile.nowPlayingTitle) return;
+      const match =
+        catalog.find(
+          (t) =>
+            (profile.nowPlayingMatchKey &&
+              (t.matchKey || computeMatchKey(t.title, t.artist).key) ===
+                profile.nowPlayingMatchKey) ||
+            t.title.toLowerCase() === profile.nowPlayingTitle.toLowerCase()
+        ) ?? null;
+      if (match) {
+        void player.playTrack(match);
+        showNotice(`Matched "${match.title}" from ${profile.displayName}'s Proxy Room`);
+      } else {
+        setSearchQuery(profile.nowPlayingTitle);
+        setActiveTab('library');
+        showNotice(`Searching your sources for "${profile.nowPlayingTitle}"…`);
+      }
+    },
+    [catalog, player, showNotice]
+  );
+
+  // Audition snippet preview: plays a brief snippet before queuing and smoothly restores prior track
+  const stopAudition = useCallback(
+    (keepPlaying = false) => {
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+        auditionTimerRef.current = null;
+      }
+      setAuditionState((curr) => {
+        if (!curr) return null;
+        if (!keepPlaying) {
+          if (curr.previousTrack) {
+            void player.playTrack(curr.previousTrack).then(() => {
+              if (curr.previousTime > 2) player.seek(curr.previousTime);
+            });
+          } else {
+            void player.togglePlayPause();
+          }
+        }
+        return null;
+      });
+    },
+    [player]
+  );
+
+  const handleAuditionTrack = useCallback(
+    (track: Track) => {
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+        auditionTimerRef.current = null;
+      }
+      const prevTrack = auditionState ? auditionState.previousTrack : queueSnap.current;
+      const prevTime = auditionState ? auditionState.previousTime : timePos.currentTime;
+      const sec = Math.max(5, Math.min(30, socialSettings.auditionSeconds || 12));
+      setAuditionState({
+        track,
+        endsAt: Date.now() + sec * 1000,
+        previousTrack: prevTrack,
+        previousTime: prevTime,
+      });
+      void player.playTrack(track);
+      showNotice(`Auditioning "${track.title}" (${sec}s snippet)…`);
+      auditionTimerRef.current = window.setTimeout(() => {
+        stopAudition(false);
+        showNotice('Audition snippet finished');
+      }, sec * 1000);
+    },
+    [auditionState, queueSnap.current, timePos.currentTime, socialSettings.auditionSeconds, player, showNotice, stopAudition]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (auditionTimerRef.current !== null) {
+        window.clearTimeout(auditionTimerRef.current);
+      }
+    };
+  }, []);
 
   // Close floating Add-to menu on outside click / Escape
   useEffect(() => {
@@ -362,10 +753,18 @@ export default function App() {
       const ytFiles = arr.filter((f) => ytHistExts.test(f.name));
 
       if (audioFiles.length > 0) {
-        const added = localProvider.addFiles(audioFiles);
+        const { added, skippedDuplicates } = localProvider.addFiles(audioFiles);
         await player.refreshCatalog();
         if (added.length > 0) {
-          showNotice(`Added ${added.length} local audio ${added.length === 1 ? 'file' : 'files'}`);
+          const dupNote =
+            skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate${skippedDuplicates === 1 ? '' : 's'} skipped)` : '';
+          showNotice(
+            `Added ${added.length} local ${added.length === 1 ? 'file' : 'files'}${dupNote} — existing library kept intact`
+          );
+        } else if (skippedDuplicates > 0) {
+          showNotice(
+            `All ${skippedDuplicates} selected ${skippedDuplicates === 1 ? 'file is' : 'files are'} already in your library`
+          );
         }
       }
 
@@ -426,28 +825,37 @@ export default function App() {
           multiple: true,
           types: [
             {
-              description: 'Audio & Playlists',
+              description: 'Audio, Video & Playlists',
               accept: {
                 'audio/*': ['.mp3', '.flac', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.webm', '.aiff'],
+                'video/*': ['.mp4', '.m4v', '.mov', '.mkv', '.webm', '.ogv'],
                 'text/plain': ['.m3u', '.m3u8', '.xml', '.wpl', '.ram', '.rmp', '.opml', '.json', '.html'],
               },
             },
           ],
         });
-        const audioHandles: ReadOnlyFileHandle[] = [];
+        const mediaHandles: ReadOnlyFileHandle[] = [];
         const otherFiles: File[] = [];
         for (const h of handles) {
-          if (/\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac)$/i.test(h.name)) {
-            audioHandles.push(h);
+          if (/\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac|mp4|m4v|mov|mkv|ogv)$/i.test(h.name)) {
+            mediaHandles.push(h);
           } else {
             otherFiles.push(await h.getFile());
           }
         }
-        if (audioHandles.length > 0) {
-          const added = localProvider.addFileHandles(audioHandles);
+        if (mediaHandles.length > 0) {
+          const { added, skippedDuplicates } = await localProvider.addFileHandles(mediaHandles);
           await player.refreshCatalog();
           if (added.length > 0) {
-            showNotice(`Added ${added.length} local ${added.length === 1 ? 'file' : 'files'} (saved across restarts)`);
+            const dupNote =
+              skippedDuplicates > 0 ? ` (${skippedDuplicates} duplicate${skippedDuplicates === 1 ? '' : 's'} skipped)` : '';
+            showNotice(
+              `Added ${added.length} local ${added.length === 1 ? 'file' : 'files'}${dupNote} — linked without copying`
+            );
+          } else if (skippedDuplicates > 0) {
+            showNotice(
+              `All ${skippedDuplicates} selected ${skippedDuplicates === 1 ? 'file is' : 'files are'} already in your library`
+            );
           }
         }
         if (otherFiles.length > 0) {
@@ -633,7 +1041,7 @@ export default function App() {
       <input
         ref={addFilesInputRef}
         type="file"
-        accept="audio/*,.m3u,.m3u8,.xml,.wpl,.ram,.rmp,.opml,.json,.html"
+        accept="audio/*,video/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac,.aiff,.mp4,.m4v,.mov,.mkv,.webm,.ogv,.m3u,.m3u8,.xml,.wpl,.ram,.rmp,.opml,.json,.html"
         multiple
         hidden
         onChange={(e) => {
@@ -683,9 +1091,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Bar — Strict 3-Zone Contract (Brand — 5 Nav Links — 1 Primary Action) */}
-      <header className="h-14 shrink-0 border-b border-white/[0.07] bg-[#101216] px-6 flex items-center justify-between gap-8">
-        {/* Zone 1: Single-line Brand Wordmark */}
+      {/* Top Bar — Brand (Loose Working Name + Horizontal Key Emblem) — 5 Nav Links — Utility Actions */}
+      <header className="h-14 shrink-0 border-b border-white/[0.07] bg-[#101216] px-5 flex items-center justify-between gap-5">
+        {/* Zone 1: Loose Working Brand + Horizontal Gun-Grip Key Emblem */}
         <button
           type="button"
           onClick={() => {
@@ -694,21 +1102,25 @@ export default function App() {
             setViewingHistory(false);
             setSourceFilterId(null);
           }}
-          className="flex items-baseline gap-1.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-white transition-colors"
+          className="flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-white transition-colors"
+          title="Working brand name (switchable in Settings or Dossier)"
         >
-          <span>CloudPlay</span>
-          <span className="text-[11px] font-mono font-normal text-[#6B7280]">v0.5</span>
+          <BrandEmblem className="w-8 h-5 shrink-0" />
+          <span className="flex items-baseline gap-1.5">
+            <span>{socialSettings.brandName}</span>
+            <span className="text-[11px] font-mono font-normal text-[#6B7280]">v0.7</span>
+          </span>
         </button>
 
-        {/* Zone 2: 5 Concise Single-Line Text Nav Links */}
-        <nav className="flex items-center gap-7 text-sm font-medium">
+        {/* Zone 2: Focused Single-Line Navigation Links */}
+        <nav className="flex items-center gap-6 text-sm font-medium overflow-x-auto">
           {(
             [
               ['library', 'Library'],
-              ['visualizer', 'Visualizer'],
-              ['eq', 'Equalizer'],
+              ['visualizer', 'Visualizer & EQ'],
+              ['jams', 'Jams'],
+              ['dossier', 'Dossier'],
               ['sources', 'Sources'],
-              ['repo', 'Desktop Repo'],
             ] as Array<[AppTab, string]>
           ).map(([id, label]) => {
             const active = activeTab === id;
@@ -722,6 +1134,12 @@ export default function App() {
                 }`}
               >
                 <span>{label}</span>
+                {id === 'jams' && activeJam && (
+                  <span
+                    className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 align-middle"
+                    aria-label="In live Jam"
+                  />
+                )}
                 {active && (
                   <span
                     className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#E08E45]"
@@ -733,16 +1151,53 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: 1 Primary Action Button */}
-        <div className="shrink-0">
+        {/* Zone 3: Chameleon Toggle + Settings + Download Repo / Add Music */}
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => void downloadCloudPlayRepoZip()}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+            onClick={() =>
+              handleUpdateSocialSettings({ chameleonEnabled: !socialSettings.chameleonEnabled })
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              socialSettings.chameleonEnabled
+                ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+            }`}
+            title="Toggle Chameleon translucent desktop overlay strip"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Download Repo</span>
+            <Eye className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Chameleon</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+            title="Studio, Social & Safety Settings"
+            aria-label="Settings"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
+
+          {!IS_TAURI_DESKTOP ? (
+            <button
+              type="button"
+              onClick={() => void downloadCloudPlayRepoZip()}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download Repo</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handlePickFiles()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+            >
+              <FilePlus className="w-3.5 h-3.5" />
+              <span>Add Music</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -916,7 +1371,42 @@ export default function App() {
           {/* Saved Playlists & Listening History */}
           <section className="space-y-2">
             <div className="flex items-center justify-between">
-              <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">Playlists</h2>
+              <div
+                className="relative flex items-center gap-1.5"
+                onMouseEnter={() => setShowSidebarItunesTip(true)}
+                onMouseLeave={() => setShowSidebarItunesTip(false)}
+              >
+                <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">Playlists</h2>
+                <button
+                  type="button"
+                  onClick={() => setShowSidebarItunesTip((v) => !v)}
+                  className="text-[#6B7280] hover:text-[#9CA3AF] transition-colors"
+                  aria-label="Where are iTunes playlists kept?"
+                  title="Where are iTunes playlists kept?"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                </button>
+                {showSidebarItunesTip && (
+                  <div className="absolute left-0 top-full mt-1.5 z-40 w-60 rounded-lg bg-[#232730] border border-white/15 p-3 text-[11px] text-[#D1D5DB] shadow-2xl space-y-1.5 leading-relaxed">
+                    <div className="font-semibold text-[#F3F4F6]">iTunes Playlist Location</div>
+                    <p className="text-[#9CA3AF]">
+                      <strong className="text-[#D1D5DB]">Win:</strong>{' '}
+                      <span className="font-mono text-[10px]">
+                        Music\iTunes\iTunes Music Library.xml
+                      </span>
+                    </p>
+                    <p className="text-[#9CA3AF]">
+                      <strong className="text-[#D1D5DB]">Mac:</strong>{' '}
+                      <span className="font-mono text-[10px]">
+                        ~/Music/iTunes/iTunes Music Library.xml
+                      </span>
+                    </p>
+                    <p className="text-[#9CA3AF]">
+                      Or export via iTunes: File → Library → Export Playlist (.m3u8) and drop it here.
+                    </p>
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setCreatingList((v) => !v)}
@@ -1014,8 +1504,8 @@ export default function App() {
             </ul>
           </section>
 
-          {/* Active Queue */}
-          <section className="space-y-2 flex-1 min-h-[120px] flex flex-col">
+          {/* Active Queue — Centered on Current Track between Past & Future */}
+          <section className="space-y-2 flex-1 min-h-[140px] flex flex-col">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
                 Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
@@ -1034,25 +1524,48 @@ export default function App() {
               )}
             </div>
 
-            {queueSnap.upNext.length === 0 ? (
-              <p className="text-[11px] text-[#4B5563]">Queue builds automatically as you play.</p>
+            {!queueSnap.current && queueSnap.upNext.length === 0 && queueSnap.past.length === 0 ? (
+              <p className="text-[11px] text-[#4B5563]">Queue centers on your current track between past &amp; up next.</p>
             ) : (
-              <ol className="space-y-1 overflow-y-auto max-h-40 pr-1">
-                {queueSnap.upNext.slice(0, 8).map((t, i) => (
-                  <li key={`q-${t.id}-${i}`}>
-                    <button
-                      type="button"
-                      onClick={() => void player.playTrack(t)}
-                      className="w-full text-left px-2 py-1 rounded hover:bg-white/[0.04] transition-colors"
-                    >
-                      <div className="text-xs text-[#D1D5DB] truncate">{t.title}</div>
-                      <div className="text-[11px] text-[#6B7280] truncate">
-                        {t.artist} · {t.sourceName}
-                      </div>
-                    </button>
-                  </li>
+              <div className="space-y-1.5 overflow-y-auto max-h-52 pr-1">
+                {queueSnap.past.slice(-2).map((t, i) => (
+                  <button
+                    key={`qp-${t.id}-${i}`}
+                    type="button"
+                    onClick={() => void player.playTrack(t)}
+                    className="w-full text-left px-2 py-1 rounded hover:bg-white/[0.04] transition-colors opacity-65"
+                  >
+                    <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
+                    <div className="text-xs text-[#9CA3AF] truncate">{t.title}</div>
+                  </button>
                 ))}
-              </ol>
+
+                {queueSnap.current && (
+                  <div className="px-2.5 py-1.5 rounded-md bg-[#E08E45]/12 border border-[#E08E45]/40">
+                    <div className="text-[10px] font-mono uppercase text-[#E08E45]">Now Playing</div>
+                    <div className="text-xs font-medium text-[#F3F4F6] truncate">
+                      {queueSnap.current.title}
+                    </div>
+                    <div className="text-[11px] text-[#9CA3AF] truncate">
+                      {queueSnap.current.artist}
+                    </div>
+                  </div>
+                )}
+
+                {queueSnap.upNext.slice(0, 6).map((t, i) => (
+                  <button
+                    key={`q-${t.id}-${i}`}
+                    type="button"
+                    onClick={() => void player.playTrack(t)}
+                    className="w-full text-left px-2 py-1 rounded hover:bg-white/[0.04] transition-colors"
+                  >
+                    <div className="text-xs text-[#D1D5DB] truncate">{t.title}</div>
+                    <div className="text-[11px] text-[#6B7280] truncate">
+                      {t.artist} · {t.sourceName}
+                    </div>
+                  </button>
+                ))}
+              </div>
             )}
           </section>
 
@@ -1097,6 +1610,7 @@ export default function App() {
               searchQuery={searchQuery}
               searching={searching}
               activePlaylist={activePlaylist}
+              allPlaylists={savedPlaylists}
               sourceFilter={sourceFilterLabel}
               isFavorite={(id) => playlists.isFavorite(id)}
               onSearchChange={setSearchQuery}
@@ -1104,6 +1618,11 @@ export default function App() {
               onBackToLibrary={() => {
                 setActivePlaylistId(null);
                 setViewingHistory(false);
+              }}
+              onSelectPlaylist={(playlistId) => {
+                setViewingHistory(false);
+                setSourceFilterId(null);
+                setActivePlaylistId(playlistId);
               }}
               onPlayTrack={(t) => void player.playTrack(t)}
               onPlayAll={(list) => void player.playTrackList(list, 0)}
@@ -1115,53 +1634,103 @@ export default function App() {
               }}
               onToggleFavorite={handleToggleFavorite}
               onOpenAddToMenu={handleOpenAddToMenu}
-              onAddFilesClick={() => addFilesInputRef.current?.click()}
+              onAddFilesClick={() => void handlePickFiles()}
+              onAuditionTrack={handleAuditionTrack}
+              auditionSeconds={socialSettings.auditionSeconds}
+              onNotify={(msg) => showNotice(msg)}
             />
           )}
 
           {activeTab === 'visualizer' && (
-            <VisualizerStage
-              audio={engine}
-              queue={queueSnap}
-              visualizerId={visualizerId}
-              quality={visualizerQuality}
-              onSelectVisualizer={(id) => {
-                setVisualizerId(id);
-                saveSettings({ visualizerId: id });
-              }}
-              onSelectQuality={(q) => {
-                setVisualizerQuality(q);
-                saveSettings({ visualizerQuality: q });
-              }}
-              onPlayTrack={(t) => void player.playTrack(t)}
-              onOpenAddToMenu={handleOpenAddToMenu}
-            />
+            <ErrorBoundary label="Visualizer & 3D Proxy Room">
+              <VisualizerStage
+                audio={engine}
+                snapshot={audioSnap}
+                queue={queueSnap}
+                visualizerId={visualizerId}
+                quality={visualizerQuality}
+                jamMessages={jamMessages}
+                activeJamTitle={activeJam?.title ?? null}
+                furniture={furniture}
+                avatarStyle={avatarStyle}
+                avatarColor={avatarColor}
+                peekingProfile={peekingProfile}
+                onSelectVisualizer={(id) => {
+                  setVisualizerId(id);
+                  saveSettings({ visualizerId: id });
+                }}
+                onSelectQuality={(q) => {
+                  setVisualizerQuality(q);
+                  saveSettings({ visualizerQuality: q });
+                }}
+                onEqBandChange={(idx, db) => {
+                  engine.setEqBand(idx, db);
+                  saveSettings({ eqGains: engine.getSnapshot().eqGains });
+                }}
+                onPresetSelect={(preset: EqPresetName) => {
+                  engine.setEqGains(EQ_PRESETS[preset].gains);
+                  saveSettings({ eqGains: EQ_PRESETS[preset].gains });
+                }}
+                onVolumeChange={(v) => {
+                  player.setVolume(v);
+                  saveSettings({ volume: v });
+                }}
+                onCrossfadeToggle={(enabled) => {
+                  player.setCrossfadeEnabled(enabled);
+                  saveSettings({ crossfadeEnabled: enabled });
+                }}
+                onCrossfadeSecondsChange={(sec) => {
+                  player.setCrossfadeSeconds(sec);
+                  saveSettings({ crossfadeSeconds: sec });
+                }}
+                onPlayTrack={(t) => void player.playTrack(t)}
+                onOpenAddToMenu={handleOpenAddToMenu}
+                onUpdateFurniture={handleUpdateFurniture}
+                onUpdateAvatar={handleUpdateAvatar}
+                onExitPeek={() => setPeekingProfile(null)}
+                onPlayVisitorSong={handlePlayVisitorSong}
+              />
+            </ErrorBoundary>
           )}
 
-          {activeTab === 'eq' && (
-            <EqualizerView
-              audio={engine}
-              snapshot={audioSnap}
-              onEqBandChange={(idx, db) => {
-                engine.setEqBand(idx, db);
-                saveSettings({ eqGains: engine.getSnapshot().eqGains });
-              }}
-              onPresetSelect={(preset: EqPresetName) => {
-                engine.setEqGains(EQ_PRESETS[preset].gains);
-                saveSettings({ eqGains: EQ_PRESETS[preset].gains });
-              }}
-              onVolumeChange={(v) => {
-                player.setVolume(v);
-                saveSettings({ volume: v });
-              }}
-              onCrossfadeToggle={(enabled) => {
-                player.setCrossfadeEnabled(enabled);
-                saveSettings({ crossfadeEnabled: enabled });
-              }}
-              onCrossfadeSecondsChange={(sec) => {
-                player.setCrossfadeSeconds(sec);
-                saveSettings({ crossfadeSeconds: sec });
-              }}
+          {activeTab === 'jams' && (
+            <ErrorBoundary label="Jams & Social Messaging">
+              <JamsAndSocialView
+                brandName={socialSettings.brandName}
+                user={user}
+                authReady={authReady}
+                myProfile={myProfile}
+                publicProfiles={publicProfiles}
+                jams={jams}
+                activeJam={activeJam}
+                jamQueue={jamQueue}
+                jamMessages={jamMessages}
+                worms={worms}
+                catalog={catalog}
+                currentTrack={currentTrack}
+                currentTimeSec={timePos.currentTime}
+                settings={socialSettings}
+                rehearsalNotes={rehearsalNotes}
+                onSignIn={handleSignIn}
+                onSignOut={handleSignOut}
+                onSelectJam={setActiveJamId}
+                onUpdateStatus={handleUpdateStatus}
+                onUpdateProfileMeta={handleUpdateProfileMeta}
+                onAuditionTrack={handleAuditionTrack}
+                onPlayTrack={(t) => void player.playTrack(t)}
+                onAddRehearsalNote={handleAddRehearsalNote}
+                onToggleRehearsalStar={handleToggleRehearsalStar}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onOpenProxyRoom={handleOpenProxyRoom}
+                onNotify={(msg, tone) => showNotice(msg, tone)}
+              />
+            </ErrorBoundary>
+          )}
+
+          {activeTab === 'dossier' && (
+            <DossierAndRoadmapView
+              brandName={socialSettings.brandName}
+              onSelectBrand={(name) => handleUpdateSocialSettings({ brandName: name })}
             />
           )}
 
@@ -1180,20 +1749,119 @@ export default function App() {
                 setActiveTab('library');
                 showNotice(`Saved "${created.name}" (${tracks.length} tracks)`);
               }}
-              onOpenRepoTab={() => setActiveTab('repo')}
+              onOpenRepoTab={IS_TAURI_DESKTOP ? undefined : () => setActiveTab('repo')}
             />
           )}
 
-          {activeTab === 'repo' && <DesktopRepoView />}
+          {activeTab === 'repo' && !IS_TAURI_DESKTOP && <DesktopRepoView />}
         </main>
       </div>
 
-      {/* Floating YouTube Video & Commercial-Fade PiP Deck (always mounted for seamless audio continuity) */}
+      {/* Floating YouTube Video & Commercial-Fade PiP Deck (auto-switches to Visualizer/Chat when video finishes) */}
       <YouTubeDock
         controller={player.youtube}
         snapshot={ytSnap}
         currentTrack={currentTrack}
         onStop={() => player.youtube.hardStop()}
+        onVideoEnded={() => setActiveTab('visualizer')}
+      />
+
+      {/* Active Audition Snippet Preview Banner */}
+      {auditionState && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-40 rounded-lg bg-[#11151E] border border-[#22D3EE]/50 px-4 py-2 shadow-2xl flex items-center gap-3 text-xs">
+          <Headphones className="w-4 h-4 text-[#22D3EE] shrink-0" />
+          <span className="text-[#F3F4F6] truncate max-w-[260px]">
+            Auditioning <strong>{auditionState.track.title}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              player.queueUpNext(auditionState.track);
+              stopAudition(false);
+              showNotice(`Queued "${auditionState.track.title}" up next`);
+            }}
+            className="px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59] whitespace-nowrap"
+          >
+            Queue Next
+          </button>
+          <button
+            type="button"
+            onClick={() => stopAudition(true)}
+            className="px-2 py-1 rounded bg-[#1C212B] text-[#D1D5DB] hover:text-white whitespace-nowrap"
+          >
+            Keep Playing
+          </button>
+          <button
+            type="button"
+            onClick={() => stopAudition(false)}
+            className="p-1 rounded text-[#9CA3AF] hover:text-white"
+            title="Stop audition and return to previous track"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Chameleon Translucent Rim-Gleam Desktop Overlay Strip */}
+      {socialSettings.chameleonEnabled && (
+        <div
+          style={{ opacity: socialSettings.chameleonOpacity }}
+          className="fixed bottom-24 left-6 z-30 w-[min(460px,calc(100%-48px))] rounded-xl bg-[#0D1017]/90 border border-[#E08E45]/50 shadow-[0_0_24px_rgba(224,142,69,0.22)] px-3.5 py-2.5 text-xs space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-[#E08E45] shrink-0" />
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[#E08E45] shrink-0">
+                Chameleon
+              </span>
+              <span className="text-[#F3F4F6] font-medium truncate">
+                {currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : 'Idle'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleUpdateSocialSettings({ chameleonEnabled: false })}
+              className="text-[#9CA3AF] hover:text-white p-0.5"
+              title="Close Chameleon overlay"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {jamMessages.length > 0 && (
+            <div className="font-mono text-[11px] text-[#D1D5DB] truncate border-t border-white/[0.08] pt-1.5">
+              <span className="text-[#E08E45]">{jamMessages[jamMessages.length - 1].authorName}:</span>{' '}
+              {jamMessages[jamMessages.length - 1].text}
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-3 pt-0.5">
+            <div className="flex items-center gap-2 text-[11px] text-[#9CA3AF]">
+              <span>Next: {queueSnap.upNext[0]?.title || '—'}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
+                onChange={(e) => {
+                  const v = Number(e.target.value) / 100;
+                  player.setVolume(v);
+                  saveSettings({ volume: v });
+                }}
+                className="studio-slider w-20"
+                aria-label="Chameleon quick volume"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Studio, Social & Safety Settings Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        settings={socialSettings}
+        onChange={handleUpdateSocialSettings}
+        onClose={() => setSettingsOpen(false)}
       />
 
       {/* Bottom Transport Deck */}

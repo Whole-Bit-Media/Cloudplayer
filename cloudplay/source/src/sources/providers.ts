@@ -22,43 +22,125 @@ export type { ReadOnlyDirectoryHandle, ReadOnlyFileHandle };
 /* 1. Local Files & Folders Provider (Persisted via IndexedDB)                */
 /* -------------------------------------------------------------------------- */
 
-const LOCAL_AUDIO_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|webm|aiff|alac)$/i;
+const LOCAL_AUDIO_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|aiff|alac)$/i;
+const LOCAL_VIDEO_EXTS = /\.(mp4|m4v|mov|mkv|webm|ogv)$/i;
+const LOCAL_MEDIA_EXTS = /\.(mp3|flac|wav|ogg|opus|m4a|aac|aiff|alac|mp4|m4v|mov|mkv|webm|ogv)$/i;
+
+const GENERIC_ROOT_FOLDERS =
+  /^(itunes|itunes media|music|media|downloads|audio|songs|videos|movies|my music|desktop|documents|local imports)$/i;
+const VARIOUS_FOLDER_RE =
+  /^(various artists?|compilations?|soundtracks?|ost|va|mixed|mixes|collections?|sampler|greatest hits)$/i;
+const UNTITLED_OR_NUMBERED_RE =
+  /^(?:(?:track|audio\s*track|untitled|song|recording|voice|memo|clip|video|img|vid|mov|dsc|cd\s*track|disc\s*\d+\s*track)[\s._#-]*\d*|\d{1,5}(?:[\s._-]+\d{1,4})*)$/i;
+
+const KNOWN_GENRE_HINTS: Array<[RegExp, string]> = [
+  [/\b(ambient|drone|chill|downtempo|lofi|lo-fi)\b/i, 'Ambient'],
+  [/\b(electronic|techno|house|trance|edm|synth|idm|dnb|drum\s*&\s*bass|dubstep)\b/i, 'Electronic'],
+  [/\b(rock|metal|punk|grunge|indie|alt|alternative)\b/i, 'Rock'],
+  [/\b(jazz|blues|swing|bop|soul|funk)\b/i, 'Jazz & Soul'],
+  [/\b(classical|symphon|orchestra|piano|baroque|chamber|concerto)\b/i, 'Classical'],
+  [/\b(hip[\s-]?hop|rap|trap|beats)\b/i, 'Hip-Hop'],
+  [/\b(soundtrack|ost|score|film|cinema|game)\b/i, 'Soundtrack'],
+  [/\b(folk|acoustic|country|bluegrass|americana)\b/i, 'Folk & Acoustic'],
+  [/\b(pop|dance|disco|r&b|rnb)\b/i, 'Pop & R&B'],
+  [/\b(podcast|talk|audiobook|lecture|spoken)\b/i, 'Spoken & Podcast'],
+];
+
+function inferGenreFromText(text: string, isVideo: boolean): string {
+  for (const [re, label] of KNOWN_GENRE_HINTS) {
+    if (re.test(text)) return label;
+  }
+  return isVideo ? 'Video' : 'Uncategorized';
+}
 
 function parseLocalAudioPath(relPath: string, fileName: string): {
   title: string;
   artist: string;
   album: string;
+  genre: string;
   format: string;
+  mediaKind: 'music' | 'video';
+  isUntitledOrNumbered: boolean;
+  isVariousArtists: boolean;
 } {
   const parts = relPath.split('/').filter(Boolean);
   const leaf = parts[parts.length - 1] || fileName;
-  const folderAlbum = parts.length >= 2 ? parts[parts.length - 2] : 'Local Imports';
-  const parentArtist =
-    parts.length >= 3 &&
-    !/^(itunes|itunes media|music|media|downloads|audio|songs)$/i.test(parts[parts.length - 3])
+  const rawFolderAlbum = parts.length >= 2 ? parts[parts.length - 2] : 'Local Imports';
+  const rawParentArtist =
+    parts.length >= 3 && !GENERIC_ROOT_FOLDERS.test(parts[parts.length - 3])
       ? parts[parts.length - 3]
       : null;
 
-  const stem = leaf.replace(/\.[^.]+$/, '');
-  const format = (leaf.match(/\.([^.]+)$/)?.[1] || 'AUDIO').toUpperCase();
+  const isVideo = LOCAL_VIDEO_EXTS.test(leaf);
+  const stem = leaf.replace(/\.[^.]+$/, '').trim();
+  const format = (leaf.match(/\.([^.]+)$/)?.[1] || (isVideo ? 'VIDEO' : 'AUDIO')).toUpperCase();
 
-  // Strip leading track numbers like "01 " or "1-04 "
-  const cleanedStem = stem.replace(/^(?:\d+-)?\d{1,3}[\s._-]+(?=\S)/, '').trim() || stem;
+  // Detect purely numbered or untitled filenames before stripping track numbers
+  const strippedLeadingNum = stem.replace(/^(?:\d+-)?\d{1,3}[\s._-]+(?=\S)/, '').trim();
+  const isPureNumberOrUntitled =
+    UNTITLED_OR_NUMBERED_RE.test(stem) ||
+    (!strippedLeadingNum || UNTITLED_OR_NUMBERED_RE.test(strippedLeadingNum));
 
-  let artist = parentArtist || 'Unknown Artist';
-  let title = cleanedStem;
+  let isVarious = Boolean(
+    (rawParentArtist && VARIOUS_FOLDER_RE.test(rawParentArtist)) ||
+      VARIOUS_FOLDER_RE.test(rawFolderAlbum) ||
+      /\bvarious\s+artists?\b/i.test(relPath)
+  );
+
+  let artist = rawParentArtist || (isVarious ? 'Various Artists' : 'Unknown Artist');
+  let title = isPureNumberOrUntitled ? stem : strippedLeadingNum || stem;
+
+  // Extract "Artist - Title" or "01 - Artist - Title" when present (especially helpful inside Various Artists folders)
   const dashParts = stem.split(/\s+-\s+/);
-  if (dashParts.length >= 2) {
-    if (/^\d+$/.test(dashParts[0].trim()) && dashParts.length >= 3) {
-      artist = dashParts[1].trim();
-      title = dashParts.slice(2).join(' - ').trim();
-    } else if (!/^\d+$/.test(dashParts[0].trim())) {
-      artist = dashParts[0].trim();
-      title = dashParts.slice(1).join(' - ').trim();
+  if (!isPureNumberOrUntitled && dashParts.length >= 2) {
+    const first = dashParts[0].trim();
+    if (/^\d{1,3}$/.test(first) && dashParts.length >= 3) {
+      const candidateArtist = dashParts[1].trim();
+      const candidateTitle = dashParts.slice(2).join(' - ').trim();
+      if (!UNTITLED_OR_NUMBERED_RE.test(candidateArtist)) {
+        artist = candidateArtist;
+      }
+      if (candidateTitle) title = candidateTitle;
+    } else if (!/^\d{1,3}$/.test(first) && !UNTITLED_OR_NUMBERED_RE.test(first)) {
+      artist = first;
+      title = dashParts.slice(1).join(' - ').trim() || title;
     }
   }
 
-  return { title, artist, album: folderAlbum, format };
+  // Normalize Various Artists variants cleanly
+  if (VARIOUS_FOLDER_RE.test(artist)) {
+    artist = 'Various Artists';
+    isVarious = true;
+  }
+
+  // Friendly fallback title for purely numbered/untitled tracks so they stay identifiable
+  if (isPureNumberOrUntitled) {
+    const cleanNum = stem.replace(/^0+(?=\d)/, '');
+    const contextLabel = !GENERIC_ROOT_FOLDERS.test(rawFolderAlbum) ? rawFolderAlbum : '';
+    title = /^\d+$/.test(stem)
+      ? contextLabel
+        ? `Track ${cleanNum} (${contextLabel})`
+        : `Track ${cleanNum}`
+      : contextLabel && !stem.toLowerCase().includes(contextLabel.toLowerCase())
+        ? `${stem} (${contextLabel})`
+        : stem;
+    if (artist === 'Unknown Artist') {
+      artist = contextLabel && !VARIOUS_FOLDER_RE.test(contextLabel) ? contextLabel : 'Untitled / Numbered';
+    }
+  }
+
+  const genre = inferGenreFromText(`${relPath} ${artist} ${rawFolderAlbum}`, isVideo);
+
+  return {
+    title,
+    artist,
+    album: rawFolderAlbum,
+    genre,
+    format,
+    mediaKind: isVideo ? 'video' : 'music',
+    isUntitledOrNumbered: isPureNumberOrUntitled,
+    isVariousArtists: isVarious || artist === 'Various Artists',
+  };
 }
 
 export class LocalFileProvider implements MusicSourceProvider {
@@ -66,9 +148,9 @@ export class LocalFileProvider implements MusicSourceProvider {
     id: 'local',
     name: 'Local Library',
     category: 'local',
-    description: 'Play MP3, FLAC, WAV, OGG, M4A, and Opus files or folders directly from disk (read-only, saved across restarts).',
+    description: 'Play MP3, FLAC, WAV, OGG, M4A, MP4, and video files directly from disk without copying or displacing existing tracks.',
     protocol: 'File API / IndexedDB / Tauri FS',
-    capabilities: ['Lossless FLAC/WAV', 'Persists on Restart', 'Read-Only Folder Scan', 'Zero Upload'],
+    capabilities: ['Lossless Audio & Video', 'Zero File Copy', 'Duplicate-Safe Multi-Add', 'Persists on Restart'],
     desktopProxyRequired: false,
   };
 
@@ -78,7 +160,17 @@ export class LocalFileProvider implements MusicSourceProvider {
   private folderHandles = new Map<string, ReadOnlyDirectoryHandle>();
   private tracks: Track[] = [];
   private trackIds = new Set<string>();
+  /** Content/path fingerprints to prevent duplicate copies when re-adding files or folders */
+  private fileFingerprints = new Set<string>();
   private hydrated = false;
+
+  private makeFingerprint(name: string, size?: number, lastModified?: number): string {
+    const normName = name.trim().toLowerCase();
+    if (typeof size === 'number' && size > 0 && typeof lastModified === 'number' && lastModified > 0) {
+      return `sig:${normName}:${size}:${lastModified}`;
+    }
+    return `name:${normName}`;
+  }
 
   authState(): SourceAuthState {
     return 'connected';
@@ -95,6 +187,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     this.folderHandles.clear();
     this.tracks = [];
     this.trackIds.clear();
+    this.fileFingerprints.clear();
     void clearPersistedLocalLibrary();
   }
 
@@ -117,8 +210,24 @@ export class LocalFileProvider implements MusicSourceProvider {
       if (this.trackIds.has(rec.id)) continue;
       if (!rec.handle && !rec.file) continue;
 
+      // Backfill enriched metadata on tracks saved from earlier versions
+      const track: Track = {
+        ...rec.track,
+        mediaKind: rec.track.mediaKind ?? (LOCAL_VIDEO_EXTS.test(rec.track.format ? `.${rec.track.format}` : '') ? 'video' : 'music'),
+        genre: rec.track.genre ?? inferGenreFromText(`${rec.track.artist} ${rec.track.album}`, rec.track.mediaKind === 'video'),
+        isVariousArtists: rec.track.isVariousArtists ?? VARIOUS_FOLDER_RE.test(rec.track.artist),
+        isUntitledOrNumbered:
+          rec.track.isUntitledOrNumbered ??
+          (UNTITLED_OR_NUMBERED_RE.test(rec.track.title) || rec.track.artist === 'Untitled / Numbered'),
+      };
+
       this.trackIds.add(rec.id);
-      this.tracks.push(rec.track);
+      if (rec.file) {
+        this.fileFingerprints.add(this.makeFingerprint(rec.file.name, rec.file.size, rec.file.lastModified));
+      } else if (rec.handle) {
+        this.fileFingerprints.add(this.makeFingerprint(rec.handle.name));
+      }
+      this.tracks.push(track);
       if (rec.handle) this.handles.set(rec.id, rec.handle);
       if (rec.file) this.files.set(rec.id, rec.file);
       if (rec.folderKey) this.trackFolderKeys.set(rec.id, rec.folderKey);
@@ -128,21 +237,33 @@ export class LocalFileProvider implements MusicSourceProvider {
     return { trackCount: restored, folderCount: folders.length };
   }
 
-  addFiles(fileList: FileList | File[]): Track[] {
+  addFiles(fileList: FileList | File[]): { added: Track[]; skippedDuplicates: number } {
     const added: Track[] = [];
+    let skippedDuplicates = 0;
     const toPersist: PersistedLocalTrackRecord[] = [];
     const arr = Array.from(fileList);
+    const now = Date.now();
 
     for (const file of arr) {
-      if (!file.type.startsWith('audio/') && !LOCAL_AUDIO_EXTS.test(file.name)) continue;
+      const isMedia =
+        file.type.startsWith('audio/') ||
+        file.type.startsWith('video/') ||
+        LOCAL_MEDIA_EXTS.test(file.name);
+      if (!isMedia) continue;
 
       const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       const id = `local:${relPath}:${file.size}:${file.lastModified}`;
-      if (this.trackIds.has(id)) continue;
+      const fp = this.makeFingerprint(file.name, file.size, file.lastModified);
+
+      if (this.trackIds.has(id) || this.fileFingerprints.has(fp)) {
+        skippedDuplicates += 1;
+        continue;
+      }
 
       const meta = parseLocalAudioPath(relPath, file.name);
       this.files.set(id, file);
       this.trackIds.add(id);
+      this.fileFingerprints.add(fp);
 
       const track: Track = {
         id,
@@ -151,7 +272,13 @@ export class LocalFileProvider implements MusicSourceProvider {
         title: meta.title,
         artist: meta.artist,
         album: meta.album,
+        genre: meta.genre,
         format: meta.format,
+        mediaKind: meta.mediaKind,
+        addedAt: now,
+        fileModifiedAt: file.lastModified || now,
+        isUntitledOrNumbered: meta.isUntitledOrNumbered,
+        isVariousArtists: meta.isVariousArtists,
       };
       this.tracks.push(track);
       added.push(track);
@@ -161,25 +288,50 @@ export class LocalFileProvider implements MusicSourceProvider {
     if (toPersist.length > 0) {
       void savePersistedTracks(toPersist);
     }
-    return added;
+    return { added, skippedDuplicates };
   }
 
   /**
-   * Adds individual FileSystemFileHandles picked via showOpenFilePicker (zero file copying,
-   * persisted across app restarts in IndexedDB).
+   * Adds multiple FileSystemFileHandles picked via showOpenFilePicker (zero file copying,
+   * appends cleanly without displacing existing tracks, and deduplicates by file size + modified time).
    */
-  addFileHandles(fileHandles: ReadOnlyFileHandle[]): Track[] {
+  async addFileHandles(
+    fileHandles: ReadOnlyFileHandle[]
+  ): Promise<{ added: Track[]; skippedDuplicates: number }> {
     const added: Track[] = [];
+    let skippedDuplicates = 0;
     const toPersist: PersistedLocalTrackRecord[] = [];
+    const now = Date.now();
 
     for (const handle of fileHandles) {
-      if (!LOCAL_AUDIO_EXTS.test(handle.name)) continue;
-      const id = `local-file-handle:${handle.name}`;
-      if (this.trackIds.has(id)) continue;
+      if (!LOCAL_MEDIA_EXTS.test(handle.name)) continue;
+
+      // Read lightweight metadata (size + lastModified) without copying audio bytes
+      let size = 0;
+      let lastModified = 0;
+      try {
+        const f = await handle.getFile();
+        size = f.size;
+        lastModified = f.lastModified;
+      } catch {
+        // Fallback to handle name only if metadata cannot be read immediately
+      }
+
+      const id =
+        size > 0
+          ? `local-file-handle:${handle.name}:${size}:${lastModified}`
+          : `local-file-handle:${handle.name}`;
+      const fp = this.makeFingerprint(handle.name, size, lastModified);
+
+      if (this.trackIds.has(id) || this.fileFingerprints.has(fp)) {
+        skippedDuplicates += 1;
+        continue;
+      }
 
       const meta = parseLocalAudioPath(handle.name, handle.name);
       this.handles.set(id, handle);
       this.trackIds.add(id);
+      this.fileFingerprints.add(fp);
 
       const track: Track = {
         id,
@@ -188,7 +340,13 @@ export class LocalFileProvider implements MusicSourceProvider {
         title: meta.title,
         artist: meta.artist,
         album: meta.album,
+        genre: meta.genre,
         format: meta.format,
+        mediaKind: meta.mediaKind,
+        addedAt: now,
+        fileModifiedAt: lastModified || now,
+        isUntitledOrNumbered: meta.isUntitledOrNumbered,
+        isVariousArtists: meta.isVariousArtists,
       };
       this.tracks.push(track);
       added.push(track);
@@ -198,12 +356,12 @@ export class LocalFileProvider implements MusicSourceProvider {
     if (toPersist.length > 0) {
       void savePersistedTracks(toPersist);
     }
-    return added;
+    return { added, skippedDuplicates };
   }
 
   /**
    * Lazily scans a read-only FileSystemDirectoryHandle in non-blocking batches and persists
-   * the folder & file handles in IndexedDB so they survive app restarts.
+   * the folder & file handles in IndexedDB without copying files or displacing existing tracks.
    */
   async addDirectoryHandle(
     rootDir: ReadOnlyDirectoryHandle,
@@ -215,6 +373,7 @@ export class LocalFileProvider implements MusicSourceProvider {
 
     const added: Track[] = [];
     const toPersist: PersistedLocalTrackRecord[] = [];
+    const now = Date.now();
     let scannedFiles = 0;
     let opsSinceYield = 0;
 
@@ -233,7 +392,7 @@ export class LocalFileProvider implements MusicSourceProvider {
           await walk(entry, relPath);
         } else {
           scannedFiles += 1;
-          if (!LOCAL_AUDIO_EXTS.test(entry.name)) continue;
+          if (!LOCAL_MEDIA_EXTS.test(entry.name)) continue;
 
           const id = `local-handle:${relPath}`;
           if (this.trackIds.has(id)) continue;
@@ -242,6 +401,7 @@ export class LocalFileProvider implements MusicSourceProvider {
           this.handles.set(id, entry);
           this.trackFolderKeys.set(id, folderKey);
           this.trackIds.add(id);
+          this.fileFingerprints.add(this.makeFingerprint(entry.name));
 
           const track: Track = {
             id,
@@ -250,7 +410,12 @@ export class LocalFileProvider implements MusicSourceProvider {
             title: meta.title,
             artist: meta.artist,
             album: meta.album,
+            genre: meta.genre,
             format: meta.format,
+            mediaKind: meta.mediaKind,
+            addedAt: now,
+            isUntitledOrNumbered: meta.isUntitledOrNumbered,
+            isVariousArtists: meta.isVariousArtists,
           };
           this.tracks.push(track);
           added.push(track);

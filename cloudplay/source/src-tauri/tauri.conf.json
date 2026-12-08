@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "CloudPlay",
-  "version": "0.5.0",
+  "version": "0.7.0",
   "identifier": "com.wholebitmedia.cloudplay",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "CloudPlay v0.5.0",
+        "title": "FAZER / CloudPlay v0.7.0",
         "width": 1380,
         "height": 860,
         "minWidth": 1024,
