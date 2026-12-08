@@ -151,6 +151,7 @@ export async function ensurePublicProfile(params: {
       nowPlayingArtwork: '',
       nowPlayingMatchKey: '',
       furnitureItems: params.furniture.slice(0, 24).map(encodeFurnitureItem),
+      incomingShareLimit: 5,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -191,6 +192,10 @@ export async function updatePublicProfile(
     if (patch.nowPlayingMatchKey !== undefined) cleanPatch.nowPlayingMatchKey = clampStr(patch.nowPlayingMatchKey, 160);
     if (patch.furnitureItems !== undefined) {
       cleanPatch.furnitureItems = patch.furnitureItems.slice(0, 24).map((s) => s.slice(0, 160));
+    }
+    if (patch.incomingShareLimit !== undefined) {
+      const n = Math.floor(Number(patch.incomingShareLimit));
+      cleanPatch.incomingShareLimit = Number.isFinite(n) ? Math.max(1, Math.min(50, n)) : 5;
     }
     await updateDoc(ref, cleanPatch);
   } catch (error) {

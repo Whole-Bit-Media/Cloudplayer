@@ -9,8 +9,34 @@ on:
 permissions:
   contents: write
 
+env:
+  NODE_VERSION: '24'
+
 jobs:
+  # Fast fail: catches missing modules / type errors in ~1 minute,
+  # before the slow Windows installer build is allowed to start.
+  verify-frontend:
+    name: Typecheck & build frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: cloudplay/source/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: cloudplay/source
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        working-directory: cloudplay/source
+        run: npm run typecheck
+      - name: Build frontend
+        working-directory: cloudplay/source
+        run: npm run build
+
   verify-crates:
+    name: cloudplay-import unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -19,17 +45,20 @@ jobs:
         run: cargo test --manifest-path cloudplay-import/Cargo.toml
 
   build-windows:
-    needs: verify-crates
+    name: Windows MSI & NSIS installers
+    needs: [verify-frontend, verify-crates]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: cloudplay/source/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - name: Install frontend dependencies
         working-directory: cloudplay/source
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Typecheck & build frontend
         working-directory: cloudplay/source
         run: npm run build

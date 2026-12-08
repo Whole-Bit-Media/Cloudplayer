@@ -16,10 +16,14 @@ export interface QueueSnapshot {
   current: Track | null;
   upNext: Track[];
   manualQueue: Track[];
+  /** Track IDs currently locked into an infinite Selection Loop (Shift-select -> Right-click). */
+  selectionLoopIds: string[];
 }
 
 /**
- * PlayQueue with airtight Loop Modes (Off / All / One) + Loop Times (0 = infinite):
+ * PlayQueue with airtight Loop Modes (Off / All / One) + Loop Times (0 = infinite)
+ * + Shift-Selected Infinite Selection Loop:
+ * - Selection Loop locks infinite looping strictly to the selected tracks until released
  * - Loop One replays the active track/video on auto-end up to `loopCount` times (0 = infinite)
  * - Loop All plays through EVERY track in the active queue/list and loops up to `loopCount` times (0 = infinite)
  * - Dragging / enqueueing / AI-inserting tracks NEVER wipes out the active queue or shrinks it to 1 track
@@ -35,6 +39,7 @@ export class PlayQueue {
   private current: Track | null = null;
   private manualQueue: Track[] = [];
   private upNext: Track[] = [];
+  private selectionLoopTracks: Track[] | null = null;
 
   setMode(mode: PlayMode, pool: Track[]): void {
     this.mode = mode;
@@ -177,7 +182,121 @@ export class PlayQueue {
     }
   }
 
+  setSelectionLoop(tracks: Track[]): Track | null {
+    const seen = new Set<string>();
+    const clean: Track[] = [];
+    for (const t of tracks) {
+      if (!seen.has(t.id)) {
+        seen.add(t.id);
+        clean.push(t);
+      }
+    }
+    if (clean.length === 0) return null;
+
+    this.selectionLoopTracks = clean;
+    this.manualQueue = [...clean];
+    this.mode = 'playlist';
+    this.repeatMode = 'all';
+    this.loopCount = 0; // infinite
+    this.loopsCompleted = 0;
+
+    const first = clean[0];
+    if (this.current && this.current.id !== first.id) {
+      this.past.push(this.current);
+      if (this.past.length > 100) this.past.shift();
+    }
+    this.current = first;
+    this.upNext = clean.slice(1);
+    this.passTracksRemaining = this.upNext.length;
+    return first;
+  }
+
+  addToSelectionLoop(tracks: Track[]): { addedCount: number; startedTrack: Track | null; totalCount: number } {
+    const incoming: Track[] = [];
+    const seenIncoming = new Set<string>();
+    for (const t of tracks) {
+      if (!seenIncoming.has(t.id)) {
+        seenIncoming.add(t.id);
+        incoming.push(t);
+      }
+    }
+    if (incoming.length === 0) {
+      return {
+        addedCount: 0,
+        startedTrack: null,
+        totalCount: this.selectionLoopTracks?.length ?? 0,
+      };
+    }
+
+    if (!this.selectionLoopTracks || this.selectionLoopTracks.length === 0) {
+      // Start a new infinite selection loop; keep current track playing if one is already active
+      const base: Track[] = [];
+      const seen = new Set<string>();
+      if (this.current) {
+        base.push(this.current);
+        seen.add(this.current.id);
+      }
+      for (const t of incoming) {
+        if (!seen.has(t.id)) {
+          seen.add(t.id);
+          base.push(t);
+        }
+      }
+      this.selectionLoopTracks = base;
+      this.manualQueue = [...base];
+      this.mode = 'playlist';
+      this.repeatMode = 'all';
+      this.loopCount = 0;
+      this.loopsCompleted = 0;
+      if (!this.current) {
+        this.current = base[0];
+        this.upNext = base.slice(1);
+        this.passTracksRemaining = this.upNext.length;
+        return { addedCount: base.length, startedTrack: base[0], totalCount: base.length };
+      }
+      this.rebuildUpNext(base, true);
+      return { addedCount: incoming.length, startedTrack: null, totalCount: base.length };
+    }
+
+    const existingIds = new Set(this.selectionLoopTracks.map((t) => t.id));
+    let addedCount = 0;
+    for (const t of incoming) {
+      if (!existingIds.has(t.id)) {
+        existingIds.add(t.id);
+        this.selectionLoopTracks.push(t);
+        this.manualQueue.push(t);
+        if (this.current?.id !== t.id && !this.upNext.some((u) => u.id === t.id)) {
+          this.upNext.push(t);
+          this.passTracksRemaining += 1;
+        }
+        addedCount += 1;
+      }
+    }
+    this.repeatMode = 'all';
+    this.loopCount = 0;
+    return {
+      addedCount,
+      startedTrack: null,
+      totalCount: this.selectionLoopTracks.length,
+    };
+  }
+
+  clearSelectionLoop(): boolean {
+    if (!this.selectionLoopTracks) return false;
+    this.selectionLoopTracks = null;
+    return true;
+  }
+
+  hasSelectionLoop(): boolean {
+    return Boolean(this.selectionLoopTracks && this.selectionLoopTracks.length > 0);
+  }
+
+  getSelectionLoopIds(): string[] {
+    return this.selectionLoopTracks ? this.selectionLoopTracks.map((t) => t.id) : [];
+  }
+
   clearQueue(): void {
+    this.selectionLoopTracks = null;
     this.manualQueue = [];
     this.upNext = [];
     this.loopsCompleted = 0;
@@ -191,10 +310,23 @@ export class PlayQueue {
     }
     this.current = track;
     this.loopsCompleted = 0;
+    // If not in a selection loop and user clicked a track outside a stale manualQueue, sync to pool
+    if (
+      !this.selectionLoopTracks &&
+      this.mode === 'playlist' &&
+      this.manualQueue.length > 0 &&
+      !this.manualQueue.some((t) => t.id === track.id) &&
+      pool.some((t) => t.id === track.id)
+    ) {
+      this.manualQueue = [...pool];
+    }
     this.rebuildUpNext(pool, true);
   }
 
   private resolveSourcePool(pool: Track[]): Track[] {
+    if (this.selectionLoopTracks && this.selectionLoopTracks.length > 0) {
+      return this.selectionLoopTracks;
+    }
     if (this.mode === 'playlist') {
       return this.manualQueue.length > 0 ? this.manualQueue : pool;
     }
@@ -394,6 +526,34 @@ export class PlayQueue {
     return this.upNext.length > 0 || effectiveMode === 'all';
   }
 
+  /**
+   * Non-mutating peek at which track will play next on auto-advance.
+   * Used to prevent premature crossfade when the next track is the same track or a video.
+   */
+  peekNextAutoTrack(pool: Track[], suppressLoop = false): Track | null {
+    const effectiveMode: RepeatMode = suppressLoop ? 'off' : this.repeatMode;
+    if (effectiveMode === 'one' && this.current) {
+      return this.canStartAnotherLoop() ? this.current : null;
+    }
+    if (effectiveMode === 'off') {
+      return this.upNext[0] ?? null;
+    }
+    // Loop All
+    if (this.upNext.length > 0 && (this.loopCount === 0 || this.passTracksRemaining > 0)) {
+      return this.upNext[0];
+    }
+    if (!this.canStartAnotherLoop()) return null;
+    if (this.upNext.length > 0) return this.upNext[0];
+    const sourcePool = this.resolveSourcePool(pool);
+    if (sourcePool.length === 0) return this.current ?? null;
+    if (sourcePool.length === 1) return sourcePool[0];
+    if (this.mode === 'playlist') {
+      const idx = this.current ? sourcePool.findIndex((t) => t.id === this.current!.id) : -1;
+      return sourcePool[(idx + 1) % sourcePool.length] ?? sourcePool[0];
+    }
+    return sourcePool.find((t) => t.id !== this.current?.id) ?? sourcePool[0];
+  }
+
   getSnapshot(): QueueSnapshot {
     const loopsRemaining =
       this.repeatMode !== 'off' && this.loopCount > 0
@@ -409,6 +569,7 @@ export class PlayQueue {
       current: this.current,
       upNext: [...this.upNext],
       manualQueue: [...this.manualQueue],
+      selectionLoopIds: this.getSelectionLoopIds(),
     };
   }
 

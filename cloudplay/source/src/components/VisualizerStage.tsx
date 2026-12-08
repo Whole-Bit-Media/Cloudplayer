@@ -157,6 +157,9 @@ export function VisualizerStage({
   const eqGainsRef = useRef(snapshot.eqGains);
   eqGainsRef.current = snapshot.eqGains;
 
+  const onSelectVisualizerRef = useRef(onSelectVisualizer);
+  onSelectVisualizerRef.current = onSelectVisualizer;
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -167,8 +170,8 @@ export function VisualizerStage({
     const isSoftGl = plugin.kind === '3d' && detectSoftwareWebGL();
 
     const rect = container.getBoundingClientRect();
-    const initW = Math.max(1, Math.floor(rect.width));
-    const initH = Math.max(1, Math.floor(rect.height));
+    const initW = Math.max(2, Math.floor(rect.width || container.clientWidth || 320));
+    const initH = Math.max(2, Math.floor(rect.height || container.clientHeight || 200));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     try {
@@ -188,7 +191,7 @@ export function VisualizerStage({
       }
       container.innerHTML = '';
       if (visualizerId !== '2d-spectrum') {
-        onSelectVisualizer('2d-spectrum');
+        onSelectVisualizerRef.current('2d-spectrum');
         return;
       }
       plugin = createVisualizerById('2d-spectrum');
@@ -199,60 +202,89 @@ export function VisualizerStage({
       }
     }
 
+    let disposed = false;
+    let pausedForFocus = document.hidden;
+    let rafId = 0;
+    let timeoutId = 0;
+    let resumeTimer = 0;
+    let lastTime = performance.now();
+
     const canvasEl = container.querySelector('canvas');
     const handleContextLost = (e: Event) => {
       e.preventDefault();
-      if (visualizerId !== '2d-spectrum') {
+      pausedForFocus = true;
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timeoutId);
+      if (visualizerId !== '2d-spectrum' && !disposed) {
         console.warn('[VisualizerStage] WebGL context lost — switching to Safe 2D spectrum');
-        onSelectVisualizer('2d-spectrum');
+        onSelectVisualizerRef.current('2d-spectrum');
       }
     };
+    const handleContextRestored = () => {
+      if (disposed || document.hidden) return;
+      pausedForFocus = false;
+      lastTime = performance.now();
+      scheduleNext();
+    };
     canvasEl?.addEventListener('webglcontextlost', handleContextLost);
+    canvasEl?.addEventListener('webglcontextrestored', handleContextRestored);
 
     const resizeObserver = new ResizeObserver((entries) => {
+      if (disposed || document.hidden) return;
       const entry = entries[0];
       if (!entry) return;
-      const w = Math.max(1, Math.floor(entry.contentRect.width));
-      const h = Math.max(1, Math.floor(entry.contentRect.height));
+      const rawW = Math.floor(entry.contentRect.width);
+      const rawH = Math.floor(entry.contentRect.height);
+      // Skip 0x0 or collapsed transitions when minimizing / Alt+Tab switching windows
+      if (rawW < 2 || rawH < 2) return;
       try {
-        plugin.resize(w, h, Math.min(window.devicePixelRatio || 1, 2));
+        plugin.resize(rawW, rawH, Math.min(window.devicePixelRatio || 1, 2));
       } catch {
-        // Ignore transient resize errors
+        // Ignore transient resize errors during window switches
       }
     });
     resizeObserver.observe(container);
 
-    let disposed = false;
-    let rafId = 0;
-    let timeoutId = 0;
-    let lastTime = performance.now();
-
     // Pace software WebGL loops with fenceSync + 80ms pause so CPU never starves UI
     const scheduleNext = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || pausedForFocus) return;
       if (isSoftGl) {
-        const renderer = (
-          plugin as unknown as { getRenderer?: () => { getContext: () => WebGL2RenderingContext } | null }
-        ).getRenderer?.();
-        const gl = renderer?.getContext();
-        if (gl && typeof gl.fenceSync === 'function') {
-          const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-          gl.flush();
-          const poll = () => {
-            if (disposed) {
-              if (sync) gl.deleteSync(sync);
-              return;
+        try {
+          const renderer = (
+            plugin as unknown as {
+              getRenderer?: () => { getContext: () => WebGL2RenderingContext } | null;
             }
-            const status = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
-            if (status === gl.UNSIGNALED) {
-              timeoutId = window.setTimeout(poll, 8);
-            } else {
-              if (sync) gl.deleteSync(sync);
-              timeoutId = window.setTimeout(tick, 80);
-            }
-          };
-          timeoutId = window.setTimeout(poll, 8);
-          return;
+          ).getRenderer?.();
+          const gl = renderer?.getContext();
+          if (gl && !gl.isContextLost() && typeof gl.fenceSync === 'function') {
+            const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl.flush();
+            const poll = () => {
+              if (disposed || document.hidden || pausedForFocus || gl.isContextLost()) {
+                try {
+                  if (sync && !gl.isContextLost()) gl.deleteSync(sync);
+                } catch {
+                  // Ignore cleanup error on lost context
+                }
+                return;
+              }
+              try {
+                const status = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+                if (status === gl.UNSIGNALED) {
+                  timeoutId = window.setTimeout(poll, 10);
+                } else {
+                  if (sync) gl.deleteSync(sync);
+                  timeoutId = window.setTimeout(tick, 80);
+                }
+              } catch {
+                timeoutId = window.setTimeout(tick, 90);
+              }
+            };
+            timeoutId = window.setTimeout(poll, 10);
+            return;
+          }
+        } catch {
+          // Fall through to simple timer pacing
         }
         timeoutId = window.setTimeout(tick, 90);
       } else {
@@ -261,9 +293,9 @@ export function VisualizerStage({
     };
 
     const tick = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || pausedForFocus) return;
       const now = performance.now();
-      const delta = (now - lastTime) / 1000;
+      const delta = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
 
       const gains = eqGainsRef.current;
@@ -284,33 +316,64 @@ export function VisualizerStage({
         console.warn('[VisualizerStage] Render frame error, switching to safe 2D mode:', err);
         disposed = true;
         if (visualizerId !== '2d-spectrum') {
-          onSelectVisualizer('2d-spectrum');
+          onSelectVisualizerRef.current('2d-spectrum');
         }
         return;
       }
       scheduleNext();
     };
 
-    const onVisibility = () => {
-      if (document.hidden) {
-        cancelAnimationFrame(rafId);
-        window.clearTimeout(timeoutId);
-      } else {
+    const pauseLoop = () => {
+      pausedForFocus = true;
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timeoutId);
+      window.clearTimeout(resumeTimer);
+    };
+
+    const resumeLoop = () => {
+      if (disposed || document.hidden) return;
+      window.clearTimeout(resumeTimer);
+      // Small settle delay lets Windows DWM / WebView2 finish GPU surface swap after Alt+Tab
+      resumeTimer = window.setTimeout(() => {
+        if (disposed || document.hidden) return;
+        pausedForFocus = false;
+        const r = container.getBoundingClientRect();
+        if (r.width >= 2 && r.height >= 2) {
+          try {
+            plugin.resize(Math.floor(r.width), Math.floor(r.height), Math.min(window.devicePixelRatio || 1, 2));
+          } catch {
+            // Ignore transient resize errors
+          }
+        }
         lastTime = performance.now();
         scheduleNext();
-      }
+      }, 65);
     };
-    document.addEventListener('visibilitychange', onVisibility);
 
-    tick();
+    const onVisibility = () => {
+      if (document.hidden) pauseLoop();
+      else resumeLoop();
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('blur', pauseLoop);
+    window.addEventListener('focus', resumeLoop);
+
+    if (!pausedForFocus) {
+      tick();
+    }
 
     return () => {
       disposed = true;
       processorRef.current = null;
       cancelAnimationFrame(rafId);
       window.clearTimeout(timeoutId);
+      window.clearTimeout(resumeTimer);
       canvasEl?.removeEventListener('webglcontextlost', handleContextLost);
+      canvasEl?.removeEventListener('webglcontextrestored', handleContextRestored);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('blur', pauseLoop);
+      window.removeEventListener('focus', resumeLoop);
       resizeObserver.disconnect();
       try {
         plugin.dispose();
@@ -318,7 +381,7 @@ export function VisualizerStage({
         // Ignore teardown errors
       }
     };
-  }, [visualizerId, quality, onSelectVisualizer]);
+  }, [visualizerId, quality]);
 
   const activeMeta = VISUALIZER_PLUGINS.find((v) => v.id === visualizerId) ?? VISUALIZER_PLUGINS[0];
   const pastSlice = queue.past.slice(-2).reverse();

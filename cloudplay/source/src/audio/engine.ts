@@ -157,6 +157,7 @@ export class WebAudioEngine implements IAudioEngine {
         !withinSeekGrace &&
         this.crossfadeEnabled &&
         !this.crossfadeTriggeredForCurrent &&
+        currentTime > 0.5 &&
         duration > this.crossfadeSeconds * 2 &&
         duration - currentTime <= this.crossfadeSeconds &&
         !deck.el.paused
@@ -168,9 +169,10 @@ export class WebAudioEngine implements IAudioEngine {
 
     deck.el.addEventListener('ended', () => {
       if (this.activeIdx !== deckIdx) return;
-      if (!this.isCrossfading) {
-        this.crossfadeTriggeredForCurrent = false;
-        this.skipCrossfadeForCurrent = false;
+      const alreadyAdvancedByCrossfade = this.isCrossfading || this.crossfadeTriggeredForCurrent;
+      this.crossfadeTriggeredForCurrent = false;
+      this.skipCrossfadeForCurrent = false;
+      if (!alreadyAdvancedByCrossfade) {
         this.emit('ended', undefined);
       }
       this.emitState();
@@ -464,9 +466,51 @@ export class WebAudioEngine implements IAudioEngine {
     }
     this.crossfadeTriggeredForCurrent = false;
     this.skipCrossfadeForCurrent = false;
-    this.seekGraceUntil = performance.now() + 800;
+    this.seekGraceUntil = performance.now() + 1200;
+
+    // Pause before rewinding so ended <video>/<audio> decks in WebView2/Chrome cleanly reset
+    try {
+      if (!deck.el.paused) {
+        deck.el.pause();
+      }
+    } catch {
+      // Ignore pause error
+    }
+
+    // If the deck unloaded its buffer after ending, reload the existing URL first
+    if (deck.el.readyState < 2) {
+      await new Promise<void>((resolve, reject) => {
+        const onReady = () => {
+          cleanup();
+          resolve();
+        };
+        const onErr = () => {
+          cleanup();
+          reject(new Error('Deck reload failed during loop restart'));
+        };
+        const timer = window.setTimeout(() => {
+          cleanup();
+          if (deck.el.readyState >= 2) resolve();
+          else reject(new Error('Deck reload timeout during loop restart'));
+        }, 4000);
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          deck.el.removeEventListener('canplay', onReady);
+          deck.el.removeEventListener('error', onErr);
+        };
+        deck.el.addEventListener('canplay', onReady, { once: true });
+        deck.el.addEventListener('error', onErr, { once: true });
+        deck.el.load();
+      });
+    }
+
     try {
       deck.el.currentTime = 0;
+      await new Promise<void>((resolve) => {
+        const done = () => resolve();
+        deck.el.addEventListener('seeked', done, { once: true });
+        window.setTimeout(done, 250);
+      });
     } catch {
       // Ignore if unseekable
     }

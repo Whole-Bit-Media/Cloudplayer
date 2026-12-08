@@ -54,7 +54,19 @@ export interface PublicProfileDoc {
   nowPlayingArtwork: string;
   nowPlayingMatchKey: string;
   furnitureItems: string[]; // encoded "kind:x:z:rot:color"
+  /** Max items another FAZE user can send in a single batch (default 5, user-configurable 1-50). */
+  incomingShareLimit?: number;
   lastSeenMs?: number;
+}
+
+export const DEFAULT_INCOMING_SHARE_LIMIT = 5;
+
+export function getProfileShareLimit(profile: PublicProfileDoc | null | undefined): number {
+  const raw = profile?.incomingShareLimit;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(1, Math.min(50, Math.floor(raw)));
+  }
+  return DEFAULT_INCOMING_SHARE_LIMIT;
 }
 
 /** A FAZE user is treated as online & stream-ready when their status is not 'gone' and heartbeat is within 3 minutes. */

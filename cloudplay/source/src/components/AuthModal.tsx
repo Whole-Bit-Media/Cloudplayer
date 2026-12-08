@@ -1,0 +1,357 @@
+import { useState } from 'react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  LogIn,
+  LogOut,
+  ShieldAlert,
+  UserCheck,
+  Users,
+  X,
+} from 'lucide-react';
+import type { User as FirebaseUser } from 'firebase/auth';
+import {
+  FirebaseAuthDiagnostic,
+  HOSTED_STUDIO_URL,
+  isEmbeddedIframe,
+  isTauriDesktopHost,
+} from '../social/firebase';
+import { StoredAccountProfile } from '../social/accountVault';
+import { openExternalUrl } from '../utils/tauriWindow';
+
+interface AuthModalProps {
+  open: boolean;
+  onClose: () => void;
+  user: FirebaseUser | null;
+  myFazeHandle: string;
+  authError: FirebaseAuthDiagnostic | null;
+  savedAccounts: StoredAccountProfile[];
+  activeAccount: StoredAccountProfile | null;
+  onSignInGoogle: (loginHint?: string) => Promise<void>;
+  onSignInRedirect: (loginHint?: string) => Promise<void>;
+  onSignOut: () => Promise<void>;
+  onCreateLocalAccount: (username: string) => void;
+  onSwitchAccount: (account: StoredAccountProfile) => void;
+  onRemoveAccount: (accountId: string) => void;
+  onClearAuthError: () => void;
+}
+
+export function AuthModal({
+  open,
+  onClose,
+  user,
+  myFazeHandle,
+  authError,
+  savedAccounts,
+  activeAccount,
+  onSignInGoogle,
+  onSignInRedirect,
+  onSignOut,
+  onCreateLocalAccount,
+  onSwitchAccount,
+  onRemoveAccount,
+  onClearAuthError,
+}: AuthModalProps) {
+  const [localHandle, setLocalHandle] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [copiedHost, setCopiedHost] = useState(false);
+
+  if (!open) return null;
+
+  const isTauri = isTauriDesktopHost();
+  const inIframe = isEmbeddedIframe();
+  const currentHost =
+    typeof window !== 'undefined' ? window.location.hostname || window.location.origin : '';
+
+  const handleGooglePopup = async () => {
+    setBusy(true);
+    try {
+      await onSignInGoogle();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGoogleRedirect = async () => {
+    setBusy(true);
+    try {
+      await onSignInRedirect();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyHost = () => {
+    const hostToCopy = authError?.currentHost || currentHost;
+    if (!hostToCopy) return;
+    void navigator.clipboard?.writeText(hostToCopy).then(() => {
+      setCopiedHost(true);
+      window.setTimeout(() => setCopiedHost(false), 1800);
+    });
+  };
+
+  const handleCreateLocal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!localHandle.trim()) return;
+    onCreateLocalAccount(localHandle.trim());
+    setLocalHandle('');
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-lg rounded-2xl bg-[#111318] border border-white/15 shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-white/[0.08] bg-[#14171E] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Users className="w-4 h-4 text-[#E08E45]" />
+            <div>
+              <h2 className="text-sm font-display font-semibold text-[#F3F4F6]">
+                Sign In &amp; FAZE Accounts
+              </h2>
+              <p className="text-[11px] text-[#9CA3AF]">
+                {user
+                  ? `Signed into Cloud as @${myFazeHandle || user.displayName || 'Listener'}`
+                  : activeAccount
+                    ? `Using local FAZE profile @${activeAccount.fazeHandle}`
+                    : 'Sign in with Google for live online streaming or create an instant @FAZE profile'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.06]"
+            aria-label="Close sign in dialog"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+          {/* Active Cloud Session Card */}
+          {user ? (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <UserCheck className="w-5 h-5 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-semibold text-[#F3F4F6] truncate">
+                    {user.displayName || user.email || 'Signed-in User'}
+                  </div>
+                  <div className="text-[11px] text-emerald-300 font-mono truncate">
+                    @{myFazeHandle} · Online &amp; Cloud Synced
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void onSignOut();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-3">
+              <div className="font-semibold text-[#F3F4F6]">
+                1. Cloud Google Account (Live Jams, Proxy Vine &amp; Online Streaming)
+              </div>
+              <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
+                {isTauri
+                  ? 'Windows WebView2 blocks Google OAuth popups inside tauri.localhost. Open FAZER Web Studio in Chrome/Edge for 1-click Google sign-in, or use an instant @FAZE profile below.'
+                  : inIframe
+                    ? 'Running inside an embedded preview frame — if the Google popup is blocked, open the app directly in a full browser tab.'
+                    : 'Sign in with Google to go online, alert other FAZE users, and sync public playlists to the Proxy Vine.'}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!isTauri ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleGooglePopup()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
+                    >
+                      <LogIn className="w-3.5 h-3.5" />
+                      <span>{busy ? 'Opening Google…' : 'Sign In with Google'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleGoogleRedirect()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#E5E7EB] hover:text-white disabled:opacity-50"
+                    >
+                      <span>Redirect Sign-In</span>
+                    </button>
+                    {inIframe && (
+                      <a
+                        href={window.location.href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-[#E08E45]/45 text-[#E08E45] hover:bg-[#E08E45]/15"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open in Full Tab</span>
+                      </a>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void openExternalUrl(HOSTED_STUDIO_URL)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open in Chrome / Edge for Google Sign-In</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleGooglePopup()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#D1D5DB] hover:text-white"
+                    >
+                      <span>Try In-App Popup</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Live Error Diagnostic Card */}
+          {authError && !user && (
+            <div className="rounded-xl bg-[#261614] border border-red-500/40 p-3.5 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 text-red-200 font-semibold">
+                  <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{authError.title}</span>
+                  <span className="font-mono text-[10px] text-red-300/80">({authError.code})</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearAuthError}
+                  className="text-red-300/70 hover:text-white"
+                  aria-label="Dismiss auth error"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-red-100/85 leading-relaxed">{authError.detail}</p>
+              <p className="text-[11px] text-amber-200/90 leading-relaxed">{authError.actionHint}</p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {authError.currentHost && (
+                  <button
+                    type="button"
+                    onClick={handleCopyHost}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/35 border border-white/15 text-[11px] font-mono text-[#F3F4F6] hover:border-white/30"
+                  >
+                    {copiedHost ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3 text-[#9CA3AF]" />
+                    )}
+                    <span>{copiedHost ? 'Copied!' : authError.currentHost}</span>
+                  </button>
+                )}
+                {authError.consoleUrl && (
+                  <a
+                    href={authError.consoleUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-500/20 border border-red-400/40 text-[11px] text-red-100 hover:bg-red-500/30"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open Firebase Auth Settings</span>
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Option 2: Instant Local @FAZE Profile */}
+          <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-3">
+            <div className="font-semibold text-[#F3F4F6]">
+              2. Instant @FAZE Profile (Works Everywhere — Desktop MSI &amp; Offline)
+            </div>
+            <form onSubmit={handleCreateLocal} className="flex items-center gap-2">
+              <div className="flex-1 flex items-center rounded-lg bg-[#0B0C0E] border border-white/15 focus-within:border-[#E08E45] px-2.5 py-1.5">
+                <span className="font-mono text-[#E08E45] mr-1">@</span>
+                <input
+                  type="text"
+                  value={localHandle}
+                  onChange={(e) => setLocalHandle(e.target.value)}
+                  placeholder="Enter your FAZE username…"
+                  className="flex-1 bg-transparent text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={!localHandle.trim()}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1E2430] border border-[#E08E45]/60 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-40 whitespace-nowrap"
+              >
+                Use @FAZE Profile
+              </button>
+            </form>
+
+            {savedAccounts.length > 0 && (
+              <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                <div className="text-[11px] text-[#9CA3AF]">Saved Profiles on This Device</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {savedAccounts.map((acc) => {
+                    const isCurrent = activeAccount?.id === acc.id;
+                    return (
+                      <div
+                        key={acc.id}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+                          isCurrent
+                            ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#F3F4F6]'
+                            : 'bg-[#0B0C0E] border-white/10 text-[#9CA3AF]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSwitchAccount(acc);
+                            if (acc.kind === 'local') onClose();
+                          }}
+                          className="flex items-center gap-1 hover:text-white"
+                        >
+                          <span className="font-mono text-[#E08E45]">@{acc.fazeHandle}</span>
+                          <span className="text-[10px] text-[#6B7280]">
+                            ({acc.kind === 'google' ? 'Google' : 'Local'})
+                          </span>
+                        </button>
+                        {savedAccounts.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveAccount(acc.id)}
+                            className="text-[#6B7280] hover:text-red-400 ml-0.5"
+                            title="Remove saved profile"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -122,6 +122,7 @@ interface LibraryViewProps {
   onOpenImage: (track: Track) => void;
   onResolveImageUrl: (track: Track) => Promise<string | null>;
   onSendToFaze: (target: FazeShareTarget) => void;
+  onSendTracksToFaze?: (tracks: Track[]) => void;
   onAuditionTrack?: (track: Track) => void;
   auditionSeconds?: number;
   onNotify?: (message: string) => void;
@@ -133,6 +134,12 @@ interface LibraryViewProps {
   inActiveJam?: boolean;
   onSetRepeatMode?: (mode: RepeatMode) => void;
   onSetLoopCount?: (count: number) => void;
+  selectionLoopIds?: string[];
+  onLoopSelectionInfinitely?: (tracks: Track[]) => void;
+  onAddToLoopSelection?: (tracks: Track[]) => void;
+  onReleaseSelectionLoop?: () => void;
+  onAddTracksToPlaylist?: (playlistId: string, tracks: Track[]) => void;
+  onCreatePlaylistFromTracks?: (name: string, tracks: Track[]) => void;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -271,6 +278,7 @@ export function LibraryView({
   onOpenImage,
   onResolveImageUrl,
   onSendToFaze,
+  onSendTracksToFaze,
   onAuditionTrack,
   auditionSeconds = 12,
   onNotify,
@@ -282,6 +290,12 @@ export function LibraryView({
   inActiveJam = false,
   onSetRepeatMode,
   onSetLoopCount,
+  selectionLoopIds = [],
+  onLoopSelectionInfinitely,
+  onAddToLoopSelection,
+  onReleaseSelectionLoop,
+  onAddTracksToPlaylist,
+  onCreatePlaylistFromTracks,
 }: LibraryViewProps) {
   const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
   const [selectedPlaylistTabId, setSelectedPlaylistTabId] = useState<string>(
@@ -302,14 +316,91 @@ export function LibraryView({
   const [showItunesTip, setShowItunesTip] = useState(false);
   const [visibleCount, setVisibleCount] = useState(200);
 
+  // Shift Multi-Select + Marquee Drag Rectangle + Right-Click Selection Context Menu
+  const [shiftHeld, setShiftHeld] = useState(false);
+  const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [selectionBox, setSelectionBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [loopBox, setLoopBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [selectionContextMenu, setSelectionContextMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const [showAddPlaylistSubmenu, setShowAddPlaylistSubmenu] = useState(false);
+  const [creatingSelectionPlaylist, setCreatingSelectionPlaylist] = useState(false);
+  const [selectionPlaylistName, setSelectionPlaylistName] = useState('');
+
   const uploadTargetArtistRef = useRef<string | null>(null);
   const artistFileInputRef = useRef<HTMLInputElement | null>(null);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const selectionAnchorIdRef = useRef<string | null>(null);
+  const marqueeActiveRef = useRef(false);
+  const marqueeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const marqueeBaseIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (forcedSubtab) {
       setSubtab(forcedSubtab);
     }
   }, [forcedSubtab]);
+
+  // Track Shift key so Shift+Drag starts marquee selection instead of native row drag
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(true);
+      if (e.key === 'Escape') {
+        setSelectionContextMenu(null);
+        setShowAddPlaylistSubmenu(false);
+        setCreatingSelectionPlaylist(false);
+        setSelectedTrackIds([]);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(false);
+    };
+    const onBlur = () => {
+      setShiftHeld(false);
+      marqueeActiveRef.current = false;
+      setMarqueeRect(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  // Dismiss right-click menu on outside click
+  useEffect(() => {
+    if (!selectionContextMenu) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-selection-context-menu="true"]')) return;
+      setSelectionContextMenu(null);
+      setShowAddPlaylistSubmenu(false);
+      setCreatingSelectionPlaylist(false);
+    };
+    window.addEventListener('mousedown', onDocDown);
+    return () => window.removeEventListener('mousedown', onDocDown);
+  }, [selectionContextMenu]);
 
   // Keep selected playlist tab valid if a playlist is deleted or added
   useEffect(() => {
@@ -609,7 +700,6 @@ export function LibraryView({
 
   const subtabs: Array<{ id: LibrarySubtab; label: string; count?: number }> = [
     { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
-    { id: 'all', label: 'All', count: tracks.length },
     { id: 'artists', label: 'Artists', count: artistEntries.length },
     { id: 'albums', label: 'Albums', count: allAlbums.length },
     { id: 'music', label: 'Music', count: Math.max(0, tracks.length - videoCount - imageCount) },
@@ -618,6 +708,7 @@ export function LibraryView({
     { id: 'genre', label: 'Genre', count: genreEntries.length },
     { id: 'date', label: 'Date' },
     { id: 'untitled', label: 'Untitled / Various', count: untitledVariousCount },
+    { id: 'all', label: 'All', count: tracks.length },
     { id: 'notes', label: 'Notes', count: totalNotesCount },
   ];
 
@@ -628,6 +719,222 @@ export function LibraryView({
     () => tracks.filter((t) => !isImageTrack(t)),
     [tracks]
   );
+
+  // Ordered lookup of all selectable tracks currently visible across active view
+  const selectableTrackLookup = useMemo(() => {
+    const map = new Map<string, Track>();
+    for (const t of filteredTracks) map.set(t.id, t);
+    if (activeTabPlaylist) {
+      for (const t of activeTabPlaylist.tracks) map.set(t.id, t);
+    }
+    for (const t of playableCatalogTracks) map.set(t.id, t);
+    for (const t of catalogPool) {
+      if (!map.has(t.id)) map.set(t.id, t);
+    }
+    return map;
+  }, [filteredTracks, activeTabPlaylist, playableCatalogTracks, catalogPool]);
+
+  const selectedTrackIdSet = useMemo(() => new Set(selectedTrackIds), [selectedTrackIds]);
+  const selectionLoopIdSet = useMemo(() => new Set(selectionLoopIds), [selectionLoopIds]);
+
+  const selectedTracks = useMemo(() => {
+    const out: Track[] = [];
+    for (const id of selectedTrackIds) {
+      const t = selectableTrackLookup.get(id);
+      if (t) out.push(t);
+    }
+    return out;
+  }, [selectedTrackIds, selectableTrackLookup]);
+
+  // Compute bounding rectangle around a set of track IDs inside the scrollable container
+  const recomputeOverlayBoxes = useRef<() => void>(() => {});
+  recomputeOverlayBoxes.current = () => {
+    const container = listScrollRef.current;
+    if (!container) {
+      setSelectionBox(null);
+      setLoopBox(null);
+      return;
+    }
+    const containerRect = container.getBoundingClientRect();
+    const scrollTop = container.scrollTop;
+    const scrollLeft = container.scrollLeft;
+
+    const measureIds = (ids: Set<string>) => {
+      if (ids.size === 0) return null;
+      const nodes = container.querySelectorAll<HTMLElement>('[data-selectable-track-id]');
+      let minL = Infinity;
+      let minT = Infinity;
+      let maxR = -Infinity;
+      let maxB = -Infinity;
+      let found = 0;
+      nodes.forEach((node) => {
+        const tid = node.dataset.selectableTrackId;
+        if (!tid || !ids.has(tid)) return;
+        const r = node.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return;
+        const relL = r.left - containerRect.left + scrollLeft;
+        const relT = r.top - containerRect.top + scrollTop;
+        minL = Math.min(minL, relL);
+        minT = Math.min(minT, relT);
+        maxR = Math.max(maxR, relL + r.width);
+        maxB = Math.max(maxB, relT + r.height);
+        found += 1;
+      });
+      if (found === 0) return null;
+      return {
+        left: Math.max(2, minL),
+        top: Math.max(0, minT),
+        width: Math.max(20, maxR - minL),
+        height: Math.max(20, maxB - minT),
+      };
+    };
+
+    setSelectionBox(measureIds(selectedTrackIdSet));
+    setLoopBox(measureIds(selectionLoopIdSet));
+  };
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => recomputeOverlayBoxes.current());
+    const onResize = () => recomputeOverlayBoxes.current();
+    window.addEventListener('resize', onResize);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [selectedTrackIds, selectionLoopIds, subtab, activePlaylist?.id, selectedPlaylistTabId, visibleCount, filteredTracks.length]);
+
+  // Shift + Drag marquee rubber-band selection handler on the scrollable list stage
+  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !e.shiftKey) return;
+    const container = listScrollRef.current;
+    if (!container) return;
+    const rows = container.querySelectorAll<HTMLElement>('[data-selectable-track-id]');
+    if (rows.length === 0) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    marqueeStartRef.current = { x: startX, y: startY };
+    marqueeActiveRef.current = false;
+    marqueeBaseIdsRef.current = new Set(e.ctrlKey || e.metaKey ? selectedTrackIds : []);
+
+    const onMouseMove = (ev: MouseEvent) => {
+      if (!marqueeStartRef.current) return;
+      const dx = ev.clientX - marqueeStartRef.current.x;
+      const dy = ev.clientY - marqueeStartRef.current.y;
+      if (!marqueeActiveRef.current && Math.hypot(dx, dy) < 6) return;
+      if (!marqueeActiveRef.current) {
+        marqueeActiveRef.current = true;
+        setSelectionContextMenu(null);
+      }
+      ev.preventDefault();
+      const left = Math.min(marqueeStartRef.current.x, ev.clientX);
+      const top = Math.min(marqueeStartRef.current.y, ev.clientY);
+      const width = Math.abs(dx);
+      const height = Math.abs(dy);
+      setMarqueeRect({ left, top, width, height });
+
+      const right = left + width;
+      const bottom = top + height;
+      const nextIds = new Set<string>(marqueeBaseIdsRef.current);
+      const liveRows = container.querySelectorAll<HTMLElement>('[data-selectable-track-id]');
+      liveRows.forEach((row) => {
+        const tid = row.dataset.selectableTrackId;
+        if (!tid) return;
+        const r = row.getBoundingClientRect();
+        const intersects = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+        if (intersects) nextIds.add(tid);
+      });
+      setSelectedTrackIds(Array.from(nextIds));
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      marqueeStartRef.current = null;
+      if (marqueeActiveRef.current) {
+        window.setTimeout(() => {
+          marqueeActiveRef.current = false;
+        }, 40);
+      }
+      setMarqueeRect(null);
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+  };
+
+  // Handle Shift+Click multi-select OR normal Left-Click (which releases any active Selection Loop!)
+  const handleTrackRowClick = (
+    e: React.MouseEvent,
+    track: Track,
+    list: Track[],
+    onNormalPlay?: () => void
+  ) => {
+    if (marqueeActiveRef.current) return;
+
+    // Shift+Click range selection (or Ctrl/Meta toggle)
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      setSelectionContextMenu(null);
+      if (e.shiftKey && selectionAnchorIdRef.current) {
+        const anchorIdx = list.findIndex((t) => t.id === selectionAnchorIdRef.current);
+        const curIdx = list.findIndex((t) => t.id === track.id);
+        if (anchorIdx >= 0 && curIdx >= 0) {
+          const lo = Math.min(anchorIdx, curIdx);
+          const hi = Math.max(anchorIdx, curIdx);
+          const rangeIds = list.slice(lo, hi + 1).map((t) => t.id);
+          setSelectedTrackIds(Array.from(new Set(rangeIds)));
+          return;
+        }
+      }
+      selectionAnchorIdRef.current = track.id;
+      setSelectedTrackIds((prev) =>
+        prev.includes(track.id)
+          ? prev.filter((id) => id !== track.id)
+          : [...prev, track.id]
+      );
+      return;
+    }
+
+    // Normal left-click on a track: release active Selection Loop if one is active!
+    if (selectionLoopIds.length > 0) {
+      onReleaseSelectionLoop?.();
+      setSelectedTrackIds([]);
+      setSelectionContextMenu(null);
+      if (onNormalPlay) {
+        onNormalPlay();
+      }
+      return;
+    }
+
+    // Clear selection box on normal left-click and update anchor
+    selectionAnchorIdRef.current = track.id;
+    if (selectedTrackIds.length > 0) {
+      setSelectedTrackIds([]);
+      setSelectionContextMenu(null);
+    }
+    if (onNormalPlay) {
+      onNormalPlay();
+    }
+  };
+
+  const handleTrackRowContextMenu = (e: React.MouseEvent, track: Track) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selectedTrackIdSet.has(track.id)) {
+      selectionAnchorIdRef.current = track.id;
+      setSelectedTrackIds([track.id]);
+    }
+    const menuW = 260;
+    const menuH = 310;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    setShowAddPlaylistSubmenu(false);
+    setCreatingSelectionPlaylist(false);
+    setSelectionPlaylistName('');
+    setSelectionContextMenu({ x, y });
+  };
 
   const handleTrackDragStart = (
     e: React.DragEvent,
@@ -1110,8 +1417,106 @@ export function LibraryView({
         </div>
       )}
 
+      {/* Active Selection / Loop Status Strip */}
+      {(selectionLoopIds.length > 0 || selectedTrackIds.length > 0) && (
+        <div className="px-7 py-1.5 border-b border-white/[0.06] bg-[#10141C] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+          <div className="flex flex-wrap items-center gap-3">
+            {selectionLoopIds.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 text-emerald-300 font-medium">
+                <Repeat className="w-3.5 h-3.5 text-emerald-400" />
+                <span>
+                  Looping {selectionLoopIds.length} selected {selectionLoopIds.length === 1 ? 'track' : 'tracks'} infinitely (∞) — left-click any track to release
+                </span>
+              </span>
+            )}
+            {selectedTrackIds.length > 0 && (
+              <span className="text-[#E08E45] font-medium">
+                {selectedTrackIds.length} {selectedTrackIds.length === 1 ? 'track' : 'tracks'} selected — right-click selection for Loop, Send, or Playlist actions
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {selectedTrackIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedTrackIds([])}
+                className="text-[#9CA3AF] hover:text-white"
+              >
+                Clear selection
+              </button>
+            )}
+            {selectionLoopIds.length > 0 && onReleaseSelectionLoop && (
+              <button
+                type="button"
+                onClick={() => {
+                  onReleaseSelectionLoop();
+                  setSelectedTrackIds([]);
+                }}
+                className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/25"
+              >
+                Release Loop
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area: Artist Page / Album Page / Artist Grid / Album Grid / Playlists Grid / Notes / Track Table */}
-      <div className="flex-1 min-h-0 overflow-y-auto" onScroll={handleScroll}>
+      <div
+        ref={listScrollRef}
+        className={`relative flex-1 min-h-0 overflow-y-auto ${shiftHeld ? 'select-none cursor-crosshair' : ''}`}
+        onScroll={(e) => {
+          handleScroll(e);
+          recomputeOverlayBoxes.current();
+        }}
+        onMouseDown={handleStageMouseDown}
+      >
+        {/* Persistent Bounding Rectangle Around Active Infinite Selection Loop */}
+        {loopBox && (
+          <div
+            className="pointer-events-none absolute z-20 rounded-lg border-2 border-emerald-400/85 bg-emerald-500/[0.04] shadow-[0_0_20px_rgba(52,211,153,0.18)] transition-all duration-100"
+            style={{
+              left: `${loopBox.left}px`,
+              top: `${loopBox.top}px`,
+              width: `${loopBox.width}px`,
+              height: `${loopBox.height}px`,
+            }}
+          >
+            <div className="absolute -top-5 right-2 px-2 py-0.5 rounded bg-emerald-500 text-[#0B0C0E] text-[10px] font-mono font-bold tracking-tight shadow">
+              LOOP ∞ ({selectionLoopIds.length}) · Left-click track to release
+            </div>
+          </div>
+        )}
+
+        {/* Persistent Bounding Rectangle Around Current Shift-Selected Tracks */}
+        {selectionBox && (
+          <div
+            className="pointer-events-none absolute z-20 rounded-lg border-2 border-[#E08E45] bg-[#E08E45]/[0.05] shadow-[0_0_18px_rgba(224,142,69,0.2)] transition-all duration-75"
+            style={{
+              left: `${selectionBox.left}px`,
+              top: `${selectionBox.top}px`,
+              width: `${selectionBox.width}px`,
+              height: `${selectionBox.height}px`,
+            }}
+          >
+            <div className="absolute -top-5 left-2 px-2 py-0.5 rounded bg-[#E08E45] text-[#0B0C0E] text-[10px] font-mono font-bold tracking-tight shadow">
+              {selectedTrackIds.length} SELECTED · Right-click for actions
+            </div>
+          </div>
+        )}
+
+        {/* Live Shift+Drag Marquee Rubber-Band Rectangle */}
+        {marqueeRect && (
+          <div
+            className="fixed z-50 pointer-events-none rounded border-2 border-[#E08E45] bg-[#E08E45]/15 shadow-[0_0_20px_rgba(224,142,69,0.3)]"
+            style={{
+              left: `${marqueeRect.left}px`,
+              top: `${marqueeRect.top}px`,
+              width: `${marqueeRect.width}px`,
+              height: `${marqueeRect.height}px`,
+            }}
+          />
+        )}
         {/* Artist & Album Detail Header + All Albums Grid when visiting an Artist */}
         {selectedArtist && (
           <div className="px-7 py-6 border-b border-white/[0.07] bg-[#0D0F13] space-y-6">
@@ -1964,23 +2369,46 @@ export function LibraryView({
                     <div className="divide-y divide-white/[0.04]">
                       {activeTabPlaylist.tracks.map((track, idx) => {
                         const isCurrent = currentTrack?.id === track.id;
+                        const isSelected = selectedTrackIdSet.has(track.id);
+                        const isInLoop = selectionLoopIdSet.has(track.id);
                         const origin = getTrackOriginLabel(track);
+                        const playFromTab = () => onPlayTrack(track, activeTabPlaylist.tracks);
                         return (
                           <div
                             key={`${activeTabPlaylist.id}-${track.id}-${idx}`}
-                            draggable
-                            onDragStart={(e) => handleTrackDragStart(e, track, 'playlist')}
+                            data-selectable-track-id={track.id}
+                            draggable={!shiftHeld}
+                            onDragStart={(e) => {
+                              if (shiftHeld) {
+                                e.preventDefault();
+                                return;
+                              }
+                              handleTrackDragStart(e, track, 'playlist');
+                            }}
                             onDragEnd={handleTrackDragEnd}
-                            onDoubleClick={() => onPlayTrack(track, activeTabPlaylist.tracks)}
-                            className={`px-5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
-                              isCurrent ? 'bg-[#E08E45]/[0.1]' : 'hover:bg-white/[0.03]'
+                            onClick={(e) =>
+                              handleTrackRowClick(e, track, activeTabPlaylist.tracks, playFromTab)
+                            }
+                            onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
+                            onDoubleClick={playFromTab}
+                            className={`px-5 py-2.5 flex items-center justify-between gap-3 transition-colors select-none cursor-pointer ${
+                              isSelected
+                                ? 'bg-[#E08E45]/[0.16]'
+                                : isInLoop
+                                  ? 'bg-emerald-500/[0.09]'
+                                  : isCurrent
+                                    ? 'bg-[#E08E45]/[0.1]'
+                                    : 'hover:bg-white/[0.03]'
                             }`}
                           >
                             <div className="flex items-center gap-3 min-w-0">
                               <GripVertical className="w-3.5 h-3.5 text-[#4B5563] cursor-grab shrink-0" />
                               <button
                                 type="button"
-                                onClick={() => onPlayTrack(track, activeTabPlaylist.tracks)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleTrackRowClick(e, track, activeTabPlaylist.tracks, playFromTab);
+                                }}
                                 className="w-6 h-6 rounded flex items-center justify-center text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/10 shrink-0"
                                 aria-label={`Play ${track.title}`}
                               >
@@ -2048,25 +2476,46 @@ export function LibraryView({
                     const inActiveTab = Boolean(
                       activeTabPlaylist?.tracks.some((t) => t.id === track.id)
                     );
+                    const isSelected = selectedTrackIdSet.has(track.id);
+                    const isInLoop = selectionLoopIdSet.has(track.id);
                     const origin = getTrackOriginLabel(track);
+                    const playFromGrey = () => onPlayTrack(track, playableCatalogTracks);
                     return (
                       <div
                         key={`grey-${track.id}-${idx}`}
-                        draggable
-                        onDragStart={(e) => handleTrackDragStart(e, track, 'library')}
+                        data-selectable-track-id={track.id}
+                        draggable={!shiftHeld}
+                        onDragStart={(e) => {
+                          if (shiftHeld) {
+                            e.preventDefault();
+                            return;
+                          }
+                          handleTrackDragStart(e, track, 'library');
+                        }}
                         onDragEnd={handleTrackDragEnd}
-                        onDoubleClick={() => onPlayTrack(track, playableCatalogTracks)}
-                        className={`px-4 py-2 flex items-center justify-between gap-3 transition-opacity ${
-                          inActiveTab
-                            ? 'opacity-35 hover:opacity-70'
-                            : 'opacity-50 hover:opacity-95'
+                        onClick={(e) =>
+                          handleTrackRowClick(e, track, playableCatalogTracks, playFromGrey)
+                        }
+                        onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
+                        onDoubleClick={playFromGrey}
+                        className={`px-4 py-2 flex items-center justify-between gap-3 transition-all select-none cursor-pointer ${
+                          isSelected
+                            ? 'opacity-100 bg-[#E08E45]/[0.16]'
+                            : isInLoop
+                              ? 'opacity-100 bg-emerald-500/[0.1]'
+                              : inActiveTab
+                                ? 'opacity-35 hover:opacity-70'
+                                : 'opacity-50 hover:opacity-95'
                         }`}
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <GripVertical className="w-3.5 h-3.5 text-[#4B5563] cursor-grab shrink-0" />
                           <button
                             type="button"
-                            onClick={() => onPlayTrack(track, playableCatalogTracks)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleTrackRowClick(e, track, playableCatalogTracks, playFromGrey);
+                            }}
                             className="w-6 h-6 rounded flex items-center justify-center text-[#6B7280] hover:text-[#F3F4F6] shrink-0"
                             aria-label={`Play ${track.title}`}
                           >
@@ -2424,6 +2873,8 @@ export function LibraryView({
             <tbody className="divide-y divide-white/[0.04] text-sm">
               {visibleTracks.map((track, idx) => {
                 const isCurrent = currentTrack?.id === track.id;
+                const isSelected = selectedTrackIdSet.has(track.id);
+                const isInLoop = selectionLoopIdSet.has(track.id);
                 const fav = isFavorite(track.id);
                 const video = isVideoTrack(track);
                 const image = isImageTrack(track);
@@ -2436,25 +2887,53 @@ export function LibraryView({
                 return (
                   <tr
                     key={`${track.id}-${idx}`}
-                    draggable={!image}
+                    data-selectable-track-id={image ? undefined : track.id}
+                    draggable={!image && !shiftHeld}
                     onDragStart={(e) => {
+                      if (shiftHeld) {
+                        e.preventDefault();
+                        return;
+                      }
                       if (!image) handleTrackDragStart(e, track, 'library');
                     }}
                     onDragEnd={handleTrackDragEnd}
+                    onClick={(e) => {
+                      if (image) return;
+                      // Let action buttons / links handle their own clicks without overriding
+                      if ((e.target as HTMLElement | null)?.closest('button, a')) return;
+                      handleTrackRowClick(e, track, filteredTracks, openOrPlay);
+                    }}
+                    onContextMenu={(e) => {
+                      if (!image) handleTrackRowContextMenu(e, track);
+                    }}
                     onDoubleClick={openOrPlay}
-                    className={`group transition-colors ${
-                      !image ? 'cursor-grab active:cursor-grabbing' : ''
-                    } ${isCurrent ? 'bg-[#E08E45]/[0.09]' : 'hover:bg-white/[0.03]'}`}
+                    className={`group transition-colors select-none ${
+                      !image ? (shiftHeld ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing') : ''
+                    } ${
+                      isSelected
+                        ? 'bg-[#E08E45]/[0.16]'
+                        : isInLoop
+                          ? 'bg-emerald-500/[0.09]'
+                          : isCurrent
+                            ? 'bg-[#E08E45]/[0.09]'
+                            : 'hover:bg-white/[0.03]'
+                    }`}
                   >
                     <td className="py-2.5 pl-5 pr-2 font-mono text-xs tabular-nums text-[#6B7280]">
                       <div className="flex items-center gap-1">
                         {!image ? (
                           <span
-                            draggable
-                            onDragStart={(e) => handleTrackDragStart(e, track, 'library')}
+                            draggable={!shiftHeld}
+                            onDragStart={(e) => {
+                              if (shiftHeld) {
+                                e.preventDefault();
+                                return;
+                              }
+                              handleTrackDragStart(e, track, 'library');
+                            }}
                             onDragEnd={handleTrackDragEnd}
                             className="p-0.5 text-[#4B5563] group-hover:text-[#9CA3AF] cursor-grab"
-                            title="Drag anywhere in window to add to queue & mix similar songs"
+                            title="Drag anywhere in window to mix similar songs · Hold Shift + Click/Drag to multi-select"
                           >
                             <GripVertical className="w-3.5 h-3.5" />
                           </span>
@@ -2463,7 +2942,14 @@ export function LibraryView({
                         )}
                         <button
                           type="button"
-                          onClick={openOrPlay}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (image) {
+                              openOrPlay();
+                            } else {
+                              handleTrackRowClick(e, track, filteredTracks, openOrPlay);
+                            }
+                          }}
                           className="w-7 h-7 rounded flex items-center justify-center hover:bg-white/10 transition-colors"
                           aria-label={image ? `View ${track.title}` : `Play ${track.title}`}
                         >
@@ -2483,8 +2969,12 @@ export function LibraryView({
 
                     <td className="py-2.5 px-3 max-w-[300px]">
                       <div
-                        draggable={!image}
+                        draggable={!image && !shiftHeld}
                         onDragStart={(e) => {
+                          if (shiftHeld) {
+                            e.preventDefault();
+                            return;
+                          }
                           if (!image) handleTrackDragStart(e, track, 'library');
                         }}
                         onDragEnd={handleTrackDragEnd}
@@ -2510,7 +3000,14 @@ export function LibraryView({
                         <div
                           role="button"
                           tabIndex={0}
-                          onClick={openOrPlay}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (image) {
+                              openOrPlay();
+                            } else {
+                              handleTrackRowClick(e, track, filteredTracks, openOrPlay);
+                            }
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
@@ -2518,7 +3015,7 @@ export function LibraryView({
                             }
                           }}
                           className="text-left min-w-0 flex-1 cursor-pointer"
-                          title={!image ? 'Click to play · Drag anywhere in window to mix similar songs' : `View ${track.title}`}
+                          title={!image ? 'Left-click to play (or release loop) · Shift+Click/Drag to multi-select · Right-click for actions' : `View ${track.title}`}
                         >
                           <div
                             className={`text-sm font-medium truncate ${
@@ -2710,6 +3207,191 @@ export function LibraryView({
           </div>
         )}
       </div>
+
+      {/* Right-Click Multi-Selection Context Menu */}
+      {selectionContextMenu && selectedTracks.length > 0 && (
+        <div
+          data-selection-context-menu="true"
+          style={{ left: `${selectionContextMenu.x}px`, top: `${selectionContextMenu.y}px` }}
+          className="fixed z-50 w-64 rounded-xl bg-[#141822] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between text-[11px]">
+            <span className="font-mono font-semibold text-[#E08E45]">
+              {selectedTracks.length} {selectedTracks.length === 1 ? 'track' : 'tracks'} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectionContextMenu(null);
+                setSelectedTrackIds([]);
+              }}
+              className="text-[#6B7280] hover:text-white"
+            >
+              Clear
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onLoopSelectionInfinitely?.(selectedTracks);
+              setSelectionContextMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-200 transition-colors"
+          >
+            <Repeat className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>Loop selection infinitely (∞)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onAddToLoopSelection?.(selectedTracks);
+              setSelectionContextMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-200 transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>Add to loop selection</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (onSendTracksToFaze) {
+                onSendTracksToFaze(selectedTracks);
+              } else if (selectedTracks[0]) {
+                const t = selectedTracks[0];
+                onSendToFaze({
+                  itemType: isImageTrack(t) ? 'image' : isVideoTrack(t) ? 'video' : 'track',
+                  title: t.title,
+                  artist: t.artist,
+                  album: t.album,
+                  sourceName: t.sourceName,
+                  sourceUrl: t.sourceUrl || t.streamHint,
+                  artworkUrl: t.artworkUrl,
+                  youtubeVideoId: t.youtubeVideoId,
+                  youtubePlaylistId: t.youtubePlaylistId,
+                  matchKey: t.matchKey,
+                  requiresLiveStream: t.sourceId === 'local',
+                  localTrackId: t.sourceId === 'local' ? t.id : '',
+                });
+              }
+              setSelectionContextMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-[#E08E45]/15 hover:text-[#F3F4F6] transition-colors"
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Send className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span>Send to user…</span>
+            </span>
+            <span className="text-[10px] font-mono text-[#9CA3AF]">default 5 max</span>
+          </button>
+
+          <div className="my-1 border-t border-white/[0.06]" />
+
+          {/* Add to existing playlist */}
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowAddPlaylistSubmenu((v) => !v);
+                setCreatingSelectionPlaylist(false);
+              }}
+              className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-white/[0.06] transition-colors"
+            >
+              <span className="inline-flex items-center gap-2.5">
+                <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span>Add to playlist</span>
+              </span>
+              <span className="text-[10px] text-[#6B7280]">{showAddPlaylistSubmenu ? '▾' : '▸'}</span>
+            </button>
+            {showAddPlaylistSubmenu && (
+              <div className="bg-[#0D1017] border-y border-white/[0.06] max-h-36 overflow-y-auto py-1">
+                {allPlaylists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => {
+                      if (onAddTracksToPlaylist) {
+                        onAddTracksToPlaylist(pl.id, selectedTracks);
+                      } else {
+                        for (const t of selectedTracks) {
+                          onAddTrackToPlaylist(pl.id, t, { triggerAi: false });
+                        }
+                      }
+                      setSelectionContextMenu(null);
+                      setShowAddPlaylistSubmenu(false);
+                    }}
+                    className="w-full px-4 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-white/[0.07] text-[#D1D5DB] hover:text-white"
+                  >
+                    <span className="truncate">{pl.name}</span>
+                    <span className="font-mono text-[10px] text-[#6B7280]">{pl.tracks.length}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Create playlist from selection */}
+          {!creatingSelectionPlaylist ? (
+            <button
+              type="button"
+              onClick={() => {
+                setCreatingSelectionPlaylist(true);
+                setShowAddPlaylistSubmenu(false);
+              }}
+              className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+            >
+              <ListMusic className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span>Create playlist</span>
+            </button>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (onCreatePlaylistFromTracks) {
+                  onCreatePlaylistFromTracks(selectionPlaylistName.trim(), selectedTracks);
+                } else {
+                  const created = onCreatePlaylistTab(selectionPlaylistName.trim());
+                  for (const t of selectedTracks) {
+                    onAddTrackToPlaylist(created.id, t, { triggerAi: false });
+                  }
+                }
+                setSelectionPlaylistName('');
+                setCreatingSelectionPlaylist(false);
+                setSelectionContextMenu(null);
+              }}
+              className="px-3 py-2 space-y-1.5 bg-[#0D1017] border-t border-white/[0.06]"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={selectionPlaylistName}
+                onChange={(e) => setSelectionPlaylistName(e.target.value)}
+                placeholder="Playlist name (optional)…"
+                className="w-full rounded bg-[#141822] border border-white/15 px-2.5 py-1 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
+              />
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCreatingSelectionPlaylist(false)}
+                  className="px-2 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] text-[11px] font-semibold hover:bg-[#EB9F59]"
+                >
+                  Create ({selectedTracks.length})
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
     </div>
   );
 }

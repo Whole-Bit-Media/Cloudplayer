@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Disc3,
   Film,
   Image as ImageIcon,
@@ -13,19 +14,27 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_INCOMING_SHARE_LIMIT,
   FazeShareTarget,
+  getProfileShareLimit,
   isProfileOnline,
   normalizeFazeHandle,
   PublicProfileDoc,
 } from '../social/types';
 
 interface SendToFazeModalProps {
-  target: FazeShareTarget | null;
+  targets: FazeShareTarget[];
   myUid: string | null;
   myHandle: string;
   publicProfiles: PublicProfileDoc[];
-  onSend: (recipientHandle: string, recipientUid: string, note: string) => Promise<void>;
-  onSignInRequest: () => Promise<void>;
+  onSend: (
+    recipientHandle: string,
+    recipientUid: string,
+    note: string,
+    itemsToSend: FazeShareTarget[],
+    recipientLimit: number
+  ) => Promise<void>;
+  onSignInRequest: () => void;
   onClose: () => void;
 }
 
@@ -64,7 +73,7 @@ function ItemTypeIcon({ type }: { type: FazeShareTarget['itemType'] }) {
 }
 
 export function SendToFazeModal({
-  target,
+  targets,
   myUid,
   myHandle,
   publicProfiles,
@@ -95,13 +104,21 @@ export function SendToFazeModal({
       .slice(0, 8);
   }, [publicProfiles, myUid, normalizedInput]);
 
-  if (!target) return null;
+  if (!targets || targets.length === 0) return null;
+
+  const primaryTarget = targets[0];
+  const isBatch = targets.length > 1;
 
   const matchedRecipient = publicProfiles.find(
     (p) => normalizeFazeHandle(p.fazeHandle || p.displayName) === normalizedInput
   );
   const recipientIsOnline = isProfileOnline(matchedRecipient);
-  const isLocalLiveItem = Boolean(target.requiresLiveStream);
+  const recipientLimit = matchedRecipient
+    ? getProfileShareLimit(matchedRecipient)
+    : DEFAULT_INCOMING_SHARE_LIMIT;
+  const effectiveTargets = targets.slice(0, recipientLimit);
+  const trimmedCount = Math.max(0, targets.length - effectiveTargets.length);
+  const hasLocalLiveItems = effectiveTargets.some((t) => Boolean(t.requiresLiveStream));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,7 +129,13 @@ export function SendToFazeModal({
     setErrorMsg(null);
     setSending(true);
     try {
-      await onSend(normalizedInput, matchedRecipient?.uid ?? '', note.trim());
+      await onSend(
+        normalizedInput,
+        matchedRecipient?.uid ?? '',
+        note.trim(),
+        effectiveTargets,
+        recipientLimit
+      );
       setHandleInput('');
       setNote('');
       onClose();
@@ -136,7 +159,9 @@ export function SendToFazeModal({
           <div className="flex items-center gap-2">
             <Send className="w-4 h-4 text-[#E08E45]" />
             <h2 className="text-sm font-display font-semibold text-[#F3F4F6]">
-              Send to FAZE User
+              {isBatch
+                ? `Send ${targets.length} Selected Items to FAZE User`
+                : 'Send to FAZE User'}
             </h2>
           </div>
           <button
@@ -150,41 +175,85 @@ export function SendToFazeModal({
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-5 space-y-4">
-          {/* Item Preview */}
-          <div className="flex items-center gap-3 p-3 rounded-lg bg-[#0B0C0E] border border-white/[0.07]">
-            <div className="w-11 h-11 rounded-md bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
-              {target.artworkUrl ? (
-                <img
-                  src={target.artworkUrl}
-                  alt={target.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <ItemTypeIcon type={target.itemType} />
-              )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45]">
-                {itemTypeLabel(target.itemType)}
-                {target.sourceName ? ` · ${target.sourceName}` : ''}
-                {isLocalLiveItem ? ' · Live Peer Stream' : ''}
+          {/* Item(s) Preview */}
+          {isBatch ? (
+            <div className="rounded-lg bg-[#0B0C0E] border border-white/[0.07] p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-mono uppercase tracking-wider text-[#E08E45]">
+                  Batch Drop · {targets.length} selected
+                </span>
+                <span className="font-mono text-[#9CA3AF]">
+                  Recipient limit: {recipientLimit} max
+                </span>
               </div>
-              <div className="text-sm font-medium text-[#F3F4F6] truncate">{target.title}</div>
-              {(target.artist || target.album) && (
-                <div className="text-xs text-[#9CA3AF] truncate">
-                  {[target.artist, target.album].filter(Boolean).join(' · ')}
+              <div className="max-h-28 overflow-y-auto divide-y divide-white/[0.05] text-xs">
+                {targets.map((t, i) => {
+                  const excluded = i >= recipientLimit;
+                  return (
+                    <div
+                      key={`${t.title}-${i}`}
+                      className={`py-1 flex items-center justify-between gap-2 ${
+                        excluded ? 'opacity-40 line-through' : ''
+                      }`}
+                    >
+                      <span className="truncate text-[#F3F4F6]">
+                        {i + 1}. {t.title}
+                      </span>
+                      <span className="text-[10px] text-[#6B7280] truncate max-w-[110px]">
+                        {t.artist || t.sourceName || ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              {trimmedCount > 0 && (
+                <div className="flex items-start gap-1.5 rounded bg-amber-500/10 border border-amber-400/35 px-2.5 py-1.5 text-[11px] text-amber-200">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    {matchedRecipient
+                      ? `@${normalizedInput} set their receive limit to ${recipientLimit} items per send`
+                      : `Default send limit is ${DEFAULT_INCOMING_SHARE_LIMIT} items (other user can adjust their own limit)`}
+                    . First {effectiveTargets.length} will be sent ({trimmedCount} skipped).
+                  </span>
                 </div>
               )}
             </div>
-          </div>
+          ) : (
+            <div className="flex items-center gap-3 p-3 rounded-lg bg-[#0B0C0E] border border-white/[0.07]">
+              <div className="w-11 h-11 rounded-md bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
+                {primaryTarget.artworkUrl ? (
+                  <img
+                    src={primaryTarget.artworkUrl}
+                    alt={primaryTarget.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <ItemTypeIcon type={primaryTarget.itemType} />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45]">
+                  {itemTypeLabel(primaryTarget.itemType)}
+                  {primaryTarget.sourceName ? ` · ${primaryTarget.sourceName}` : ''}
+                  {hasLocalLiveItems ? ' · Live Peer Stream' : ''}
+                </div>
+                <div className="text-sm font-medium text-[#F3F4F6] truncate">{primaryTarget.title}</div>
+                {(primaryTarget.artist || primaryTarget.album) && (
+                  <div className="text-xs text-[#9CA3AF] truncate">
+                    {[primaryTarget.artist, primaryTarget.album].filter(Boolean).join(' · ')}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {!myUid && (
             <div className="rounded-lg bg-[#1A1410] border border-[#E08E45]/35 p-3 text-xs text-[#F5CFA0] flex items-center justify-between gap-3">
               <span>Sign in with Google to alert another FAZE user &amp; stream live when both online.</span>
               <button
                 type="button"
-                onClick={() => void onSignInRequest()}
+                onClick={onSignInRequest}
                 className="px-2.5 py-1.5 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold whitespace-nowrap shrink-0"
               >
                 Sign In
@@ -210,8 +279,8 @@ export function SendToFazeModal({
             </div>
             <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
               <span>
-                Your FAZE handle:{' '}
-                <span className="font-mono text-[#D1D5DB]">@{myHandle || 'sign-in-to-claim'}</span>
+                Your handle:{' '}
+                <span className="font-mono text-[#D1D5DB]">@{myHandle || 'sign-in'}</span>
               </span>
               {normalizedInput && (
                 <span
@@ -222,12 +291,12 @@ export function SendToFazeModal({
                   {recipientIsOnline ? (
                     <>
                       <Wifi className="w-3 h-3" />
-                      <span>Online now</span>
+                      <span>Online · max {recipientLimit}</span>
                     </>
                   ) : (
                     <>
                       <WifiOff className="w-3 h-3" />
-                      <span>Offline (queues alert)</span>
+                      <span>Offline · max {recipientLimit}</span>
                     </>
                   )}
                 </span>
@@ -249,35 +318,37 @@ export function SendToFazeModal({
               }`}
             />
             <span>
-              {isLocalLiveItem ? (
+              {hasLocalLiveItems ? (
                 recipientIsOnline ? (
                   <>
                     <strong className="text-emerald-300">Both online!</strong> Sending alerts{' '}
-                    <span className="font-mono">@{normalizedInput}</span> right now that you&apos;re online and ready to stream this local file directly.
+                    <span className="font-mono">@{normalizedInput}</span> right now that you&apos;re online and ready to stream your local data directly.
                   </>
                 ) : (
                   <>
-                    This is a <strong className="text-[#F3F4F6]">local device file</strong> — both users must be online to stream it. We&apos;ll notify{' '}
+                    Includes <strong className="text-[#F3F4F6]">local device files</strong> — both users must be online to stream them. We&apos;ll notify{' '}
                     <span className="font-mono">@{normalizedInput || 'them'}</span> and alert both of you the moment you&apos;re online together.
                   </>
                 )
               ) : (
                 <>
                   Sends an instant real-time notification to{' '}
-                  <span className="font-mono">@{normalizedInput || 'recipient'}</span> and shows your live online status.
+                  <span className="font-mono">@{normalizedInput || 'recipient'}</span> (limit:{' '}
+                  {recipientLimit} {recipientLimit === 1 ? 'track' : 'tracks'} per send).
                 </>
               )}
             </span>
           </div>
 
-          {/* Quick-pick known FAZE users with Live Online Dots */}
+          {/* Quick-pick known FAZE users with Live Online Dots + Limit */}
           {matchingProfiles.length > 0 && (
             <div className="space-y-1.5">
-              <div className="text-[11px] text-[#9CA3AF]">FAZE Users (Live Presence)</div>
+              <div className="text-[11px] text-[#9CA3AF]">FAZE Users (Live Presence &amp; Limit)</div>
               <div className="flex flex-wrap gap-1.5">
                 {matchingProfiles.map((p) => {
                   const h = normalizeFazeHandle(p.fazeHandle || p.displayName);
                   const online = isProfileOnline(p);
+                  const lim = getProfileShareLimit(p);
                   return (
                     <button
                       key={p.uid}
@@ -296,7 +367,7 @@ export function SendToFazeModal({
                         title={online ? 'Online & ready to stream' : 'Offline'}
                       />
                       <span className="font-mono text-[#E08E45]">@{h}</span>
-                      <span className="text-[#9CA3AF]">({p.displayName})</span>
+                      <span className="text-[10px] font-mono text-[#6B7280]">max {lim}</span>
                     </button>
                   );
                 })}
@@ -314,7 +385,7 @@ export function SendToFazeModal({
               maxLength={240}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="Check out this cut / album / image…"
+              placeholder="Check out these tracks…"
               className="w-full rounded-lg bg-[#0B0C0E] border border-white/15 px-3 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45] resize-none"
             />
           </div>
@@ -342,9 +413,11 @@ export function SendToFazeModal({
               <span>
                 {sending
                   ? 'Sending…'
-                  : isLocalLiveItem && !recipientIsOnline
-                    ? `Notify @${normalizedInput || 'user'} When Online`
-                    : `Alert & Send to @${normalizedInput || 'user'}`}
+                  : isBatch
+                    ? `Send ${effectiveTargets.length} to @${normalizedInput || 'user'}`
+                    : hasLocalLiveItems && !recipientIsOnline
+                      ? `Notify @${normalizedInput || 'user'} When Online`
+                      : `Alert & Send to @${normalizedInput || 'user'}`}
               </span>
             </button>
           </div>

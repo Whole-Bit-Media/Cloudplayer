@@ -1,8 +1,12 @@
 import { initializeApp, getApps } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserSessionPersistence,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
+  inMemoryPersistence,
+  setPersistence,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -26,6 +30,15 @@ export function isTauriDesktopHost(): boolean {
     window.location.hostname === 'tauri.localhost' ||
     '__TAURI_INTERNALS__' in window
   );
+}
+
+export function isEmbeddedIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
 }
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
@@ -223,16 +236,38 @@ function buildGoogleProvider(loginHint?: string): GoogleAuthProvider {
   return provider;
 }
 
+async function ensureAuthPersistence(): Promise<void> {
+  try {
+    await setPersistence(auth, browserLocalPersistence);
+  } catch {
+    try {
+      await setPersistence(auth, browserSessionPersistence);
+    } catch {
+      try {
+        await setPersistence(auth, inMemoryPersistence);
+      } catch {
+        // Ignore if persistence cannot be mutated
+      }
+    }
+  }
+}
+
 export async function signInWithGoogle(loginHint?: string): Promise<UserCredential> {
+  await ensureAuthPersistence();
   return signInWithPopup(auth, buildGoogleProvider(loginHint));
 }
 
 export async function signInWithGoogleRedirect(loginHint?: string): Promise<void> {
+  await ensureAuthPersistence();
   await signInWithRedirect(auth, buildGoogleProvider(loginHint));
 }
 
 export async function resolveGoogleRedirectSignIn(): Promise<UserCredential | null> {
-  return getRedirectResult(auth);
+  try {
+    return await getRedirectResult(auth);
+  } catch {
+    return null;
+  }
 }
 
 export async function signOutUser() {

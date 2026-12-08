@@ -140,6 +140,7 @@ export class YouTubeDeckController {
   private seekGraceUntil = 0;
   private crossfadeSeconds = 6;
   private crossfadeEnabled = true;
+  private suppressCrossfade = false;
   private singleLoop = false;
   private loopAll = true;
 
@@ -250,8 +251,11 @@ export class YouTubeDeckController {
     } else if (state === 0) {
       this.playing = false;
       this.loading = false;
+      const alreadyAdvanced = this.crossfadeTriggered;
       this.crossfadeTriggered = false;
-      this.onEndedCb?.();
+      if (!alreadyAdvanced) {
+        this.onEndedCb?.();
+      }
     }
     this.notify();
   }
@@ -424,6 +428,10 @@ export class YouTubeDeckController {
     this.crossfadeSeconds = Math.max(1, Math.min(15, seconds));
   }
 
+  setSuppressCrossfade(suppress: boolean): void {
+    this.suppressCrossfade = suppress;
+  }
+
   setLoopMode(mode: 'off' | 'all' | 'one', loopCount = 0): void {
     this.singleLoop = mode === 'one';
     this.loopAll = mode === 'all' && loopCount === 0;
@@ -440,6 +448,8 @@ export class YouTubeDeckController {
     if (!this.active || !this.player || !this.playerReady) return;
     this.cancelFade();
     this.crossfadeTriggered = false;
+    this.skipCrossfadeForCurrent = false;
+    this.seekGraceUntil = performance.now() + 1800;
     this.currentTime = 0;
     this.playing = true;
     this.loading = false;
@@ -449,6 +459,17 @@ export class YouTubeDeckController {
     else this.player.unMute();
     this.player.seekTo(0, true);
     this.player.playVideo();
+    // Safety nudge if YouTube IFrame ignores playVideo on the exact ENDED tick
+    window.setTimeout(() => {
+      try {
+        if (this.active && this.player && this.player.getPlayerState() === 0) {
+          this.player.seekTo(0, true);
+          this.player.playVideo();
+        }
+      } catch {
+        // Ignore
+      }
+    }, 220);
     this.startPolling();
     this.notify();
   }
@@ -523,16 +544,18 @@ export class YouTubeDeckController {
 
         this.inspectForCommercials();
 
-        // End-of-track crossfade trigger into next upcoming track (skipped in Loop One or right after seek)
+        // End-of-track crossfade trigger into next upcoming track (skipped in Loop One, single-video loop, or right after seek)
         const withinSeekGrace = performance.now() < this.seekGraceUntil;
         if (
           !this.commercialDetected &&
           !this.singleLoop &&
+          !this.suppressCrossfade &&
           !this.skipCrossfadeForCurrent &&
           !withinSeekGrace &&
           this.crossfadeEnabled &&
           !this.crossfadeTriggered &&
           this.playing &&
+          cur > 0.5 &&
           dur > this.crossfadeSeconds * 2 &&
           dur - cur <= this.crossfadeSeconds
         ) {

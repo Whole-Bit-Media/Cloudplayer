@@ -35,13 +35,14 @@ export class CloudPlayer {
   private noticeListeners = new Set<(notice: PlayerNotice) => void>();
   private noticeSeq = 0;
   private jamLoopLocked = false;
+  private autoAdvanceInFlight = false;
 
   constructor(
     readonly audio: IAudioEngine,
     readonly history: HistoryStore
   ) {
     this.audio.on('crossfadeTrigger', () => {
-      if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
+      if (this.shouldTriggerAutoCrossfade()) {
         void this.next(true, true);
       }
     });
@@ -59,7 +60,7 @@ export class CloudPlayer {
         }
       },
       onCrossfadeTrigger: () => {
-        if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
+        if (this.shouldTriggerAutoCrossfade()) {
           void this.next(true, true);
         }
       },
@@ -257,14 +258,77 @@ export class CloudPlayer {
     this.notify();
   }
 
+  private shouldTriggerAutoCrossfade(): boolean {
+    if (this.autoAdvanceInFlight) return false;
+    if (!this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) return false;
+    const cur = this.queue.getSnapshot().current;
+    const peek = this.queue.peekNextAutoTrack(this.getActivePool(), this.jamLoopLocked);
+    if (!peek) return false;
+    // Never cut off early for single-track repeat or video tracks — let them play to natural end
+    if (cur && peek.id === cur.id) return false;
+    const isVideo =
+      peek.mediaKind === 'video' || Boolean(peek.youtubeVideoId || peek.youtubePlaylistId);
+    if (isVideo) return false;
+    return true;
+  }
+
   private syncDeckLoopState(): void {
     const effectiveMode: RepeatMode = this.jamLoopLocked ? 'off' : this.queue.getRepeatMode();
     const loopCount = this.queue.getLoopCount();
-    this.audio.setSuppressCrossfade(effectiveMode === 'one');
+    const cur = this.queue.getSnapshot().current;
+    const peek = this.queue.peekNextAutoTrack(this.getActivePool(), this.jamLoopLocked);
+    const isSameTrackNext = Boolean(cur && peek && cur.id === peek.id);
+    const suppressCrossfade = effectiveMode === 'one' || isSameTrackNext;
+    this.audio.setSuppressCrossfade(suppressCrossfade);
+    this.youtube.setSuppressCrossfade(suppressCrossfade);
     this.youtube.setLoopMode(effectiveMode, loopCount);
   }
 
+  async setSelectionLoop(tracks: Track[]): Promise<number> {
+    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    if (playable.length === 0) return 0;
+    const first = this.queue.setSelectionLoop(playable);
+    this.syncDeckLoopState();
+    this.notify();
+    if (first) {
+      await this.playWithFallback(first, false, 0);
+    }
+    return this.queue.getSelectionLoopIds().length;
+  }
+
+  async addToSelectionLoop(tracks: Track[]): Promise<{ addedCount: number; totalCount: number }> {
+    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    if (playable.length === 0) {
+      return { addedCount: 0, totalCount: this.queue.getSelectionLoopIds().length };
+    }
+    const res = this.queue.addToSelectionLoop(playable);
+    this.syncDeckLoopState();
+    this.notify();
+    if (res.startedTrack) {
+      await this.playWithFallback(res.startedTrack, false, 0);
+    }
+    return { addedCount: res.addedCount, totalCount: res.totalCount };
+  }
+
+  clearSelectionLoop(releaseRepeatMode = true): boolean {
+    const hadSelection = this.queue.clearSelectionLoop();
+    if (!hadSelection) return false;
+    if (releaseRepeatMode) {
+      this.queue.setRepeatMode('off', this.getActivePool());
+    }
+    this.syncDeckLoopState();
+    this.notify();
+    return true;
+  }
+
+  hasSelectionLoop(): boolean {
+    return this.queue.hasSelectionLoop();
+  }
+
   setRepeatMode(mode: RepeatMode): void {
+    if (mode === 'off') {
+      this.queue.clearSelectionLoop();
+    }
     this.queue.setRepeatMode(mode, this.getActivePool());
     this.syncDeckLoopState();
     this.notify();
@@ -338,8 +402,8 @@ export class CloudPlayer {
   }
 
   async playTrack(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
-    this.syncDeckLoopState();
     this.queue.playNow(track, this.getActivePool());
+    this.syncDeckLoopState();
     this.notify();
     await this.playWithFallback(track, options?.crossfade, options?.startAt);
   }
@@ -362,50 +426,63 @@ export class CloudPlayer {
   async playTrackList(tracks: Track[], startIndex = 0): Promise<void> {
     const playable = tracks.filter((t) => t.mediaKind !== 'image');
     if (playable.length === 0) return;
-    this.syncDeckLoopState();
     this.queue.setManualQueue(playable);
     this.queue.setMode('playlist', playable);
     const target = playable[Math.max(0, Math.min(startIndex, playable.length - 1))];
     this.queue.playNow(target, playable);
+    this.syncDeckLoopState();
     this.notify();
     await this.playWithFallback(target, false);
   }
 
   async next(useCrossfade?: boolean, isAutoAdvance = false): Promise<void> {
-    const prevCurrentId = this.queue.getSnapshot().current?.id;
-    const nextTrack = this.queue.advance(this.getActivePool(), {
-      isAutoAdvance,
-      suppressLoop: this.jamLoopLocked,
-    });
-    this.notify();
-    if (!nextTrack) return;
+    if (isAutoAdvance && this.autoAdvanceInFlight) {
+      return;
+    }
+    if (isAutoAdvance) {
+      this.autoAdvanceInFlight = true;
+    }
+    try {
+      const prevCurrentId = this.queue.getSnapshot().current?.id;
+      const nextTrack = this.queue.advance(this.getActivePool(), {
+        isAutoAdvance,
+        suppressLoop: this.jamLoopLocked,
+      });
+      this.syncDeckLoopState();
+      this.notify();
+      if (!nextTrack) return;
 
-    const isSingleRepeat = isAutoAdvance && nextTrack.id === prevCurrentId;
-    if (isSingleRepeat) {
-      if (this.youtube.getSnapshot().active && (nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId)) {
-        this.youtube.restartCurrent();
-        this.notify();
-        return;
-      }
-      if (!nextTrack.youtubeVideoId && !nextTrack.youtubePlaylistId) {
-        try {
-          await this.audio.restartCurrent();
+      const isSingleRepeat = isAutoAdvance && nextTrack.id === prevCurrentId;
+      if (isSingleRepeat) {
+        if (this.youtube.getSnapshot().active && (nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId)) {
+          this.youtube.restartCurrent();
           this.notify();
           return;
-        } catch {
-          // Fall back to full source reload below if deck was unloaded
+        }
+        if (!nextTrack.youtubeVideoId && !nextTrack.youtubePlaylistId) {
+          try {
+            await this.audio.restartCurrent();
+            this.notify();
+            return;
+          } catch {
+            // Fall back to full source reload below if deck was unloaded
+          }
         }
       }
-    }
 
-    const nextIsVideo =
-      nextTrack.mediaKind === 'video' ||
-      Boolean(nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId);
-    await this.playWithFallback(
-      nextTrack,
-      isSingleRepeat || nextIsVideo ? false : (useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled),
-      0
-    );
+      const nextIsVideo =
+        nextTrack.mediaKind === 'video' ||
+        Boolean(nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId);
+      await this.playWithFallback(
+        nextTrack,
+        isSingleRepeat || nextIsVideo ? false : (useCrossfade ?? this.audio.getSnapshot().crossfadeEnabled),
+        0
+      );
+    } finally {
+      if (isAutoAdvance) {
+        this.autoAdvanceInFlight = false;
+      }
+    }
   }
 
   async prev(): Promise<void> {

@@ -37,19 +37,44 @@ export function EqualizerView({
 
   useEffect(() => {
     let active = true;
+    let paused = document.hidden;
     let raf = 0;
     const loop = () => {
-      if (!active) return;
-      if (!document.hidden) {
+      if (!active || paused || document.hidden) return;
+      try {
         const res = audio.getAnalysis(freqBufRef.current, waveBufRef.current);
         setMeter({ rms: res.rms, peak: res.peak });
+      } catch {
+        // Ignore transient AudioContext suspension during window switches
       }
       raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
+    const pause = () => {
+      paused = true;
+      cancelAnimationFrame(raf);
+    };
+    const resume = () => {
+      if (!active || document.hidden) return;
+      paused = false;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(loop);
+    };
+    const onVisibility = () => {
+      if (document.hidden) pause();
+      else resume();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('blur', pause);
+    window.addEventListener('focus', resume);
+    if (!paused) {
+      raf = requestAnimationFrame(loop);
+    }
     return () => {
       active = false;
       cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('blur', pause);
+      window.removeEventListener('focus', resume);
     };
   }, [audio]);
 

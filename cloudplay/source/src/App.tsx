@@ -20,6 +20,7 @@ import {
   Layers,
   ListMusic,
   ListPlus,
+  LogIn,
   MoreHorizontal,
   Pause,
   Play,
@@ -36,6 +37,7 @@ import {
   StickyNote,
   Tv2,
   Upload,
+  UserCheck,
   Volume2,
   VolumeX,
   X,
@@ -43,6 +45,7 @@ import {
 import { WebAudioEngine } from './audio/engine';
 import { AudioStateSnapshot, EQ_PRESETS, EqPresetName } from './audio/types';
 import { YouTubeDeckSnapshot } from './audio/youtubeDeck';
+import { AuthModal } from './components/AuthModal';
 import { BrandEmblem } from './components/BrandEmblem';
 import { DesktopRepoView } from './components/DesktopRepoView';
 import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
@@ -129,6 +132,7 @@ import {
   encodeFurnitureItem,
   FazeShareDoc,
   FazeShareTarget,
+  getProfileShareLimit,
   isProfileOnline,
   JamMessageDoc,
   JamQueueItemDoc,
@@ -304,6 +308,7 @@ export default function App() {
     loadLocalSocialSettings()
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<FirebaseAuthDiagnostic | null>(null);
@@ -322,8 +327,9 @@ export default function App() {
   const [vinePlaylists, setVinePlaylists] = useState<VinePlaylistDoc[]>([]);
   const [fazeInbox, setFazeInbox] = useState<FazeShareDoc[]>([]);
   const [fazeSent, setFazeSent] = useState<FazeShareDoc[]>(() => loadLocalFazeShares());
-  const [fazeShareTarget, setFazeShareTarget] = useState<FazeShareTarget | null>(null);
+  const [fazeShareTargets, setFazeShareTargets] = useState<FazeShareTarget[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const lastHeartbeatAtRef = useRef<number>(0);
   const [activeTransfers, setActiveTransfers] = useState<Record<string, ActiveTransferState>>({});
   const [streamedBlobUrls, setStreamedBlobUrls] = useState<Record<string, string>>({});
   const [liveAlertBanner, setLiveAlertBanner] = useState<{
@@ -603,6 +609,11 @@ export default function App() {
     return '';
   }, [myProfile?.fazeHandle, user]);
 
+  const myIncomingShareLimit = useMemo(
+    () => getProfileShareLimit(myProfile),
+    [myProfile]
+  );
+
   // Live Firestore subscription for FAZE Direct Drops (Inbox + Sent)
   useEffect(() => {
     if (!user) {
@@ -629,13 +640,17 @@ export default function App() {
   }, [user, myFazeHandle]);
 
   // Keep live online presence heartbeat fresh so other FAZE users know when you're online & ready to stream
+  // Throttled to max once every 20s on window focus so rapid Alt+Tab never hammers Firestore or UI state
   useEffect(() => {
     if (!user) return;
+    lastHeartbeatAtRef.current = Date.now();
     void heartbeatPresence(user.uid, 'here');
     const tick = () => {
-      if (document.visibilityState === 'visible') {
-        void heartbeatPresence(user.uid, 'here');
-      }
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastHeartbeatAtRef.current < 20_000) return;
+      lastHeartbeatAtRef.current = now;
+      void heartbeatPresence(user.uid, 'here');
     };
     const intervalId = window.setInterval(tick, 50_000);
     window.addEventListener('focus', tick);
@@ -1035,11 +1050,13 @@ export default function App() {
       try {
         const cred = await signInWithGoogle(loginHint);
         setAuthError(null);
+        setAuthModalOpen(false);
         showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
       } catch (err) {
         const diag = describeFirebaseAuthError(err);
         setAuthError(diag);
-        showNotice(`${diag.title} (${diag.code}) — see Jams tab for fix`, 'warning');
+        setAuthModalOpen(true);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
       }
     },
     [showNotice]
@@ -1053,10 +1070,30 @@ export default function App() {
       } catch (err) {
         const diag = describeFirebaseAuthError(err);
         setAuthError(diag);
+        setAuthModalOpen(true);
         showNotice(`${diag.title} (${diag.code})`, 'warning');
       }
     },
     [showNotice]
+  );
+
+  const handleUpdateIncomingShareLimit = useCallback(
+    (limit: number) => {
+      const clean = Math.max(1, Math.min(50, Math.floor(Number.isFinite(limit) ? limit : 5)));
+      if (!user) {
+        setAuthModalOpen(true);
+        showNotice('Sign in with Google to save your incoming FAZE share limit.', 'warning');
+        return;
+      }
+      void updatePublicProfile(user.uid, { incomingShareLimit: clean })
+        .then(() => {
+          showNotice(`Incoming FAZE share limit set to ${clean} ${clean === 1 ? 'track' : 'tracks'} per send`);
+        })
+        .catch(() => {
+          showNotice('Could not save share limit right now — check your connection.', 'warning');
+        });
+    },
+    [user, showNotice]
   );
 
   const handleSignOut = useCallback(async () => {
@@ -1205,7 +1242,7 @@ export default function App() {
   }, [imageCatalog, activeImageIndex, handleOpenImage]);
 
   // Direct FAZE User Sharing & Live Streaming handlers
-  const handleSendTrackToFaze = useCallback((track: Track) => {
+  const trackToFazeTarget = useCallback((track: Track): FazeShareTarget => {
     const isImg =
       track.mediaKind === 'image' ||
       /^(JPG|JPEG|PNG|WEBP|GIF|BMP|SVG|AVIF|ICO|TIF|TIFF|HEIC|HEIF|IMAGE)$/i.test(track.format ?? '');
@@ -1217,7 +1254,7 @@ export default function App() {
           track.format ?? ''
         ));
     const isLocalFile = track.sourceId === 'local';
-    setFazeShareTarget({
+    return {
       itemType: isImg ? 'image' : isVid ? 'video' : 'track',
       title: track.title,
       artist: track.artist,
@@ -1230,37 +1267,120 @@ export default function App() {
       matchKey: track.matchKey,
       requiresLiveStream: isLocalFile,
       localTrackId: isLocalFile ? track.id : '',
-    });
+    };
   }, []);
 
+  const handleSendTrackToFaze = useCallback(
+    (track: Track) => {
+      setFazeShareTargets([trackToFazeTarget(track)]);
+    },
+    [trackToFazeTarget]
+  );
+
+  const handleSendTracksToFaze = useCallback(
+    (tracks: Track[]) => {
+      if (tracks.length === 0) return;
+      setFazeShareTargets(tracks.map(trackToFazeTarget));
+    },
+    [trackToFazeTarget]
+  );
+
   const handleConfirmSendFazeShare = useCallback(
-    async (recipientHandle: string, recipientUid: string, note: string) => {
-      if (!fazeShareTarget) return;
+    async (
+      recipientHandle: string,
+      recipientUid: string,
+      note: string,
+      itemsToSend: FazeShareTarget[],
+      recipientLimit: number
+    ) => {
+      const batch = itemsToSend.slice(0, Math.max(1, recipientLimit));
+      if (batch.length === 0) return;
       if (!user) {
+        setAuthModalOpen(true);
         throw new Error('Sign in with Google first to alert and stream to another FAZE user.');
       }
-      await sendFazeShare({
-        senderUid: user.uid,
-        senderName: myProfile?.displayName || user.displayName || 'Listener',
-        senderHandle: myFazeHandle || 'listener',
-        recipientHandle,
-        recipientUid,
-        target: fazeShareTarget,
-        note,
-      });
+      for (const item of batch) {
+        await sendFazeShare({
+          senderUid: user.uid,
+          senderName: myProfile?.displayName || user.displayName || 'Listener',
+          senderHandle: myFazeHandle || 'listener',
+          recipientHandle,
+          recipientUid,
+          target: item,
+          note,
+        });
+      }
       const recipientOnline = isPeerProfileOnline(recipientUid, recipientHandle);
-      if (fazeShareTarget.requiresLiveStream) {
-        showNotice(
-          recipientOnline
-            ? `Alerted @${recipientHandle} (online now) — open FAZE Alerts to stream "${fazeShareTarget.title}" live!`
-            : `Notification queued for @${recipientHandle} — both of you will be alerted when online together to stream.`
-        );
+      const anyLive = batch.some((b) => b.requiresLiveStream);
+      if (batch.length === 1) {
+        const single = batch[0];
+        if (single.requiresLiveStream) {
+          showNotice(
+            recipientOnline
+              ? `Alerted @${recipientHandle} (online now) — open FAZE Alerts to stream "${single.title}" live!`
+              : `Notification queued for @${recipientHandle} — both of you will be alerted when online together to stream.`
+          );
+        } else {
+          showNotice(`Alerted & sent "${single.title}" to @${recipientHandle}`);
+        }
       } else {
-        showNotice(`Alerted & sent "${fazeShareTarget.title}" to @${recipientHandle}`);
+        showNotice(
+          anyLive
+            ? recipientOnline
+              ? `Alerted & sent ${batch.length} tracks to @${recipientHandle} (online now) — open FAZE Alerts to stream local files!`
+              : `Queued ${batch.length} tracks for @${recipientHandle} — both will be alerted when online together.`
+            : `Alerted & sent ${batch.length} tracks to @${recipientHandle}`
+        );
       }
     },
-    [fazeShareTarget, user, myProfile?.displayName, myFazeHandle, isPeerProfileOnline, showNotice]
+    [user, myProfile?.displayName, myFazeHandle, isPeerProfileOnline, showNotice]
   );
+
+  // Shift Multi-Select Loop & Batch Playlist handlers
+  const handleLoopSelectionInfinitely = useCallback(
+    (tracks: Track[]) => {
+      if (inActiveJam) {
+        showNotice('Loop controls are disabled while inside a live Jam.', 'warning');
+        return;
+      }
+      const playable = tracks.filter((t) => t.mediaKind !== 'image');
+      if (playable.length === 0) return;
+      void player.setSelectionLoop(playable);
+      setQueueSnap(player.getQueueSnapshot());
+      saveSettings({ repeatMode: 'all', loopCount: 0 });
+      showNotice(
+        `Looping ${playable.length} selected ${playable.length === 1 ? 'track' : 'tracks'} infinitely (∞) — left-click any track to release`
+      );
+    },
+    [inActiveJam, player, showNotice]
+  );
+
+  const handleAddToLoopSelection = useCallback(
+    (tracks: Track[]) => {
+      if (inActiveJam) {
+        showNotice('Loop controls are disabled while inside a live Jam.', 'warning');
+        return;
+      }
+      const playable = tracks.filter((t) => t.mediaKind !== 'image');
+      if (playable.length === 0) return;
+      void player.addToSelectionLoop(playable).then(({ totalCount }) => {
+        setQueueSnap(player.getQueueSnapshot());
+        saveSettings({ repeatMode: 'all', loopCount: 0 });
+        showNotice(
+          `Added to loop selection (${totalCount} ${totalCount === 1 ? 'track' : 'tracks'} looping ∞) — left-click any track to release`
+        );
+      });
+    },
+    [inActiveJam, player, showNotice]
+  );
+
+  const handleReleaseSelectionLoop = useCallback(() => {
+    if (!player.hasSelectionLoop()) return;
+    player.clearSelectionLoop(true);
+    setQueueSnap(player.getQueueSnapshot());
+    saveSettings({ repeatMode: 'off' });
+    showNotice('Released selection loop');
+  }, [player, showNotice]);
 
   const handleRequestLiveStream = useCallback(
     (share: FazeShareDoc) => {
@@ -2342,6 +2462,54 @@ export default function App() {
     [playlists, activeQueuePlaylistId, syncPublicPlaylistToVine, player]
   );
 
+  const handleAddTracksToPlaylist = useCallback(
+    (playlistId: string, tracks: Track[]) => {
+      if (tracks.length === 0) return;
+      let addedCount = 0;
+      for (const track of tracks) {
+        if (playlists.addTrack(playlistId, track)) {
+          addedCount += 1;
+          if (activeQueuePlaylistId === playlistId && track.mediaKind !== 'image') {
+            player.queueToEnd(track);
+          }
+        }
+      }
+      const updatedList = playlists.list();
+      setSavedPlaylists(updatedList);
+      setQueueSnap(player.getQueueSnapshot());
+      const updatedPl = updatedList.find((p) => p.id === playlistId);
+      if (updatedPl) {
+        syncPublicPlaylistToVine(updatedPl);
+        showNotice(
+          addedCount > 0
+            ? `Added ${addedCount} ${addedCount === 1 ? 'track' : 'tracks'} to "${updatedPl.name}"`
+            : `All selected tracks are already in "${updatedPl.name}"`
+        );
+        if (
+          updatedPl.tracks.length >= 2 &&
+          updatedPl.vibeNote?.trackCount !== updatedPl.tracks.length
+        ) {
+          void refreshPlaylistVibeNote(updatedPl.id);
+        }
+      }
+    },
+    [playlists, activeQueuePlaylistId, player, syncPublicPlaylistToVine, showNotice, refreshPlaylistVibeNote]
+  );
+
+  const handleCreatePlaylistFromTracks = useCallback(
+    (name: string, tracks: Track[]) => {
+      const created = playlists.create(name, tracks);
+      setSavedPlaylists(playlists.list());
+      showNotice(
+        `Created playlist "${created.name}" (${created.tracks.length} ${created.tracks.length === 1 ? 'track' : 'tracks'})`
+      );
+      if (created.tracks.length >= 2) {
+        void refreshPlaylistVibeNote(created.id);
+      }
+    },
+    [playlists, showNotice, refreshPlaylistVibeNote]
+  );
+
   const handleSaveQueueAsPlaylist = useCallback(() => {
     const snap = player.getQueueSnapshot();
     const seen = new Set<string>();
@@ -2649,8 +2817,38 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Live Alerts Bell + Chameleon Toggle + Settings + Download Repo / Add Music */}
+        {/* Zone 3: Sign In / Account + Live Alerts Bell + Chameleon Toggle + Settings + Download Repo / Add Music */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setAuthModalOpen(true)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              user
+                ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/20'
+                : 'bg-[#171A21] border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45]/15'
+            }`}
+            title={
+              user
+                ? `Signed in as @${myFazeHandle || 'Online'} — manage account`
+                : 'Sign in with Google or choose an instant @FAZE profile'
+            }
+          >
+            {user ? (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-mono text-[11px] max-w-[110px] truncate">
+                  @{myFazeHandle || 'Online'}
+                </span>
+              </>
+            ) : (
+              <>
+                <LogIn className="w-3.5 h-3.5 shrink-0" />
+                <span>{activeAccount ? `@${activeAccount.fazeHandle} · Sign In` : 'Sign In'}</span>
+              </>
+            )}
+          </button>
+
           {(() => {
             const unreadInboxCount = fazeInbox.filter((i) => !i.acknowledged).length;
             const streamActionCount = fazeSent.filter(
@@ -3349,7 +3547,14 @@ export default function App() {
               onAddFilesClick={() => void handlePickFiles()}
               onOpenImage={handleOpenImage}
               onResolveImageUrl={handleResolveImageUrl}
-              onSendToFaze={setFazeShareTarget}
+              onSendToFaze={(target) => setFazeShareTargets([target])}
+              onSendTracksToFaze={handleSendTracksToFaze}
+              selectionLoopIds={queueSnap.selectionLoopIds}
+              onLoopSelectionInfinitely={handleLoopSelectionInfinitely}
+              onAddToLoopSelection={handleAddToLoopSelection}
+              onReleaseSelectionLoop={handleReleaseSelectionLoop}
+              onAddTracksToPlaylist={handleAddTracksToPlaylist}
+              onCreatePlaylistFromTracks={handleCreatePlaylistFromTracks}
               onAuditionTrack={handleAuditionTrack}
               auditionSeconds={socialSettings.auditionSeconds}
               onNotify={(msg) => showNotice(msg)}
@@ -3734,15 +3939,15 @@ export default function App() {
         onClose={() => setNoteEditorTarget(null)}
       />
 
-      {/* Direct Send to FAZE Username Modal */}
+      {/* Direct Send to FAZE Username Modal (supports single & multi-track selection) */}
       <SendToFazeModal
-        target={fazeShareTarget}
+        targets={fazeShareTargets}
         myUid={user?.uid ?? null}
         myHandle={myFazeHandle}
         publicProfiles={publicProfiles}
         onSend={handleConfirmSendFazeShare}
-        onSignInRequest={handleSignIn}
-        onClose={() => setFazeShareTarget(null)}
+        onSignInRequest={() => setAuthModalOpen(true)}
+        onClose={() => setFazeShareTargets([])}
       />
 
       {/* Real-Time FAZE Drops & Both-Online Live Stream Notifications Drawer */}
@@ -3751,6 +3956,7 @@ export default function App() {
         onClose={() => setNotificationsOpen(false)}
         isSignedIn={Boolean(user)}
         myFazeHandle={myFazeHandle}
+        myIncomingShareLimit={myIncomingShareLimit}
         inbox={fazeInbox}
         sent={fazeSent}
         publicProfiles={publicProfiles}
@@ -3758,7 +3964,8 @@ export default function App() {
         streamedBlobUrls={streamedBlobUrls}
         desktopAlertPermission={desktopAlertPermission}
         onRequestDesktopAlerts={handleRequestDesktopAlerts}
-        onSignInRequest={() => void handleSignIn()}
+        onUpdateIncomingShareLimit={handleUpdateIncomingShareLimit}
+        onSignInRequest={() => setAuthModalOpen(true)}
         onOpenShare={handleOpenFazeShare}
         onRequestLiveStream={handleRequestLiveStream}
         onStartSenderStream={handleStartSenderStream}
@@ -3768,6 +3975,24 @@ export default function App() {
           transferControllersRef.current.delete(id);
           void deleteFazeShare(id).catch(() => {});
         }}
+      />
+
+      {/* Unified Sign-In & FAZE Accounts Modal */}
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        user={user}
+        myFazeHandle={myFazeHandle}
+        authError={authError}
+        savedAccounts={savedAccounts}
+        activeAccount={activeAccount}
+        onSignInGoogle={handleSignIn}
+        onSignInRedirect={handleSignInRedirect}
+        onSignOut={handleSignOut}
+        onCreateLocalAccount={handleCreateLocalAccount}
+        onSwitchAccount={handleSwitchAccount}
+        onRemoveAccount={handleRemoveAccount}
+        onClearAuthError={() => setAuthError(null)}
       />
 
       {/* Live Top-Right Floating Notification Banner (Incoming Drop / Peer Came Online / Stream Requested) */}
