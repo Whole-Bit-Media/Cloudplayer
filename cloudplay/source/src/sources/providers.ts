@@ -10,6 +10,7 @@ import {
 } from '../storage/localLibraryDb';
 import {
   MusicSourceProvider,
+  NativeLikeResult,
   SourceAuthState,
   SourceDescriptor,
   StreamResolution,
@@ -590,6 +591,7 @@ export class AudiusProvider implements MusicSourceProvider {
   private mapAudiusTrack(item: {
     id: string;
     title?: string;
+    permalink?: string;
     user?: { name?: string };
     genre?: string;
     duration?: number;
@@ -602,11 +604,14 @@ export class AudiusProvider implements MusicSourceProvider {
       title: item.title || 'Untitled',
       artist: item.user?.name || 'Audius Artist',
       album: item.genre ? `Audius · ${item.genre}` : 'Audius Cloud',
+      genre: item.genre || undefined,
       durationSec: typeof item.duration === 'number' ? item.duration : undefined,
       artworkUrl: item.artwork?.['480x480'] || item.artwork?.['150x150'],
       format: 'MP3 320',
       bitrateKbps: 320,
       streamHint: `${this.host}/v1/tracks/${encodeURIComponent(item.id)}/stream?app_name=CloudPlay`,
+      sourceOrigin: item.genre ? `Audius · ${item.genre}` : 'Audius Stream',
+      sourceUrl: item.permalink ? `https://audius.co${item.permalink}` : 'https://audius.co',
     };
   }
 
@@ -646,6 +651,16 @@ export class AudiusProvider implements MusicSourceProvider {
   async getStreamUrl(track: Track): Promise<StreamResolution> {
     if (!track.streamHint) throw new Error('Missing Audius stream endpoint');
     return { url: track.streamHint, revokeOnCleanup: false };
+  }
+
+  async setNativeLike(track: Track, liked: boolean): Promise<NativeLikeResult> {
+    return {
+      status: 'queued-auth',
+      message: liked
+        ? 'Saved in Favorites · Audius likes require signing in on audius.co'
+        : 'Removed from Favorites',
+      nativeUrl: track.sourceUrl || 'https://audius.co',
+    };
   }
 }
 
@@ -962,6 +977,46 @@ export class SubsonicProvider implements MusicSourceProvider {
     });
     return { url: `${this.config.serverUrl}/rest/stream.view?${params.toString()}` };
   }
+
+  async setNativeLike(track: Track, liked: boolean): Promise<NativeLikeResult> {
+    if (!this.config || !track.streamHint) {
+      return {
+        status: 'queued-auth',
+        message: liked ? 'Saved in Favorites · Reconnect Subsonic/Navidrome to star natively' : 'Removed from Favorites',
+      };
+    }
+    const endpoint = liked ? 'star.view' : 'unstar.view';
+    const params = new URLSearchParams({
+      u: this.config.username,
+      p: this.config.password,
+      v: '1.16.1',
+      c: 'CloudPlay',
+      f: 'json',
+      id: track.streamHint,
+    });
+    try {
+      const res = await fetch(`${this.config.serverUrl}/rest/${endpoint}?${params.toString()}`, {
+        signal: AbortSignal.timeout(6000),
+      });
+      if (res.ok) {
+        return {
+          status: 'synced',
+          message: liked
+            ? 'Saved in Favorites & starred natively on Navidrome/Subsonic'
+            : 'Removed from Favorites & unstarred on Navidrome/Subsonic',
+        };
+      }
+      return {
+        status: 'error',
+        message: `Saved in Favorites · Subsonic returned ${res.status}`,
+      };
+    } catch {
+      return {
+        status: 'error',
+        message: 'Saved in Favorites · Could not reach Subsonic server to sync star',
+      };
+    }
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -984,7 +1039,7 @@ export class JellyfinProvider implements MusicSourceProvider {
     ],
   };
 
-  private config: { serverUrl: string; apiKey: string } | null = null;
+  private config: { serverUrl: string; apiKey: string; userId?: string } | null = null;
   private tracks: Track[] = [];
 
   authState(): SourceAuthState {
@@ -1009,7 +1064,19 @@ export class JellyfinProvider implements MusicSourceProvider {
           RunTimeTicks?: number;
         }>;
       };
-      this.config = { serverUrl: base, apiKey: cfg.apiKey };
+      let userId: string | undefined;
+      try {
+        const uRes = await fetch(`${base}/Users?api_key=${encodeURIComponent(cfg.apiKey)}`, {
+          signal: AbortSignal.timeout(4000),
+        });
+        if (uRes.ok) {
+          const users = (await uRes.json()) as Array<{ Id?: string }>;
+          userId = users[0]?.Id;
+        }
+      } catch {
+        // Optional user lookup for native favorites sync
+      }
+      this.config = { serverUrl: base, apiKey: cfg.apiKey, userId };
       this.tracks = (data.Items ?? []).map((item) => ({
         id: `jellyfin:${item.Id}`,
         sourceId: this.descriptor.id,
@@ -1020,6 +1087,7 @@ export class JellyfinProvider implements MusicSourceProvider {
         durationSec: item.RunTimeTicks ? Math.round(item.RunTimeTicks / 10_000_000) : undefined,
         format: 'STREAM',
         streamHint: item.Id,
+        sourceOrigin: item.Album ? `Jellyfin · ${item.Album}` : 'Jellyfin Server',
       }));
       return true;
     } catch {
@@ -1051,6 +1119,32 @@ export class JellyfinProvider implements MusicSourceProvider {
     return {
       url: `${this.config.serverUrl}/Audio/${encodeURIComponent(track.streamHint)}/stream?static=true&api_key=${encodeURIComponent(this.config.apiKey)}`,
     };
+  }
+
+  async setNativeLike(track: Track, liked: boolean): Promise<NativeLikeResult> {
+    if (!this.config || !this.config.userId || !track.streamHint) {
+      return {
+        status: 'queued-auth',
+        message: liked ? 'Saved in Favorites · Reconnect Jellyfin to sync favorite natively' : 'Removed from Favorites',
+      };
+    }
+    try {
+      const res = await fetch(
+        `${this.config.serverUrl}/Users/${encodeURIComponent(this.config.userId)}/FavoriteItems/${encodeURIComponent(track.streamHint)}?api_key=${encodeURIComponent(this.config.apiKey)}`,
+        { method: liked ? 'POST' : 'DELETE', signal: AbortSignal.timeout(6000) }
+      );
+      if (res.ok) {
+        return {
+          status: 'synced',
+          message: liked
+            ? 'Saved in Favorites & liked natively on Jellyfin'
+            : 'Removed from Favorites & unliked on Jellyfin',
+        };
+      }
+      return { status: 'error', message: `Saved in Favorites · Jellyfin returned ${res.status}` };
+    } catch {
+      return { status: 'error', message: 'Saved in Favorites · Could not reach Jellyfin to sync like' };
+    }
   }
 }
 
@@ -1220,6 +1314,8 @@ const DEFAULT_YOUTUBE_TRACKS: Track[] = [
     isLiveStream: true,
     youtubeVideoId: 'jfKfPfyJRdk',
     streamHint: 'jfKfPfyJRdk',
+    sourceOrigin: 'YouTube Live',
+    sourceUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
   },
   {
     id: 'youtube:4xDzrJKXOOY',
@@ -1233,6 +1329,8 @@ const DEFAULT_YOUTUBE_TRACKS: Track[] = [
     isLiveStream: true,
     youtubeVideoId: '4xDzrJKXOOY',
     streamHint: '4xDzrJKXOOY',
+    sourceOrigin: 'YouTube Live',
+    sourceUrl: 'https://www.youtube.com/watch?v=4xDzrJKXOOY',
   },
   {
     id: 'youtube:n61ULEU7CO0',
@@ -1245,6 +1343,8 @@ const DEFAULT_YOUTUBE_TRACKS: Track[] = [
     format: 'YT VIDEO',
     youtubeVideoId: 'n61ULEU7CO0',
     streamHint: 'n61ULEU7CO0',
+    sourceOrigin: 'YouTube Video',
+    sourceUrl: 'https://www.youtube.com/watch?v=n61ULEU7CO0',
   },
 ];
 
@@ -1256,7 +1356,7 @@ export class YouTubeProvider implements MusicSourceProvider {
     description:
       'Queue YouTube videos, selected playlist links, or imported watch history as upcoming tracks with automatic commercial detection & fade.',
     protocol: 'YouTube IFrame API + Ad Fade',
-    capabilities: ['Video & Playlist Links', 'Watch History Import', 'Auto Commercial Fade', 'PiP Video'],
+    capabilities: ['Video & Playlist Links', 'Watch History Import', 'Auto Commercial Fade', 'Native Like Sync (OAuth)'],
     desktopProxyRequired: false,
     configFields: [
       {
@@ -1264,11 +1364,18 @@ export class YouTubeProvider implements MusicSourceProvider {
         label: 'YouTube Video or Playlist URL',
         placeholder: 'https://www.youtube.com/watch?v=... or .../playlist?list=PL...',
       },
+      {
+        key: 'oauthToken',
+        label: 'Optional YouTube OAuth Token (for native Likes sync)',
+        placeholder: 'ya29.a0... (leave blank for instant zero-login playback)',
+        secret: true,
+      },
     ],
   };
 
   private tracks: Track[] = [];
   private state: SourceAuthState = 'connected';
+  private oauthToken: string | null = null;
 
   constructor() {
     this.loadSaved();
@@ -1340,11 +1447,13 @@ export class YouTubeProvider implements MusicSourceProvider {
       sourceName: this.descriptor.name,
       title,
       artist,
-      album: 'YouTube Playlist Link',
+      album: `YouTube Playlist · ${title}`,
       artworkUrl,
       format: 'YT PLAYLIST',
       youtubePlaylistId: playlistId,
       streamHint: playlistId,
+      sourceOrigin: `YT Playlist · ${title}`,
+      sourceUrl: `https://www.youtube.com/playlist?list=${playlistId}`,
     };
 
     this.state = 'connected';
@@ -1387,17 +1496,23 @@ export class YouTubeProvider implements MusicSourceProvider {
       }
     }
 
+    const plId = extractYouTubePlaylistId(input);
     const track: Track = {
       id: `youtube:${videoId}`,
       sourceId: this.descriptor.id,
       sourceName: this.descriptor.name,
       title,
       artist,
-      album: 'YouTube Video Deck',
+      album: plId ? `YouTube Playlist (${plId.slice(0, 10)})` : 'YouTube Video Deck',
       artworkUrl,
       format: 'YT VIDEO',
       youtubeVideoId: videoId,
+      youtubePlaylistId: plId || undefined,
       streamHint: videoId,
+      sourceOrigin: plId ? `YT Playlist (${plId.slice(0, 10)})` : 'YouTube Video',
+      sourceUrl: plId
+        ? `https://www.youtube.com/watch?v=${videoId}&list=${plId}`
+        : `https://www.youtube.com/watch?v=${videoId}`,
     };
 
     this.state = 'connected';
@@ -1535,15 +1650,19 @@ export class YouTubeProvider implements MusicSourceProvider {
 
   async authenticate(cfg?: Record<string, string>): Promise<boolean> {
     this.state = 'connected';
-    if (cfg?.videoUrl) {
+    if (cfg?.oauthToken?.trim()) {
+      this.oauthToken = cfg.oauthToken.trim();
+    }
+    if (cfg?.videoUrl?.trim()) {
       const added = await this.addFromInput(cfg.videoUrl);
-      return added.length > 0;
+      return added.length > 0 || Boolean(this.oauthToken);
     }
     return true;
   }
 
   disconnect(): void {
     this.state = 'disconnected';
+    this.oauthToken = null;
   }
 
   async listTracks(): Promise<Track[]> {
@@ -1563,12 +1682,64 @@ export class YouTubeProvider implements MusicSourceProvider {
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
-    if (track.youtubePlaylistId) {
+    if (track.youtubePlaylistId && !track.youtubeVideoId) {
       return { url: `youtube-playlist://${track.youtubePlaylistId}`, isLiveStream: false };
     }
     const vid = track.youtubeVideoId || track.streamHint;
     if (!vid) throw new Error('Missing YouTube video ID');
     return { url: `youtube://${vid}`, isLiveStream: track.isLiveStream };
+  }
+
+  async setNativeLike(track: Track, liked: boolean): Promise<NativeLikeResult> {
+    const vid = track.youtubeVideoId;
+    const nativeUrl =
+      track.sourceUrl ||
+      (vid
+        ? `https://www.youtube.com/watch?v=${vid}`
+        : track.youtubePlaylistId
+          ? `https://www.youtube.com/playlist?list=${track.youtubePlaylistId}`
+          : 'https://www.youtube.com');
+
+    if (!vid || !this.oauthToken) {
+      return {
+        status: 'queued-auth',
+        message: liked
+          ? 'Saved in Favorites · Add YouTube OAuth token in Sources (or open YouTube) to sync native Like'
+          : 'Removed from Favorites',
+        nativeUrl,
+      };
+    }
+
+    try {
+      const res = await fetch(
+        `https://www.googleapis.com/youtube/v3/videos/rate?id=${encodeURIComponent(vid)}&rating=${liked ? 'like' : 'none'}`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${this.oauthToken}` },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      if (res.ok) {
+        return {
+          status: 'synced',
+          message: liked
+            ? 'Saved in Favorites & liked natively on YouTube'
+            : 'Removed from Favorites & unliked on YouTube',
+          nativeUrl,
+        };
+      }
+      return {
+        status: 'queued-auth',
+        message: `Saved in Favorites · YouTube API returned ${res.status} (check YouTube OAuth scope)`,
+        nativeUrl,
+      };
+    } catch {
+      return {
+        status: 'error',
+        message: 'Saved in Favorites · Could not reach YouTube API to sync Like',
+        nativeUrl,
+      };
+    }
   }
 }
 
@@ -1635,6 +1806,8 @@ export class InternetArchiveProvider implements MusicSourceProvider {
         album: 'Archive.org Audio',
         format: 'MP3 / OGG',
         streamHint: d.identifier,
+        sourceOrigin: 'Internet Archive',
+        sourceUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
       }));
     } catch {
       return [];
@@ -1803,6 +1976,8 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
         const items = (await res.json()) as Array<{
           id: number;
           title?: string;
+          genre?: string;
+          permalink_url?: string;
           duration?: number;
           user?: { username?: string };
           artwork_url?: string;
@@ -1814,11 +1989,14 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
           sourceName: this.descriptor.name,
           title: t.title || `SoundCloud Track ${t.id}`,
           artist: t.user?.username || 'SoundCloud Artist',
-          album: 'SoundCloud',
+          album: t.genre ? `SoundCloud · ${t.genre}` : 'SoundCloud',
+          genre: t.genre || undefined,
           durationSec: t.duration ? Math.round(t.duration / 1000) : undefined,
           artworkUrl: t.artwork_url,
           format: 'STREAM',
           streamHint: String(t.id),
+          sourceOrigin: 'SoundCloud',
+          sourceUrl: t.permalink_url || 'https://soundcloud.com',
         }));
         return true;
       } catch {
@@ -1851,6 +2029,80 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
     throw new Error(
       `${this.descriptor.name} requires the Tauri desktop Rust loopback proxy (127.0.0.1) for authenticated audio streaming.`
     );
+  }
+
+  async setNativeLike(track: Track, liked: boolean): Promise<NativeLikeResult> {
+    const nativeId = track.streamHint || track.id.replace(`${this.descriptor.id}:`, '');
+    if (this.descriptor.id === 'soundcloud') {
+      const token = this.savedConfig?.accessToken?.trim();
+      const nativeUrl = track.sourceUrl || 'https://soundcloud.com';
+      if (!token) {
+        return {
+          status: 'queued-auth',
+          message: liked
+            ? 'Saved in Favorites · Connect SoundCloud OAuth in Sources to sync Like natively'
+            : 'Removed from Favorites',
+          nativeUrl,
+        };
+      }
+      try {
+        const res = await fetch(
+          `https://api.soundcloud.com/likes/tracks/${encodeURIComponent(nativeId)}`,
+          {
+            method: liked ? 'POST' : 'DELETE',
+            headers: { Authorization: `OAuth ${token}` },
+            signal: AbortSignal.timeout(7000),
+          }
+        );
+        if (res.ok) {
+          return {
+            status: 'synced',
+            message: liked
+              ? 'Saved in Favorites & liked natively on SoundCloud'
+              : 'Removed from Favorites & unliked on SoundCloud',
+            nativeUrl,
+          };
+        }
+        return {
+          status: 'queued-auth',
+          message: `Saved in Favorites · SoundCloud returned ${res.status}`,
+          nativeUrl,
+        };
+      } catch {
+        return {
+          status: 'queued-auth',
+          message: 'Saved in Favorites · SoundCloud browser CORS blocked direct write (desktop proxy supported)',
+          nativeUrl,
+        };
+      }
+    }
+
+    if (this.descriptor.id === 'plex' && this.savedConfig?.serverUrl && this.savedConfig?.token) {
+      try {
+        const base = this.savedConfig.serverUrl.replace(/\/+$/, '');
+        const rating = liked ? 10 : -1;
+        const res = await fetch(
+          `${base}/:/rate?key=${encodeURIComponent(nativeId)}&identifier=com.plexapp.plugins.library&rating=${rating}&X-Plex-Token=${encodeURIComponent(this.savedConfig.token)}`,
+          { method: 'PUT', signal: AbortSignal.timeout(6000) }
+        );
+        if (res.ok) {
+          return {
+            status: 'synced',
+            message: liked
+              ? 'Saved in Favorites & rated natively on Plex'
+              : 'Removed from Favorites & cleared rating on Plex',
+          };
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    return {
+      status: 'local-only',
+      message: liked ? `Saved in Favorites (${this.descriptor.name})` : 'Removed from Favorites',
+      nativeUrl: track.sourceUrl,
+    };
   }
 }
 

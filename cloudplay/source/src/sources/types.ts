@@ -30,6 +30,18 @@ export interface Track {
   matchKey?: string;
   /** Optional direct preview stream URL */
   previewUrl?: string;
+  /** Human-readable origin label such as YouTube Playlist name, SoundCloud stream, or folder path */
+  sourceOrigin?: string;
+  /** Native web URL for opening the track directly in YouTube, SoundCloud, Audius, Archive.org, etc. */
+  sourceUrl?: string;
+}
+
+export type NativeLikeSyncStatus = 'synced' | 'queued-auth' | 'local-only' | 'error';
+
+export interface NativeLikeResult {
+  status: NativeLikeSyncStatus;
+  message: string;
+  nativeUrl?: string;
 }
 
 export interface StreamResolution {
@@ -62,4 +74,6 @@ export interface MusicSourceProvider {
   listTracks(): Promise<Track[]>;
   search(query: string): Promise<Track[]>;
   getStreamUrl(track: Track): Promise<StreamResolution>;
+  /** Syncs a like/favorite action back to the native service when supported */
+  setNativeLike?(track: Track, liked: boolean): Promise<NativeLikeResult>;
 }

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
+  Check,
+  CheckCircle2,
   Clock,
   Disc3,
   Download,
+  ExternalLink,
   Eye,
   FilePlus,
   FolderPlus,
@@ -18,6 +21,7 @@ import {
   Settings,
   SkipBack,
   SkipForward,
+  StickyNote,
   Tv2,
   Upload,
   Volume2,
@@ -32,7 +36,8 @@ import { DesktopRepoView } from './components/DesktopRepoView';
 import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { JamsAndSocialView } from './components/JamsAndSocialView';
-import { LibraryView } from './components/LibraryView';
+import { getTrackOriginLabel, LibraryView } from './components/LibraryView';
+import { NoteEditorModal, NoteEditorTarget } from './components/NoteEditorModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
 import { VisualizerStage } from './components/VisualizerStage';
@@ -90,8 +95,13 @@ import { computeMatchKey } from './sources/match';
 import { Track } from './sources/types';
 import {
   FAVORITES_ID,
+  LibraryNoteEntry,
   loadSettings,
   LocalJsonlHistoryStore,
+  makeTrackNoteKey,
+  NativeLikeSyncRecord,
+  NativeLikeSyncStore,
+  NotesStore,
   PlaylistStore,
   SavedPlaylist,
   saveSettings,
@@ -126,6 +136,8 @@ export default function App() {
     youtubeProvider: YouTubeProvider;
     history: LocalJsonlHistoryStore;
     playlists: PlaylistStore;
+    nativeLikes: NativeLikeSyncStore;
+    notes: NotesStore;
     player: CloudPlayer;
   } | null>(null);
 
@@ -133,6 +145,8 @@ export default function App() {
     const engine = new WebAudioEngine();
     const history = new LocalJsonlHistoryStore();
     const playlists = new PlaylistStore();
+    const nativeLikes = new NativeLikeSyncStore();
+    const notes = new NotesStore();
     const player = new CloudPlayer(engine, history);
     const localProvider = new LocalFileProvider();
     const youtubeProvider = new YouTubeProvider();
@@ -165,10 +179,20 @@ export default function App() {
       player.setMode(saved.playMode);
     }
 
-    coreRef.current = { engine, localProvider, youtubeProvider, history, playlists, player };
+    coreRef.current = {
+      engine,
+      localProvider,
+      youtubeProvider,
+      history,
+      playlists,
+      nativeLikes,
+      notes,
+      player,
+    };
   }
 
-  const { engine, localProvider, youtubeProvider, history, playlists, player } = coreRef.current;
+  const { engine, localProvider, youtubeProvider, history, playlists, nativeLikes, notes, player } =
+    coreRef.current;
 
   const savedInit = useMemo(() => loadSettings(), []);
   const [activeTab, setActiveTab] = useState<AppTab>('library');
@@ -178,6 +202,13 @@ export default function App() {
   const [catalog, setCatalog] = useState<Track[]>([]);
   const [queueSnap, setQueueSnap] = useState(() => player.getQueueSnapshot());
   const [savedPlaylists, setSavedPlaylists] = useState<SavedPlaylist[]>(() => playlists.list());
+  const [nativeLikeSyncMap, setNativeLikeSyncMap] = useState<Record<string, NativeLikeSyncRecord>>(() =>
+    nativeLikes.getAll()
+  );
+  const [notesMap, setNotesMap] = useState<Record<string, LibraryNoteEntry>>(() => notes.getAll());
+  const [noteEditorTarget, setNoteEditorTarget] = useState<NoteEditorTarget | null>(null);
+  const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
+  const [selectedAlbum, setSelectedAlbum] = useState<string | null>(null);
   const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
   const [viewingHistory, setViewingHistory] = useState(false);
   const [sourceFilterId, setSourceFilterId] = useState<string | null>(null);
@@ -924,8 +955,8 @@ export default function App() {
   };
 
   const handleOpenAddToMenu = (track: Track, rect: DOMRect) => {
-    const menuWidth = 232;
-    const menuHeight = 290;
+    const menuWidth = 248;
+    const menuHeight = 380;
     const left = Math.min(window.innerWidth - menuWidth - 16, Math.max(12, rect.right - menuWidth));
     const top =
       rect.bottom + menuHeight > window.innerHeight
@@ -935,11 +966,106 @@ export default function App() {
     setAddToMenu({ track, top, left });
   };
 
-  const handleToggleFavorite = (track: Track) => {
-    const nowFav = playlists.toggleFavorite(track);
-    setSavedPlaylists(playlists.list());
-    showNotice(nowFav ? `Saved "${track.title}" to Favorites` : `Removed "${track.title}" from Favorites`);
-  };
+  const handleVisitArtist = useCallback((artistName: string, albumName: string | null = null) => {
+    const cleanArtist = (artistName || 'Unknown Artist').trim();
+    setActivePlaylistId(null);
+    setViewingHistory(false);
+    setSourceFilterId(null);
+    setSearchQuery('');
+    setSelectedArtist(cleanArtist);
+    setSelectedAlbum(albumName ? albumName.trim() : null);
+    setActiveTab('library');
+  }, []);
+
+  const handleSaveNote = useCallback(
+    (target: NoteEditorTarget, body: string) => {
+      const updated = notes.upsert({
+        key: target.key,
+        targetType: target.targetType,
+        targetId: target.targetId,
+        title: target.title,
+        subtitle: target.subtitle,
+        artistName: target.artistName,
+        albumName: target.albumName,
+        sourceName: target.sourceName,
+        body,
+      });
+      setNotesMap(updated);
+      showNotice(body.trim() ? `Saved note for "${target.title}"` : `Cleared note for "${target.title}"`);
+    },
+    [notes, showNotice]
+  );
+
+  const handleDeleteNote = useCallback(
+    (key: string) => {
+      const updated = notes.remove(key);
+      setNotesMap(updated);
+      showNotice('Note deleted');
+    },
+    [notes, showNotice]
+  );
+
+  const handleToggleFavorite = useCallback(
+    (track: Track) => {
+      // 1. Always persist the like locally in the player's Favorites regardless of source
+      const nowFav = playlists.toggleFavorite(track);
+      setSavedPlaylists(playlists.list());
+
+      const provider = player.getProvider(track.sourceId);
+      if (!provider?.setNativeLike) {
+        if (!nowFav) {
+          setNativeLikeSyncMap(nativeLikes.remove(track.id));
+        } else {
+          setNativeLikeSyncMap(
+            nativeLikes.set({
+              trackId: track.id,
+              sourceId: track.sourceId,
+              sourceName: track.sourceName,
+              status: 'local-only',
+              message: `Saved in Favorites (${track.sourceName})`,
+              nativeUrl: track.sourceUrl,
+              updatedAt: new Date().toISOString(),
+            })
+          );
+        }
+        showNotice(
+          nowFav ? `Saved "${track.title}" to Favorites` : `Removed "${track.title}" from Favorites`
+        );
+        return;
+      }
+
+      // 2. Sync the like back to the native source (YouTube / SoundCloud / Navidrome / Jellyfin / Plex)
+      void provider
+        .setNativeLike(track, nowFav)
+        .then((res) => {
+          if (nowFav) {
+            setNativeLikeSyncMap(
+              nativeLikes.set({
+                trackId: track.id,
+                sourceId: track.sourceId,
+                sourceName: track.sourceName,
+                status: res.status,
+                message: res.message,
+                nativeUrl: res.nativeUrl || track.sourceUrl,
+                updatedAt: new Date().toISOString(),
+              })
+            );
+          } else {
+            setNativeLikeSyncMap(nativeLikes.remove(track.id));
+          }
+          showNotice(res.message, res.status === 'error' ? 'warning' : 'info');
+        })
+        .catch(() => {
+          showNotice(
+            nowFav
+              ? `Saved "${track.title}" to Favorites (native sync offline)`
+              : `Removed "${track.title}" from Favorites`,
+            'warning'
+          );
+        });
+    },
+    [playlists, player, nativeLikes, showNotice]
+  );
 
   const handleCreateSidebarPlaylist = () => {
     const name = newListName.trim();
@@ -1101,6 +1227,8 @@ export default function App() {
             setActivePlaylistId(null);
             setViewingHistory(false);
             setSourceFilterId(null);
+            setSelectedArtist(null);
+            setSelectedAlbum(null);
           }}
           className="flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-white transition-colors"
           title="Working brand name (switchable in Settings or Dossier)"
@@ -1254,6 +1382,8 @@ export default function App() {
                           onClick={() => {
                             setActivePlaylistId(null);
                             setViewingHistory(false);
+                            setSelectedArtist(null);
+                            setSelectedAlbum(null);
                             setSourceFilterId(isFiltered ? null : id);
                             setActiveTab('library');
                           }}
@@ -1450,6 +1580,8 @@ export default function App() {
                     setViewingHistory(true);
                     setActivePlaylistId(null);
                     setSourceFilterId(null);
+                    setSelectedArtist(null);
+                    setSelectedAlbum(null);
                     setActiveTab('library');
                   }}
                   className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors ${
@@ -1478,6 +1610,8 @@ export default function App() {
                         setViewingHistory(false);
                         setActivePlaylistId(pl.id);
                         setSourceFilterId(null);
+                        setSelectedArtist(null);
+                        setSelectedAlbum(null);
                         setActiveTab('library');
                       }}
                       className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors ${
@@ -1547,7 +1681,7 @@ export default function App() {
                       {queueSnap.current.title}
                     </div>
                     <div className="text-[11px] text-[#9CA3AF] truncate">
-                      {queueSnap.current.artist}
+                      {queueSnap.current.artist} · {getTrackOriginLabel(queueSnap.current).primary}
                     </div>
                   </div>
                 )}
@@ -1561,7 +1695,7 @@ export default function App() {
                   >
                     <div className="text-xs text-[#D1D5DB] truncate">{t.title}</div>
                     <div className="text-[11px] text-[#6B7280] truncate">
-                      {t.artist} · {t.sourceName}
+                      {t.artist} · {getTrackOriginLabel(t).primary}
                     </div>
                   </button>
                 ))}
@@ -1605,6 +1739,7 @@ export default function App() {
           {activeTab === 'library' && (
             <LibraryView
               tracks={displayedTracks}
+              fullCatalog={catalog}
               currentTrack={currentTrack}
               isPlaying={effectivePlaying}
               searchQuery={searchQuery}
@@ -1612,17 +1747,30 @@ export default function App() {
               activePlaylist={activePlaylist}
               allPlaylists={savedPlaylists}
               sourceFilter={sourceFilterLabel}
+              selectedArtist={selectedArtist}
+              selectedAlbum={selectedAlbum}
               isFavorite={(id) => playlists.isFavorite(id)}
+              nativeLikeSyncMap={nativeLikeSyncMap}
+              notesMap={notesMap}
               onSearchChange={setSearchQuery}
               onClearSourceFilter={() => setSourceFilterId(null)}
               onBackToLibrary={() => {
                 setActivePlaylistId(null);
                 setViewingHistory(false);
+                setSelectedArtist(null);
+                setSelectedAlbum(null);
               }}
               onSelectPlaylist={(playlistId) => {
                 setViewingHistory(false);
                 setSourceFilterId(null);
+                setSelectedArtist(null);
+                setSelectedAlbum(null);
                 setActivePlaylistId(playlistId);
+              }}
+              onVisitArtist={handleVisitArtist}
+              onClearArtistSelection={() => {
+                setSelectedArtist(null);
+                setSelectedAlbum(null);
               }}
               onPlayTrack={(t) => void player.playTrack(t)}
               onPlayAll={(list) => void player.playTrackList(list, 0)}
@@ -1634,6 +1782,8 @@ export default function App() {
               }}
               onToggleFavorite={handleToggleFavorite}
               onOpenAddToMenu={handleOpenAddToMenu}
+              onOpenNoteEditor={setNoteEditorTarget}
+              onDeleteNote={handleDeleteNote}
               onAddFilesClick={() => void handlePickFiles()}
               onAuditionTrack={handleAuditionTrack}
               auditionSeconds={socialSettings.auditionSeconds}
@@ -1864,10 +2014,19 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
       />
 
+      {/* Track / Album / Artist Note Editor Modal */}
+      <NoteEditorModal
+        target={noteEditorTarget}
+        existingNote={noteEditorTarget ? notesMap[noteEditorTarget.key] : undefined}
+        onSave={handleSaveNote}
+        onDelete={handleDeleteNote}
+        onClose={() => setNoteEditorTarget(null)}
+      />
+
       {/* Bottom Transport Deck */}
       <footer className="h-20 shrink-0 border-t border-white/[0.07] bg-[#111318] px-6 flex items-center justify-between gap-6">
-        {/* Left: Now Playing Track & Quick Actions */}
-        <div className="flex items-center gap-3.5 w-72 shrink-0 min-w-0">
+        {/* Left: Now Playing Track, Clickable Artist + Album/Source Origin & Quick Actions */}
+        <div className="flex items-center gap-3.5 w-88 shrink-0 min-w-0">
           <div className="w-12 h-12 rounded-lg bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
             {currentTrack?.artworkUrl ? (
               <img
@@ -1884,30 +2043,94 @@ export default function App() {
             <div className="text-sm font-medium text-[#F3F4F6] truncate">
               {currentTrack ? currentTrack.title : 'Nothing playing'}
             </div>
-            <div className="text-xs text-[#9CA3AF] truncate mt-0.5">
-              {currentTrack ? (
-                <>
+            {currentTrack ? (
+              <div className="text-xs text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => handleVisitArtist(currentTrack.artist, null)}
+                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                  title={`Visit ${currentTrack.artist}`}
+                >
                   {currentTrack.artist}
-                  <span className="mx-1.5 text-[#4B5563]">·</span>
-                  {currentTrack.sourceName}
-                </>
-              ) : (
-                'Choose any song, YouTube link, or drop audio files'
-              )}
-            </div>
+                </button>
+                <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleVisitArtist(
+                      currentTrack.artist,
+                      (currentTrack.album || 'Singles & Loose Tracks').trim()
+                    )
+                  }
+                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                  title={`Album / Origin: ${getTrackOriginLabel(currentTrack).primary} (${currentTrack.sourceName})`}
+                >
+                  {getTrackOriginLabel(currentTrack).primary}
+                </button>
+                {currentTrack.sourceName &&
+                  !getTrackOriginLabel(currentTrack)
+                    .primary.toLowerCase()
+                    .includes(currentTrack.sourceName.toLowerCase()) && (
+                    <>
+                      <span className="text-[#4B5563] shrink-0 hidden sm:inline" aria-hidden="true">·</span>
+                      <span className="text-[#6B7280] shrink-0 hidden sm:inline">
+                        {currentTrack.sourceName}
+                      </span>
+                    </>
+                  )}
+              </div>
+            ) : (
+              <div className="text-xs text-[#9CA3AF] truncate mt-0.5">
+                Choose any song, YouTube link, or drop audio files
+              </div>
+            )}
           </div>
 
           {currentTrack && (
             <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
-                onClick={() => handleToggleFavorite(currentTrack)}
+                onClick={() =>
+                  setNoteEditorTarget({
+                    key: makeTrackNoteKey(currentTrack.id),
+                    targetType: 'track',
+                    targetId: currentTrack.id,
+                    title: currentTrack.title,
+                    subtitle: `${currentTrack.artist} · ${getTrackOriginLabel(currentTrack).primary}`,
+                    artistName: currentTrack.artist,
+                    albumName: currentTrack.album,
+                    sourceName: currentTrack.sourceName,
+                  })
+                }
                 className={`p-1.5 rounded hover:bg-white/10 transition-colors ${
+                  notesMap[makeTrackNoteKey(currentTrack.id)]
+                    ? 'text-[#E08E45]'
+                    : 'text-[#6B7280] hover:text-[#F3F4F6]'
+                }`}
+                title={
+                  notesMap[makeTrackNoteKey(currentTrack.id)]
+                    ? `Note: ${notesMap[makeTrackNoteKey(currentTrack.id)].body}`
+                    : 'Add note for this track'
+                }
+              >
+                <StickyNote className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleFavorite(currentTrack)}
+                className={`p-1.5 rounded hover:bg-white/10 transition-colors relative ${
                   currentIsFav ? 'text-[#E08E45]' : 'text-[#6B7280] hover:text-[#F3F4F6]'
                 }`}
-                title={currentIsFav ? 'Remove from Favorites' : 'Add to Favorites'}
+                title={
+                  currentIsFav
+                    ? nativeLikeSyncMap[currentTrack.id]?.message || 'Liked in Favorites'
+                    : `Like & sync to ${currentTrack.sourceName} + Favorites`
+                }
               >
                 <Heart className={`w-4 h-4 ${currentIsFav ? 'fill-current' : ''}`} />
+                {currentIsFav && nativeLikeSyncMap[currentTrack.id]?.status === 'synced' && (
+                  <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 absolute bottom-0.5 right-0.5 bg-[#111318] rounded-full" />
+                )}
               </button>
               <button
                 type="button"
@@ -1916,7 +2139,7 @@ export default function App() {
                   handleOpenAddToMenu(currentTrack, e.currentTarget.getBoundingClientRect());
                 }}
                 className="p-1.5 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/10 transition-colors"
-                title="Add to…"
+                title="Add to playlist, visit artist, or note…"
               >
                 <MoreHorizontal className="w-4 h-4" />
               </button>
@@ -2055,10 +2278,13 @@ export default function App() {
         <div
           onClick={(e) => e.stopPropagation()}
           style={{ top: addToMenu.top, left: addToMenu.left }}
-          className="fixed z-50 w-58 rounded-xl bg-[#151820] border border-white/15 shadow-2xl py-1.5 text-xs"
+          className="fixed z-50 w-62 rounded-xl bg-[#151820] border border-white/15 shadow-2xl py-1.5 text-xs"
         >
-          <div className="px-3 py-1.5 border-b border-white/[0.07] text-[#9CA3AF] truncate">
-            {addToMenu.track.title}
+          <div className="px-3 py-1.5 border-b border-white/[0.07]">
+            <div className="text-[#F3F4F6] font-medium truncate">{addToMenu.track.title}</div>
+            <div className="text-[11px] text-[#9CA3AF] truncate">
+              {getTrackOriginLabel(addToMenu.track).primary} · {addToMenu.track.sourceName}
+            </div>
           </div>
 
           <button
@@ -2067,65 +2293,137 @@ export default function App() {
               handleToggleFavorite(addToMenu.track);
               setAddToMenu(null);
             }}
-            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6] flex items-center justify-between"
+            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6] flex items-center justify-between gap-2"
           >
-            <span>
+            <span className="truncate">
               {playlists.isFavorite(addToMenu.track.id)
                 ? 'Remove from Favorites'
-                : 'Add to Favorites'}
+                : `Like (Favorites + ${addToMenu.track.sourceName})`}
             </span>
-            <Heart className="w-3.5 h-3.5 text-[#E08E45]" />
+            <Heart
+              className={`w-3.5 h-3.5 shrink-0 text-[#E08E45] ${
+                playlists.isFavorite(addToMenu.track.id) ? 'fill-current' : ''
+              }`}
+            />
           </button>
 
           <button
             type="button"
             onClick={() => {
-              player.queueUpNext(addToMenu.track);
-              showNotice(`Queued "${addToMenu.track.title}" up next`);
+              setNoteEditorTarget({
+                key: makeTrackNoteKey(addToMenu.track.id),
+                targetType: 'track',
+                targetId: addToMenu.track.id,
+                title: addToMenu.track.title,
+                subtitle: `${addToMenu.track.artist} · ${getTrackOriginLabel(addToMenu.track).primary}`,
+                artistName: addToMenu.track.artist,
+                albumName: addToMenu.track.album,
+                sourceName: addToMenu.track.sourceName,
+              });
               setAddToMenu(null);
             }}
-            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6]"
+            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6] flex items-center justify-between gap-2"
           >
-            Play Next (Up Next)
+            <span>
+              {notesMap[makeTrackNoteKey(addToMenu.track.id)] ? 'Edit Track Note' : 'Add Track Note'}
+            </span>
+            <StickyNote className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
           </button>
 
           <button
             type="button"
             onClick={() => {
-              player.queue.enqueue(addToMenu.track);
-              setQueueSnap(player.getQueueSnapshot());
-              showNotice(`Added "${addToMenu.track.title}" to Queue`);
+              handleVisitArtist(addToMenu.track.artist, null);
               setAddToMenu(null);
             }}
-            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6]"
+            className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#D1D5DB] truncate"
           >
-            Add to End of Queue
+            Visit Artist ({addToMenu.track.artist})
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              handleVisitArtist(
+                addToMenu.track.artist,
+                (addToMenu.track.album || 'Singles & Loose Tracks').trim()
+              );
+              setAddToMenu(null);
+            }}
+            className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#D1D5DB] truncate"
+          >
+            Open Album ({addToMenu.track.album || 'Singles & Loose Tracks'})
+          </button>
+
+          {addToMenu.track.sourceUrl && (
+            <a
+              href={addToMenu.track.sourceUrl}
+              target="_blank"
+              rel="noreferrer"
+              onClick={() => setAddToMenu(null)}
+              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#9CA3AF] hover:text-[#F3F4F6] flex items-center justify-between gap-2"
+            >
+              <span className="truncate">Open on {addToMenu.track.sourceName}</span>
+              <ExternalLink className="w-3 h-3 shrink-0" />
+            </a>
+          )}
+
+          <div className="border-t border-white/[0.07] mt-1 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                player.queueUpNext(addToMenu.track);
+                showNotice(`Queued "${addToMenu.track.title}" up next`);
+                setAddToMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#F3F4F6]"
+            >
+              Play Next (Up Next)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                player.queue.enqueue(addToMenu.track);
+                setQueueSnap(player.getQueueSnapshot());
+                showNotice(`Added "${addToMenu.track.title}" to Queue`);
+                setAddToMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#F3F4F6]"
+            >
+              Add to End of Queue
+            </button>
+          </div>
 
           {savedPlaylists.filter((p) => p.id !== FAVORITES_ID).length > 0 && (
-            <div className="border-t border-white/[0.07] mt-1 pt-1">
-              <div className="px-3 py-1 text-[11px] text-[#6B7280]">Add to playlist</div>
+            <div className="border-t border-white/[0.07] mt-1 pt-1 max-h-36 overflow-y-auto">
+              <div className="px-3 py-1 text-[11px] text-[#6B7280]">
+                Playlists (any source)
+              </div>
               {savedPlaylists
                 .filter((p) => p.id !== FAVORITES_ID)
-                .map((pl) => (
-                  <button
-                    key={pl.id}
-                    type="button"
-                    onClick={() => {
-                      const added = playlists.addTrack(pl.id, addToMenu.track);
-                      setSavedPlaylists(playlists.list());
-                      showNotice(
-                        added
-                          ? `Added to "${pl.name}"`
-                          : `Already in "${pl.name}"`
-                      );
-                      setAddToMenu(null);
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#D1D5DB] truncate"
-                  >
-                    {pl.name}
-                  </button>
-                ))}
+                .map((pl) => {
+                  const inList = playlists.containsTrack(pl.id, addToMenu.track.id);
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => {
+                        const added = playlists.toggleTrack(pl.id, addToMenu.track);
+                        setSavedPlaylists(playlists.list());
+                        showNotice(
+                          added
+                            ? `Added "${addToMenu.track.title}" to "${pl.name}"`
+                            : `Removed "${addToMenu.track.title}" from "${pl.name}"`
+                        );
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#D1D5DB] flex items-center justify-between gap-2"
+                    >
+                      <span className="truncate">{pl.name}</span>
+                      {inList && <Check className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />}
+                    </button>
+                  );
+                })}
             </div>
           )}
 

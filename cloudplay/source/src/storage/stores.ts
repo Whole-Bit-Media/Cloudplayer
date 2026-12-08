@@ -1,4 +1,4 @@
-import { Track } from '../sources/types';
+import { NativeLikeSyncStatus, Track } from '../sources/types';
 
 /* -------------------------------------------------------------------------- */
 /* Saved Playlists Store (with non-deletable built-in Favorites)              */
@@ -122,6 +122,20 @@ export class PlaylistStore {
       return true;
     }
     return false;
+  }
+
+  containsTrack(playlistId: string, trackId: string): boolean {
+    const pl = this.get(playlistId);
+    return Boolean(pl?.tracks.some((t) => t.id === trackId));
+  }
+
+  toggleTrack(playlistId: string, track: Track): boolean {
+    if (this.containsTrack(playlistId, track.id)) {
+      this.removeTrack(playlistId, track.id);
+      return false;
+    }
+    this.addTrack(playlistId, track);
+    return true;
   }
 
   isFavorite(trackId: string): boolean {
@@ -257,5 +271,174 @@ export function saveSettings(partial: Partial<PersistedSettings>): void {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged));
   } catch {
     // Ignore storage errors
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Native Source Like Sync Ledger (tracks sync state back to native sources)  */
+/* -------------------------------------------------------------------------- */
+
+export interface NativeLikeSyncRecord {
+  trackId: string;
+  sourceId: string;
+  sourceName: string;
+  status: NativeLikeSyncStatus;
+  message: string;
+  nativeUrl?: string;
+  updatedAt: string;
+}
+
+const NATIVE_LIKES_KEY = 'cloudplay_v07_native_likes';
+
+export class NativeLikeSyncStore {
+  private map: Record<string, NativeLikeSyncRecord> = {};
+
+  constructor() {
+    this.load();
+  }
+
+  private load(): void {
+    try {
+      const raw = localStorage.getItem(NATIVE_LIKES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          this.map = parsed as Record<string, NativeLikeSyncRecord>;
+        }
+      }
+    } catch {
+      this.map = {};
+    }
+  }
+
+  private save(): void {
+    try {
+      localStorage.setItem(NATIVE_LIKES_KEY, JSON.stringify(this.map));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  getAll(): Record<string, NativeLikeSyncRecord> {
+    return { ...this.map };
+  }
+
+  get(trackId: string): NativeLikeSyncRecord | undefined {
+    return this.map[trackId];
+  }
+
+  set(record: NativeLikeSyncRecord): Record<string, NativeLikeSyncRecord> {
+    this.map[record.trackId] = record;
+    this.save();
+    return this.getAll();
+  }
+
+  remove(trackId: string): Record<string, NativeLikeSyncRecord> {
+    if (trackId in this.map) {
+      delete this.map[trackId];
+      this.save();
+    }
+    return this.getAll();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Personal Notes Store (Tracks, Albums & Artists — Persisted Locally)        */
+/* -------------------------------------------------------------------------- */
+
+export type LibraryNoteTargetType = 'track' | 'album' | 'artist';
+
+export interface LibraryNoteEntry {
+  key: string;
+  targetType: LibraryNoteTargetType;
+  targetId: string;
+  title: string;
+  subtitle: string;
+  artistName?: string;
+  albumName?: string;
+  sourceName?: string;
+  body: string;
+  updatedAt: string;
+}
+
+const NOTES_KEY = 'cloudplay_v07_library_notes';
+
+function normKeyPart(v: string): string {
+  return v.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function makeTrackNoteKey(trackId: string): string {
+  return `track:${trackId}`;
+}
+
+export function makeArtistNoteKey(artistName: string): string {
+  return `artist:${normKeyPart(artistName || 'Unknown Artist')}`;
+}
+
+export function makeAlbumNoteKey(artistName: string, albumName: string): string {
+  return `album:${normKeyPart(artistName || 'Unknown Artist')}::${normKeyPart(albumName || 'Singles & Loose Tracks')}`;
+}
+
+export class NotesStore {
+  private map: Record<string, LibraryNoteEntry> = {};
+
+  constructor() {
+    this.load();
+  }
+
+  private load(): void {
+    try {
+      const raw = localStorage.getItem(NOTES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          this.map = parsed as Record<string, LibraryNoteEntry>;
+        }
+      }
+    } catch {
+      this.map = {};
+    }
+  }
+
+  private save(): void {
+    try {
+      localStorage.setItem(NOTES_KEY, JSON.stringify(this.map));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  getAll(): Record<string, LibraryNoteEntry> {
+    return { ...this.map };
+  }
+
+  list(): LibraryNoteEntry[] {
+    return Object.values(this.map).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  get(key: string): LibraryNoteEntry | undefined {
+    return this.map[key];
+  }
+
+  upsert(entry: Omit<LibraryNoteEntry, 'updatedAt'>): Record<string, LibraryNoteEntry> {
+    const body = entry.body.trim();
+    if (!body) {
+      return this.remove(entry.key);
+    }
+    this.map[entry.key] = {
+      ...entry,
+      body,
+      updatedAt: new Date().toISOString(),
+    };
+    this.save();
+    return this.getAll();
+  }
+
+  remove(key: string): Record<string, LibraryNoteEntry> {
+    if (key in this.map) {
+      delete this.map[key];
+      this.save();
+    }
+    return this.getAll();
   }
 }

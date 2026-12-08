@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  DocumentData,
   getDoc,
   limit,
   onSnapshot,
@@ -10,6 +11,7 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  UpdateData,
   updateDoc,
   where,
 } from 'firebase/firestore';
@@ -156,7 +158,7 @@ export async function updatePublicProfile(
   const path = `publicProfiles/${uid}`;
   const ref = doc(db, 'publicProfiles', uid);
   try {
-    const cleanPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    const cleanPatch: UpdateData<DocumentData> = { updatedAt: serverTimestamp() };
     if (patch.displayName !== undefined) cleanPatch.displayName = clampStr(patch.displayName, 60) || 'Listener';
     if (patch.status !== undefined) cleanPatch.status = patch.status;
     if (patch.isPublic !== undefined) cleanPatch.isPublic = Boolean(patch.isPublic);
