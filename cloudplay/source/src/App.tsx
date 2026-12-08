@@ -1054,7 +1054,7 @@ export default function App() {
       <input
         ref={addFolderInputRef}
         type="file"
-        webkitdirectory=""
+        {...({ webkitdirectory: '' } as Record<string, string>)}
         multiple
         hidden
         onChange={(e) => {

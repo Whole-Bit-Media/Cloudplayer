@@ -16,6 +16,7 @@ impl TokenVault {
         }
     }
 
+    #[allow(dead_code)]
     pub fn save_secret(&self, account: &str, secret: &str) -> Result<(), String> {
         let entry = keyring::Entry::new(SERVICE_NAME, account).map_err(|e| e.to_string())?;
         entry.set_password(secret).map_err(|e| e.to_string())

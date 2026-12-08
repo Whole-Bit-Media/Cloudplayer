@@ -37,7 +37,7 @@ impl LoopbackHandle {
 
 pub async fn start_loopback_server(vault: Arc<TokenVault>) -> Result<LoopbackHandle, String> {
     let secret: String = rand::rng()
-        .sample_iter(&rand::distr::Alphanumeric)
+        .sample_iter(rand::distr::Alphanumeric)
         .take(32)
         .map(char::from)
         .collect();

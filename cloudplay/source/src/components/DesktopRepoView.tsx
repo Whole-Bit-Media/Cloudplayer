@@ -49,10 +49,10 @@ export function DesktopRepoView() {
   const windowsRustCmd = `winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`;
 
-  const gitBootstrapCmd = `unzip cloudplay-v0.6.0-tauri-repo.zip
-git init && git add . && git commit -m "CloudPlay v0.6.0 desktop app"
+  const gitBootstrapCmd = `unzip cloudplay-v0.7.0-tauri-repo.zip
+git init && git add . && git commit -m "FAZER / CloudPlay v0.7.0 desktop app"
 gh repo create cloudplay-desktop --public --source=. --push
-git tag v0.6.0 && git push origin v0.6.0`;
+git tag v0.7.0 && git push origin v0.7.0`;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
