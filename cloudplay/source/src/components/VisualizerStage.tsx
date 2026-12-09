@@ -203,26 +203,36 @@ export function VisualizerStage({
     }
 
     let disposed = false;
-    let pausedForFocus = document.hidden;
+    let pausedForHidden = document.hidden;
+    let contextLost = false;
+    let loopScheduled = false;
     let rafId = 0;
     let timeoutId = 0;
     let resumeTimer = 0;
     let lastTime = performance.now();
 
+    const canRun = () => !disposed && !document.hidden && !pausedForHidden && !contextLost;
+
+    const cancelPending = () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timeoutId);
+      loopScheduled = false;
+    };
+
     const canvasEl = container.querySelector('canvas');
     const handleContextLost = (e: Event) => {
       e.preventDefault();
-      pausedForFocus = true;
-      cancelAnimationFrame(rafId);
-      window.clearTimeout(timeoutId);
+      contextLost = true;
+      window.clearTimeout(resumeTimer);
+      cancelPending();
       if (visualizerId !== '2d-spectrum' && !disposed) {
         console.warn('[VisualizerStage] WebGL context lost — switching to Safe 2D spectrum');
         onSelectVisualizerRef.current('2d-spectrum');
       }
     };
     const handleContextRestored = () => {
-      if (disposed || document.hidden) return;
-      pausedForFocus = false;
+      contextLost = false;
+      if (!canRun()) return;
       lastTime = performance.now();
       scheduleNext();
     };
@@ -247,7 +257,8 @@ export function VisualizerStage({
 
     // Pace software WebGL loops with fenceSync + 80ms pause so CPU never starves UI
     const scheduleNext = () => {
-      if (disposed || document.hidden || pausedForFocus) return;
+      if (!canRun() || loopScheduled) return;
+      loopScheduled = true;
       if (isSoftGl) {
         try {
           const renderer = (
@@ -260,7 +271,8 @@ export function VisualizerStage({
             const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
             gl.flush();
             const poll = () => {
-              if (disposed || document.hidden || pausedForFocus || gl.isContextLost()) {
+              if (!canRun() || gl.isContextLost()) {
+                loopScheduled = false;
                 try {
                   if (sync && !gl.isContextLost()) gl.deleteSync(sync);
                 } catch {
@@ -293,7 +305,8 @@ export function VisualizerStage({
     };
 
     const tick = () => {
-      if (disposed || document.hidden || pausedForFocus) return;
+      loopScheduled = false;
+      if (!canRun()) return;
       const now = performance.now();
       const delta = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
@@ -324,19 +337,18 @@ export function VisualizerStage({
     };
 
     const pauseLoop = () => {
-      pausedForFocus = true;
-      cancelAnimationFrame(rafId);
-      window.clearTimeout(timeoutId);
+      pausedForHidden = true;
       window.clearTimeout(resumeTimer);
+      cancelPending();
     };
 
     const resumeLoop = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || contextLost) return;
       window.clearTimeout(resumeTimer);
-      // Small settle delay lets Windows DWM / WebView2 finish GPU surface swap after Alt+Tab
+      // Small settle delay lets Windows DWM / WebView2 finish GPU surface swap after restoring a hidden window
       resumeTimer = window.setTimeout(() => {
-        if (disposed || document.hidden) return;
-        pausedForFocus = false;
+        if (disposed || document.hidden || contextLost) return;
+        pausedForHidden = false;
         const r = container.getBoundingClientRect();
         if (r.width >= 2 && r.height >= 2) {
           try {
@@ -345,8 +357,10 @@ export function VisualizerStage({
             // Ignore transient resize errors
           }
         }
-        lastTime = performance.now();
-        scheduleNext();
+        if (!loopScheduled) {
+          lastTime = performance.now();
+          scheduleNext();
+        }
       }, 65);
     };
 
@@ -355,25 +369,31 @@ export function VisualizerStage({
       else resumeLoop();
     };
 
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('blur', pauseLoop);
-    window.addEventListener('focus', resumeLoop);
+    // Never pause on window blur so the visualizer keeps animating when unfocused / side-by-side;
+    // on focus, only ensure the loop is running if it had been suspended while hidden.
+    const onFocus = () => {
+      if (disposed || document.hidden || contextLost) return;
+      if (pausedForHidden || !loopScheduled) {
+        resumeLoop();
+      }
+    };
 
-    if (!pausedForFocus) {
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+
+    if (canRun()) {
       tick();
     }
 
     return () => {
       disposed = true;
       processorRef.current = null;
-      cancelAnimationFrame(rafId);
-      window.clearTimeout(timeoutId);
       window.clearTimeout(resumeTimer);
+      cancelPending();
       canvasEl?.removeEventListener('webglcontextlost', handleContextLost);
       canvasEl?.removeEventListener('webglcontextrestored', handleContextRestored);
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('blur', pauseLoop);
-      window.removeEventListener('focus', resumeLoop);
+      window.removeEventListener('focus', onFocus);
       resizeObserver.disconnect();
       try {
         plugin.dispose();

@@ -2,14 +2,17 @@ import { initializeApp, getApps } from 'firebase/app';
 import {
   browserLocalPersistence,
   browserSessionPersistence,
+  createUserWithEmailAndPassword,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
   inMemoryPersistence,
   setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
   signOut,
+  updateProfile,
   UserCredential,
 } from 'firebase/auth';
 import {
@@ -82,6 +85,7 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     typeof window !== 'undefined' ? window.location.hostname || window.location.origin : 'unknown';
   const projectId = firebaseConfig.projectId;
   const authSettingsUrl = `https://console.firebase.google.com/project/${projectId}/authentication/settings`;
+  const providersUrl = `https://console.firebase.google.com/project/${projectId}/authentication/providers`;
   const isTauriHost = isTauriDesktopHost();
 
   if (code === 'auth/unauthorized-domain') {
@@ -89,11 +93,11 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       code,
       title: 'Domain Not Authorized for Google Sign-In',
       detail: isTauriHost
-        ? `Google Sign-In inside the Windows desktop app runs on "${currentHost}", which is not authorized in Firebase yet (and Google blocks OAuth inside embedded WebViews).`
+        ? `Google Sign-In inside the Windows desktop app runs on "${currentHost}", which Google blocks inside embedded WebViews.`
         : `Host "${currentHost}" is not in Firebase Auth's Authorized Domains list yet. No paid plan or extra API key is needed.`,
       actionHint: isTauriHost
-        ? 'Create an instant local @FAZE profile right above (works immediately offline/desktop), OR click "Open Web Studio in Browser" for 1-click Google Sign-In, OR add "tauri.localhost" in Firebase Auth Settings.'
-        : `Open Firebase Auth Settings and add "${currentHost}" under Authorized domains, then click Retry.`,
+        ? 'Use Email & Password Sign-In below (works natively inside the Windows desktop app once enabled in Firebase Console → Authentication → Sign-in method), OR open FAZER in Chrome/Edge.'
+        : `Open Firebase Auth Settings → Authorized domains, add "${currentHost}", and retry — or use Email & Password Sign-In below.`,
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
@@ -111,8 +115,8 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
         ? 'Windows WebView2 on tauri.localhost blocks Google OAuth popups and third-party redirect cookies.'
         : 'Your browser or embedded frame blocked the Google Sign-In popup window.',
       actionHint: isTauriHost
-        ? 'Create a local @FAZE account right above for instant desktop use, or click "Open Web Studio in Browser" for 1-click Google Sign-In.'
-        : 'Allow popups for this site, open in a full browser tab, or use Redirect Sign-In below.',
+        ? 'Use Email & Password Sign-In below (zero popups — works directly inside the desktop app), or click "Open in Chrome / Edge".'
+        : 'Open FAZER in a full browser tab, allow popups, or use Email & Password Sign-In below.',
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
@@ -126,25 +130,63 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       code,
       title: 'Sign-In Window Closed Before Finishing',
       detail:
-        'The Google Sign-In window closed before returning credentials. If the popup flashed and closed immediately, third-party cookies or WebView popup sandboxing may be blocking it.',
+        'The Google Sign-In window closed before returning credentials. Inside an iframe or desktop WebView, third-party cookies often close the popup immediately.',
       actionHint:
-        'Retry popup sign-in or click "Use Redirect Sign-In" below for full-window authentication.',
+        'Open FAZER in a full browser tab, or use Email & Password Sign-In below (never requires popups).',
       currentHost,
       projectId,
-      consoleUrl: isTauriHost ? authSettingsUrl : undefined,
-      canUseRedirect: true,
+      consoleUrl: isTauriHost ? providersUrl : undefined,
+      canUseRedirect: !isTauriHost,
     };
   }
 
   if (code === 'auth/operation-not-allowed') {
     return {
       code,
-      title: 'Google Sign-In Provider Not Enabled',
-      detail: `Google Sign-In is disabled in Firebase project ${projectId}.`,
-      actionHint: 'Enable the Google provider under Firebase Authentication → Sign-in method.',
+      title: 'Sign-In Provider Not Enabled in Firebase',
+      detail: `This sign-in method is currently disabled in Firebase project ${projectId}.`,
+      actionHint:
+        'Open Firebase Console → Authentication → Sign-in method, enable Email/Password (and Google), click Save, and retry.',
       currentHost,
       projectId,
-      consoleUrl: `https://console.firebase.google.com/project/${projectId}/authentication/providers`,
+      consoleUrl: providersUrl,
+    };
+  }
+
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return {
+      code,
+      title: 'Incorrect Email or Password',
+      detail: 'No matching account was found with that email and password.',
+      actionHint: 'Double-check your password, or switch to "Create Account" to register this email.',
+      currentHost,
+      projectId,
+    };
+  }
+
+  if (code === 'auth/email-already-in-use') {
+    return {
+      code,
+      title: 'Email Already Registered',
+      detail: 'An account with this email already exists.',
+      actionHint: 'Switch to "Sign In" with your existing password.',
+      currentHost,
+      projectId,
+    };
+  }
+
+  if (code === 'auth/weak-password') {
+    return {
+      code,
+      title: 'Password Too Short',
+      detail: 'Firebase requires passwords to be at least 6 characters long.',
+      actionHint: 'Enter a password of 6 or more characters and try again.',
+      currentHost,
+      projectId,
     };
   }
 
@@ -166,11 +208,11 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     title: 'Firebase Sign-In Failed',
     detail: rawMessage || 'Unexpected authentication error.',
     actionHint:
-      'No paid subscription is needed — check authorized domains in Firebase Console or try Redirect Sign-In.',
+      'Open Firebase Console → Authentication → Settings to check Authorized Domains, or enable Email/Password under Sign-in method.',
     currentHost,
     projectId,
     consoleUrl: authSettingsUrl,
-    canUseRedirect: true,
+    canUseRedirect: !isTauriHost,
   };
 }
 
@@ -260,6 +302,29 @@ export async function signInWithGoogle(loginHint?: string): Promise<UserCredenti
 export async function signInWithGoogleRedirect(loginHint?: string): Promise<void> {
   await ensureAuthPersistence();
   await signInWithRedirect(auth, buildGoogleProvider(loginHint));
+}
+
+export async function signInWithEmail(email: string, password: string): Promise<UserCredential> {
+  await ensureAuthPersistence();
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function signUpWithEmail(
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<UserCredential> {
+  await ensureAuthPersistence();
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cleanName = (displayName || '').trim();
+  if (cleanName) {
+    try {
+      await updateProfile(cred.user, { displayName: cleanName });
+    } catch {
+      // Non-fatal if displayName update fails
+    }
+  }
+  return cred;
 }
 
 export async function resolveGoogleRedirectSignIn(): Promise<UserCredential | null> {

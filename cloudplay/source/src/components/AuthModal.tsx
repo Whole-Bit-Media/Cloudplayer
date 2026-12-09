@@ -30,6 +30,8 @@ interface AuthModalProps {
   activeAccount: StoredAccountProfile | null;
   onSignInGoogle: (loginHint?: string) => Promise<void>;
   onSignInRedirect: (loginHint?: string) => Promise<void>;
+  onSignInEmail: (email: string, password: string) => Promise<void>;
+  onSignUpEmail: (email: string, password: string, displayName?: string) => Promise<void>;
   onSignOut: () => Promise<void>;
   onCreateLocalAccount: (username: string) => void;
   onSwitchAccount: (account: StoredAccountProfile) => void;
@@ -47,6 +49,8 @@ export function AuthModal({
   activeAccount,
   onSignInGoogle,
   onSignInRedirect,
+  onSignInEmail,
+  onSignUpEmail,
   onSignOut,
   onCreateLocalAccount,
   onSwitchAccount,
@@ -54,6 +58,10 @@ export function AuthModal({
   onClearAuthError,
 }: AuthModalProps) {
   const [localHandle, setLocalHandle] = useState('');
+  const [emailMode, setEmailMode] = useState<'signin' | 'signup'>('signin');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [displayNameInput, setDisplayNameInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [copiedHost, setCopiedHost] = useState(false);
 
@@ -77,6 +85,22 @@ export function AuthModal({
     setBusy(true);
     try {
       await onSignInRedirect();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailInput.trim() || passwordInput.length < 6) return;
+    setBusy(true);
+    try {
+      if (emailMode === 'signup') {
+        await onSignUpEmail(emailInput.trim(), passwordInput, displayNameInput.trim() || undefined);
+      } else {
+        await onSignInEmail(emailInput.trim(), passwordInput);
+      }
+      setPasswordInput('');
     } finally {
       setBusy(false);
     }
@@ -121,7 +145,7 @@ export function AuthModal({
                   ? `Signed into Cloud as @${myFazeHandle || user.displayName || 'Listener'}`
                   : activeAccount
                     ? `Using local FAZE profile @${activeAccount.fazeHandle}`
-                    : 'Sign in with Google for live online streaming or create an instant @FAZE profile'}
+                    : 'Sign in with Email or Google for live Jams & streaming, or use a local @FAZE profile'}
               </p>
             </div>
           </div>
@@ -135,7 +159,7 @@ export function AuthModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 max-h-[80vh] overflow-y-auto text-xs">
+        <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto text-xs">
           {/* Active Cloud Session Card */}
           {user ? (
             <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3.5 flex items-center justify-between gap-3">
@@ -162,72 +186,158 @@ export function AuthModal({
               </button>
             </div>
           ) : (
-            <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-3">
-              <div className="font-semibold text-[#F3F4F6]">
-                1. Cloud Google Account (Live Jams, Proxy Vine &amp; Online Streaming)
-              </div>
-              <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-                {isTauri
-                  ? 'Windows WebView2 blocks Google OAuth popups inside tauri.localhost. Open FAZER Web Studio in Chrome/Edge for 1-click Google sign-in, or use an instant @FAZE profile below.'
-                  : inIframe
-                    ? 'Running inside an embedded preview frame — if the Google popup is blocked, open the app directly in a full browser tab.'
-                    : 'Sign in with Google to go online, alert other FAZE users, and sync public playlists to the Proxy Vine.'}
-              </p>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {!isTauri ? (
-                  <>
+            <>
+              {/* Email & Password Cloud Sign-In (works everywhere including Desktop MSI & iframe!) */}
+              <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-[#F3F4F6]">
+                    1. Email &amp; Password (Works on Desktop MSI &amp; Web)
+                  </div>
+                  <div className="inline-flex rounded-md bg-[#0B0C0E] border border-white/10 p-0.5 text-[11px]">
                     <button
                       type="button"
-                      disabled={busy}
-                      onClick={() => void handleGooglePopup()}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
+                      onClick={() => setEmailMode('signin')}
+                      className={`px-2 py-0.5 rounded ${
+                        emailMode === 'signin'
+                          ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                          : 'text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEmailMode('signup')}
+                      className={`px-2 py-0.5 rounded ${
+                        emailMode === 'signup'
+                          ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                          : 'text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
+                </div>
+
+                <form onSubmit={(e) => void handleEmailSubmit(e)} className="space-y-2">
+                  {emailMode === 'signup' && (
+                    <input
+                      type="text"
+                      value={displayNameInput}
+                      onChange={(e) => setDisplayNameInput(e.target.value)}
+                      placeholder="Display name / @FAZE handle (optional)"
+                      className="w-full rounded-lg bg-[#0B0C0E] border border-white/15 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+                    />
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="email"
+                      required
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="Email address"
+                      className="rounded-lg bg-[#0B0C0E] border border-white/15 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+                    />
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={passwordInput}
+                      onChange={(e) => setPasswordInput(e.target.value)}
+                      placeholder="Password (6+ chars)"
+                      className="rounded-lg bg-[#0B0C0E] border border-white/15 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[10px] text-[#6B7280]">
+                      Zero popups — requires Email/Password enabled in Firebase Auth.
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={busy || !emailInput.trim() || passwordInput.length < 6}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40 whitespace-nowrap"
                     >
                       <LogIn className="w-3.5 h-3.5" />
-                      <span>{busy ? 'Opening Google…' : 'Sign In with Google'}</span>
+                      <span>
+                        {busy
+                          ? 'Working…'
+                          : emailMode === 'signup'
+                            ? 'Create Cloud Account'
+                            : 'Sign In'}
+                      </span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleGoogleRedirect()}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#E5E7EB] hover:text-white disabled:opacity-50"
-                    >
-                      <span>Redirect Sign-In</span>
-                    </button>
-                    {inIframe && (
-                      <a
-                        href={window.location.href}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-[#E08E45]/45 text-[#E08E45] hover:bg-[#E08E45]/15"
+                  </div>
+                </form>
+              </div>
+
+              {/* Google Sign-In */}
+              <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-2.5">
+                <div className="font-semibold text-[#F3F4F6]">
+                  2. Google Sign-In (Full Browser Tab)
+                </div>
+                <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
+                  {isTauri
+                    ? 'Windows WebView2 blocks Google OAuth popups on tauri.localhost. Use Email & Password above inside the desktop app, or open FAZER in Chrome/Edge.'
+                    : inIframe
+                      ? 'Inside an embedded preview frame, browsers often block Google popups — open in a full tab for 1-click Google Sign-In.'
+                      : 'Sign in with Google to go online, alert other FAZE users, and sync public playlists to the Proxy Vine.'}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isTauri ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleGooglePopup()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#1C212C] border border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-50"
+                      >
+                        <LogIn className="w-3.5 h-3.5" />
+                        <span>{busy ? 'Opening Google…' : 'Sign In with Google'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleGoogleRedirect()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#E5E7EB] hover:text-white disabled:opacity-50"
+                      >
+                        <span>Redirect Sign-In</span>
+                      </button>
+                      {inIframe && (
+                        <a
+                          href={window.location.href}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1C212C] border border-[#E08E45]/45 text-[#E08E45] hover:bg-[#E08E45]/15"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open in Full Tab</span>
+                        </a>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void openExternalUrl(HOSTED_STUDIO_URL)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#1C212C] border border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open in Full Tab</span>
-                      </a>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void openExternalUrl(HOSTED_STUDIO_URL)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Open in Chrome / Edge for Google Sign-In</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleGooglePopup()}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#D1D5DB] hover:text-white"
-                    >
-                      <span>Try In-App Popup</span>
-                    </button>
-                  </>
-                )}
+                        <span>Open in Chrome / Edge</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleGooglePopup()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#D1D5DB] hover:text-white"
+                      >
+                        <span>Try In-App Popup</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
+            </>
           )}
 
           {/* Live Error Diagnostic Card */}
@@ -280,10 +390,10 @@ export function AuthModal({
             </div>
           )}
 
-          {/* Option 2: Instant Local @FAZE Profile */}
+          {/* Option 3: Instant Local @FAZE Profile */}
           <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-3">
             <div className="font-semibold text-[#F3F4F6]">
-              2. Instant @FAZE Profile (Works Everywhere — Desktop MSI &amp; Offline)
+              3. Instant @FAZE Profile (Offline &amp; Local Library)
             </div>
             <form onSubmit={handleCreateLocal} className="flex items-center gap-2">
               <div className="flex-1 flex items-center rounded-lg bg-[#0B0C0E] border border-white/15 focus-within:border-[#E08E45] px-2.5 py-1.5">

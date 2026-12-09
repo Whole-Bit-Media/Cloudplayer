@@ -5,7 +5,6 @@ import {
   BellRing,
   Check,
   CheckCircle2,
-  Clock,
   Disc3,
   Download,
   ExternalLink,
@@ -16,7 +15,6 @@ import {
   GripVertical,
   Headphones,
   Heart,
-  HelpCircle,
   Layers,
   ListMusic,
   ListPlus,
@@ -79,9 +77,11 @@ import {
   describeFirebaseAuthError,
   FirebaseAuthDiagnostic,
   resolveGoogleRedirectSignIn,
+  signInWithEmail,
   signInWithGoogle,
   signInWithGoogleRedirect,
   signOutUser,
+  signUpWithEmail,
 } from './social/firebase';
 import {
   acceptReceiverLiveStream,
@@ -201,10 +201,16 @@ function formatClock(sec: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
+const MODE_LABELS: Record<PlayMode, string> = {
+  playlist: 'In Order',
+  random: 'Shuffle All',
+  sources: 'Checked Only',
+};
+
 const MODE_HINTS: Record<PlayMode, string> = {
-  playlist: 'Plays queue in order, or library sequentially when empty.',
-  random: 'Shuffles across all sources, deduplicating matching copies.',
-  sources: 'Shuffles only the ticked sources above, keeping others as fallbacks.',
+  playlist: 'In Order: plays your Queue top-to-bottom (or active playlist sequentially).',
+  random: 'Shuffle All: shuffles across all connected sources, skipping duplicates.',
+  sources: 'Checked Only: shuffles only the sources with a checkmark ticked above.',
 };
 
 export default function App() {
@@ -1312,6 +1318,44 @@ export default function App() {
     [showNotice]
   );
 
+  const handleSignInEmail = useCallback(
+    async (email: string, password: string) => {
+      setAuthError(null);
+      try {
+        const cred = await signInWithEmail(email, password);
+        setAuthError(null);
+        setAuthModalOpen(false);
+        showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        setAuthModalOpen(true);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
+      }
+    },
+    [showNotice]
+  );
+
+  const handleSignUpEmail = useCallback(
+    async (email: string, password: string, displayName?: string) => {
+      setAuthError(null);
+      try {
+        const cred = await signUpWithEmail(email, password, displayName);
+        setAuthError(null);
+        setAuthModalOpen(false);
+        showNotice(
+          `Created cloud account for ${displayName || cred.user.displayName || cred.user.email || 'Listener'}`
+        );
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        setAuthModalOpen(true);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
+      }
+    },
+    [showNotice]
+  );
+
   const handleUpdateIncomingShareLimit = useCallback(
     (limit: number) => {
       const clean = Math.max(1, Math.min(50, Math.floor(Number.isFinite(limit) ? limit : 5)));
@@ -2354,7 +2398,7 @@ export default function App() {
   }, [localProvider, player, showNotice]);
 
   // Full-window drag & drop: supports BOTH internal track drags (drop anywhere in window to mix)
-  // AND external OS file drops (audio/video/images/playlists) without overlapping!
+  // AND external OS file/folder drops (audio/video/images/playlists) without overlapping!
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     if (isTrackDragEvent(e.dataTransfer)) {
@@ -2369,9 +2413,17 @@ export default function App() {
       }
       return;
     }
-    const hasFiles = Array.from(e.dataTransfer.types ?? []).includes('Files');
-    if (hasFiles && !isDraggingFiles) {
-      setIsDraggingFiles(true);
+    const types = Array.from(e.dataTransfer.types ?? []);
+    const hasFiles = types.includes('Files') || types.includes('application/x-moz-file');
+    if (hasFiles) {
+      try {
+        e.dataTransfer.dropEffect = 'copy';
+      } catch {
+        // Ignore browser dropEffect restrictions
+      }
+      if (!isDraggingFiles) {
+        setIsDraggingFiles(true);
+      }
     }
   };
   const handleDragLeave = (e: React.DragEvent) => {
@@ -2408,8 +2460,76 @@ export default function App() {
       return;
     }
 
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      void handleAddFiles(e.dataTransfer.files);
+    // Recursively extract both files and dropped folders from desktop via webkitGetAsEntry
+    const dtItems = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+    const fallbackFiles = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+
+    type WebkitEntryLike = {
+      isFile: boolean;
+      isDirectory: boolean;
+      file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+      createReader?: () => {
+        readEntries: (cb: (entries: WebkitEntryLike[]) => void, err?: (e: unknown) => void) => void;
+      };
+    };
+
+    const entries: WebkitEntryLike[] = [];
+    for (const item of dtItems) {
+      const getter = (item as DataTransferItem & { webkitGetAsEntry?: () => WebkitEntryLike | null })
+        .webkitGetAsEntry;
+      if (typeof getter === 'function') {
+        const entry = getter.call(item);
+        if (entry) entries.push(entry);
+      }
+    }
+
+    if (entries.some((ent) => ent.isDirectory)) {
+      const collectEntryFiles = async (entry: WebkitEntryLike, out: File[]): Promise<void> => {
+        if (entry.isFile && typeof entry.file === 'function') {
+          await new Promise<void>((resolve) => {
+            entry.file!(
+              (f) => {
+                out.push(f);
+                resolve();
+              },
+              () => resolve()
+            );
+          });
+          return;
+        }
+        if (entry.isDirectory && typeof entry.createReader === 'function') {
+          const reader = entry.createReader();
+          while (true) {
+            const batch = await new Promise<WebkitEntryLike[]>((resolve) => {
+              reader.readEntries(
+                (list) => resolve(list),
+                () => resolve([])
+              );
+            });
+            if (batch.length === 0) break;
+            for (const child of batch) {
+              await collectEntryFiles(child, out);
+            }
+          }
+        }
+      };
+
+      void (async () => {
+        const collected: File[] = [];
+        for (const ent of entries) {
+          await collectEntryFiles(ent, collected);
+        }
+        if (collected.length > 0) {
+          await handleAddFiles(collected);
+        } else if (fallbackFiles.length > 0) {
+          await handleAddFiles(fallbackFiles);
+        }
+      })();
+      return;
+    }
+
+    if (fallbackFiles.length > 0) {
+      void handleAddFiles(fallbackFiles);
     }
   };
 
@@ -2814,10 +2934,19 @@ export default function App() {
 
   const handleDropTrackOnSmallQueue = useCallback(
     (e: React.DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
       setQueueDragOver(false);
       setDraggingTrackTitle(null);
+      // Let external desktop file/folder drops bubble up to the full-window handleDrop handler
+      if (!isTrackDragEvent(e.dataTransfer)) {
+        if (
+          (e.dataTransfer.files && e.dataTransfer.files.length > 0) ||
+          Array.from(e.dataTransfer.types ?? []).includes('Files')
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      e.stopPropagation();
       const parsed = parseDraggedTrack(e.dataTransfer);
       const active = getActiveDraggedTrack();
       clearActiveDraggedTrack();
@@ -2839,17 +2968,6 @@ export default function App() {
     },
     [player, catalog, savedPlaylists, showNotice, triggerAiSimilarQueueMix]
   );
-
-  const handleCreateSidebarPlaylist = () => {
-    const created = playlists.create(newListName, []);
-    setSavedPlaylists(playlists.list());
-    setNewListName('');
-    setCreatingList(false);
-    setViewingHistory(false);
-    setActivePlaylistId(created.id);
-    setActiveTab('library');
-    showNotice(`Created empty playlist "${created.name}"`);
-  };
 
   const handleExportHistory = (format: 'jsonl' | 'json') => {
     const content = format === 'jsonl' ? history.exportJsonl() : history.exportJson();
@@ -3248,10 +3366,10 @@ export default function App() {
       {/* Main Workspace: Sidebar + Content Viewport */}
       {!compactChameleon && (
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Navigation & Audio Control Sidebar */}
-        <aside className="w-64 shrink-0 border-r border-white/[0.07] fazer-rail flex flex-col overflow-y-auto px-4 py-5 space-y-6">
-          {/* Sources */}
-          <section className="space-y-2.5">
+        {/* Left Navigation & Expanded Queue Sidebar */}
+        <aside className="w-80 xl:w-[340px] shrink-0 border-r border-white/[0.07] fazer-rail flex flex-col overflow-hidden px-4 py-4 gap-4">
+          {/* Connected Sources */}
+          <section className="space-y-2.5 shrink-0">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
                 Connected Sources
@@ -3265,7 +3383,7 @@ export default function App() {
               </button>
             </div>
 
-            <ul className="space-y-1">
+            <ul className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
               {player
                 .getProviders()
                 .filter((p) => p.authState() === 'connected')
@@ -3291,7 +3409,7 @@ export default function App() {
                           type="checkbox"
                           checked={enabled}
                           onChange={() => player.toggleSourceEnabled(id)}
-                          aria-label={`Include ${p.descriptor.name} in Sources mode`}
+                          aria-label={`Include ${p.descriptor.name} in Checked Only shuffle`}
                           className="accent-[#E08E45] rounded cursor-pointer shrink-0"
                         />
                         <button
@@ -3388,177 +3506,10 @@ export default function App() {
             )}
           </section>
 
-          {/* Play Mode Segmented Selector */}
-          <section className="space-y-2">
-            <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">Play Mode</h2>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.06]">
-              {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => {
-                    player.setMode(mode);
-                    saveSettings({ playMode: mode });
-                  }}
-                  className={`py-1.5 text-xs font-medium rounded capitalize transition-colors whitespace-nowrap ${
-                    queueSnap.mode === mode
-                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                      : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
-                  }`}
-                >
-                  {mode}
-                </button>
-              ))}
-            </div>
-            <p className="text-[11px] text-[#6B7280] leading-relaxed">
-              {MODE_HINTS[queueSnap.mode]}
-            </p>
-          </section>
-
-          {/* Saved Playlists & Listening History */}
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <div
-                className="relative flex items-center gap-1.5"
-                onMouseEnter={() => setShowSidebarItunesTip(true)}
-                onMouseLeave={() => setShowSidebarItunesTip(false)}
-              >
-                <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">Playlists</h2>
-                <button
-                  type="button"
-                  onClick={() => setShowSidebarItunesTip((v) => !v)}
-                  className="text-[#6B7280] hover:text-[#9CA3AF] transition-colors"
-                  aria-label="Where are iTunes playlists kept?"
-                  title="Where are iTunes playlists kept?"
-                >
-                  <HelpCircle className="w-3.5 h-3.5" />
-                </button>
-                {showSidebarItunesTip && (
-                  <div className="absolute left-0 top-full mt-1.5 z-40 w-60 rounded-lg bg-[#232730] border border-white/15 p-3 text-[11px] text-[#D1D5DB] shadow-2xl space-y-1.5 leading-relaxed">
-                    <div className="font-semibold text-[#F3F4F6]">iTunes Playlist Location</div>
-                    <p className="text-[#9CA3AF]">
-                      <strong className="text-[#D1D5DB]">Win:</strong>{' '}
-                      <span className="font-mono text-[10px]">
-                        Music\iTunes\iTunes Music Library.xml
-                      </span>
-                    </p>
-                    <p className="text-[#9CA3AF]">
-                      <strong className="text-[#D1D5DB]">Mac:</strong>{' '}
-                      <span className="font-mono text-[10px]">
-                        ~/Music/iTunes/iTunes Music Library.xml
-                      </span>
-                    </p>
-                    <p className="text-[#9CA3AF]">
-                      Or export via iTunes: File → Library → Export Playlist (.m3u8) and drop it here.
-                    </p>
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setCreatingList((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs text-[#E08E45] hover:text-[#EB9F59]"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>New</span>
-              </button>
-            </div>
-
-            {creatingList && (
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  autoFocus
-                  value={newListName}
-                  onChange={(e) => setNewListName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleCreateSidebarPlaylist();
-                    if (e.key === 'Escape') setCreatingList(false);
-                  }}
-                  placeholder="Playlist name…"
-                  className="flex-1 min-w-0 rounded-md bg-[#0B0C0E] border border-white/15 px-2.5 py-1 text-xs text-[#F3F4F6] focus:outline-none focus:border-[#E08E45]"
-                />
-                <button
-                  type="button"
-                  onClick={handleCreateSidebarPlaylist}
-                  className="px-2.5 py-1 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E]"
-                >
-                  Add
-                </button>
-              </div>
-            )}
-
-            <ul className="space-y-0.5">
-              {/* Interactive Listening History Playlist */}
-              <li>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setViewingHistory(true);
-                    setActivePlaylistId(null);
-                    setSourceFilterId(null);
-                    setSelectedArtist(null);
-                    setSelectedAlbum(null);
-                    setActiveTab('library');
-                  }}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors ${
-                    viewingHistory && activeTab === 'library'
-                      ? 'bg-[#1C2029] text-[#F3F4F6] font-medium'
-                      : 'text-[#D1D5DB] hover:bg-white/[0.03]'
-                  }`}
-                >
-                  <span className="inline-flex items-center gap-2 min-w-0">
-                    <Clock className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
-                    <span className="truncate">Listening History</span>
-                  </span>
-                  <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-                    {historyCount}
-                  </span>
-                </button>
-              </li>
-
-              {savedPlaylists.map((pl) => {
-                const active = !viewingHistory && activePlaylistId === pl.id && activeTab === 'library';
-                return (
-                  <li key={pl.id}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setViewingHistory(false);
-                        setActivePlaylistId(pl.id);
-                        setSourceFilterId(null);
-                        setSelectedArtist(null);
-                        setSelectedAlbum(null);
-                        setActiveTab('library');
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors ${
-                        active
-                          ? 'bg-[#1C2029] text-[#F3F4F6] font-medium'
-                          : 'text-[#D1D5DB] hover:bg-white/[0.03]'
-                      }`}
-                    >
-                      <span className="inline-flex items-center gap-2 min-w-0">
-                        {pl.id === FAVORITES_ID ? (
-                          <Heart className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
-                        ) : (
-                          <ListMusic className="w-3.5 h-3.5 text-[#6B7280] shrink-0" />
-                        )}
-                        <span className="truncate">{pl.name}</span>
-                      </span>
-                      <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-                        {pl.tracks.length}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-
-          {/* Active Small Queue — Play, Drag for AI Similar Mixing, & Save to Playlist */}
+          {/* Expanded Queue — Full Remaining Height & Width */}
           <section
             onDragOver={(e) => {
-              if (e.dataTransfer.types.includes(TRACK_DRAG_MIME) || e.dataTransfer.types.includes('text/plain')) {
+              if (isTrackDragEvent(e.dataTransfer)) {
                 e.preventDefault();
                 if (!queueDragOver) setQueueDragOver(true);
               }
@@ -3567,15 +3518,15 @@ export default function App() {
               if (queueDragOver) setQueueDragOver(false);
             }}
             onDrop={handleDropTrackOnSmallQueue}
-            className={`space-y-2 flex-1 min-h-[160px] flex flex-col rounded-lg transition-colors ${
-              queueDragOver ? 'bg-[#E08E45]/10 ring-1 ring-[#E08E45] p-1.5 -m-1.5' : ''
+            className={`space-y-2.5 flex-1 min-h-0 flex flex-col pt-3 border-t border-white/[0.07] rounded-lg transition-colors ${
+              queueDragOver ? 'bg-[#E08E45]/10 ring-1 ring-[#E08E45] p-2 -mx-1' : ''
             }`}
           >
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-display font-semibold text-[#9CA3AF] truncate">
+            <div className="flex items-center justify-between gap-2 shrink-0">
+              <h2 className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
                 Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
               </h2>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 shrink-0">
                 {(queueSnap.current || queueSnap.upNext.length > 0) && (
                   <button
                     type="button"
@@ -3583,7 +3534,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 text-[11px] text-[#E08E45] hover:text-[#EB9F59]"
                     title="Save current queue as a new playlist"
                   >
-                    <ListPlus className="w-3 h-3" />
+                    <ListPlus className="w-3.5 h-3.5" />
                     <span>Save List</span>
                   </button>
                 )}
@@ -3595,7 +3546,8 @@ export default function App() {
                       setActiveQueuePlaylistId(null);
                       setQueueSnap(player.getQueueSnapshot());
                     }}
-                    className="text-xs text-[#6B7280] hover:text-[#D1D5DB]"
+                    className="text-[11px] text-[#6B7280] hover:text-[#D1D5DB]"
+                    title="Remove queued tracks to start a fresh queue"
                   >
                     Clear
                   </button>
@@ -3604,19 +3556,21 @@ export default function App() {
             </div>
 
             {aiMatchingTrackId && (
-              <div className="px-2 py-1 rounded bg-[#E08E45]/10 border border-[#E08E45]/30 text-[11px] text-[#E08E45] flex items-center gap-1.5">
+              <div className="px-2.5 py-1.5 rounded bg-[#E08E45]/10 border border-[#E08E45]/30 text-[11px] text-[#E08E45] flex items-center gap-1.5 shrink-0">
                 <Sparkles className="w-3 h-3 animate-pulse shrink-0" />
                 <span className="truncate">AI placing similar tracks in queue…</span>
               </div>
             )}
 
             {!queueSnap.current && queueSnap.upNext.length === 0 && queueSnap.past.length === 0 ? (
-              <p className="text-[11px] text-[#4B5563]">
-                Play songs here or drag a track onto the queue for AI similar-song mixing.
-              </p>
+              <div className="flex-1 flex items-center justify-center rounded-lg border border-dashed border-white/[0.08] bg-[#0B0C0E]/50 p-4 text-center">
+                <p className="text-xs text-[#6B7280] leading-relaxed">
+                  Play any song, or drag tracks here for AI similar-song mixing.
+                </p>
+              </div>
             ) : (
-              <div className="space-y-1.5 overflow-y-auto max-h-56 pr-1">
-                {queueSnap.past.slice(-2).map((t, i) => (
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
+                {queueSnap.past.slice(-3).map((t, i) => (
                   <div
                     key={`qp-${t.id}-${i}`}
                     draggable
@@ -3630,7 +3584,7 @@ export default function App() {
                       clearActiveDraggedTrack();
                       setDraggingTrackTitle(null);
                     }}
-                    className="group flex items-center gap-1 px-2 py-1 rounded hover:bg-white/[0.04] transition-colors opacity-65"
+                    className="group flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors opacity-65"
                   >
                     <div
                       role="button"
@@ -3650,7 +3604,7 @@ export default function App() {
                       className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
                       title="Add to playlist"
                     >
-                      <Plus className="w-3 h-3" />
+                      <Plus className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 ))}
@@ -3671,7 +3625,7 @@ export default function App() {
                       clearActiveDraggedTrack();
                       setDraggingTrackTitle(null);
                     }}
-                    className="px-2.5 py-1.5 rounded-md bg-[#E08E45]/12 border border-[#E08E45]/40 flex items-start justify-between gap-1.5 cursor-grab"
+                    className="px-3 py-2 rounded-lg bg-[#E08E45]/12 border border-[#E08E45]/45 flex items-start justify-between gap-2 cursor-grab"
                     title="Drag anywhere in window to mix similar songs or click + to collect"
                   >
                     <div className="min-w-0 flex-1">
@@ -3679,7 +3633,7 @@ export default function App() {
                         <GripVertical className="w-2.5 h-2.5 opacity-75" />
                         <span>Now Playing</span>
                       </div>
-                      <div className="text-xs font-medium text-[#F3F4F6] truncate">
+                      <div className="text-xs font-medium text-[#F3F4F6] truncate mt-0.5">
                         {queueSnap.current.title}
                       </div>
                       <div className="text-[11px] text-[#9CA3AF] truncate">
@@ -3697,7 +3651,7 @@ export default function App() {
                   </div>
                 )}
 
-                {queueSnap.upNext.slice(0, 8).map((t, i) => (
+                {queueSnap.upNext.slice(0, 50).map((t, i) => (
                   <div
                     key={`q-${t.id}-${i}`}
                     draggable
@@ -3711,7 +3665,7 @@ export default function App() {
                       clearActiveDraggedTrack();
                       setDraggingTrackTitle(null);
                     }}
-                    className="group flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/[0.04] transition-colors cursor-grab"
+                    className="group flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-grab"
                   >
                     <GripVertical className="w-3 h-3 text-[#4B5563] shrink-0" />
                     <div
@@ -3723,7 +3677,7 @@ export default function App() {
                       }}
                       className="flex-1 min-w-0 text-left cursor-pointer"
                     >
-                      <div className="text-xs text-[#D1D5DB] truncate">{t.title}</div>
+                      <div className="text-xs text-[#E5E7EB] truncate">{t.title}</div>
                       <div className="text-[11px] text-[#6B7280] truncate">
                         {t.artist} · {getTrackOriginLabel(t).primary}
                       </div>
@@ -3734,7 +3688,7 @@ export default function App() {
                       className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45] shrink-0"
                       title="Add to playlist"
                     >
-                      <Plus className="w-3 h-3" />
+                      <Plus className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 ))}
@@ -3742,34 +3696,32 @@ export default function App() {
             )}
           </section>
 
-          {/* Per-Device JSONL History Export */}
-          <section className="pt-3 border-t border-white/[0.06] space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[#9CA3AF]">History Sync</span>
-              <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-                {historyCount} plays
-              </span>
+          {/* Play Mode Segmented Selector — Anchored at Bottom */}
+          <section className="shrink-0 pt-3 border-t border-white/[0.07] space-y-2">
+            <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">Play Mode</h2>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.06]">
+              {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => {
+                    player.setMode(mode);
+                    saveSettings({ playMode: mode });
+                  }}
+                  className={`py-1.5 px-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                    queueSnap.mode === mode
+                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                      : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                  }`}
+                  title={MODE_HINTS[mode]}
+                >
+                  {MODE_LABELS[mode]}
+                </button>
+              ))}
             </div>
-            <div className="text-[10px] font-mono text-[#6B7280] truncate" title={history.getDeviceFilename()}>
-              {history.getDeviceFilename()}
-            </div>
-            <div className="flex items-center gap-3 text-xs">
-              <button
-                type="button"
-                onClick={() => handleExportHistory('jsonl')}
-                className="text-[#E08E45] hover:text-[#EB9F59] transition-colors"
-              >
-                Export JSONL
-              </button>
-              <span className="text-[#4B5563]" aria-hidden="true">·</span>
-              <button
-                type="button"
-                onClick={() => handleExportHistory('json')}
-                className="text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
-              >
-                JSON
-              </button>
-            </div>
+            <p className="text-[11px] text-[#6B7280] leading-relaxed">
+              {MODE_HINTS[queueSnap.mode]}
+            </p>
           </section>
         </aside>
 
@@ -4325,6 +4277,8 @@ export default function App() {
         activeAccount={activeAccount}
         onSignInGoogle={handleSignIn}
         onSignInRedirect={handleSignInRedirect}
+        onSignInEmail={handleSignInEmail}
+        onSignUpEmail={handleSignUpEmail}
         onSignOut={handleSignOut}
         onCreateLocalAccount={handleCreateLocalAccount}
         onSwitchAccount={handleSwitchAccount}
@@ -4887,26 +4841,6 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              handleToggleFavorite(addToMenu.track);
-              setAddToMenu(null);
-            }}
-            className="w-full text-left px-3 py-2 hover:bg-white/[0.06] text-[#F3F4F6] flex items-center justify-between gap-2"
-          >
-            <span className="truncate">
-              {playlists.isFavorite(addToMenu.track.id)
-                ? 'Remove from Favorites'
-                : `Like (Favorites + ${addToMenu.track.sourceName})`}
-            </span>
-            <Heart
-              className={`w-3.5 h-3.5 shrink-0 text-[#E08E45] ${
-                playlists.isFavorite(addToMenu.track.id) ? 'fill-current' : ''
-              }`}
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
               handleSendTrackToFaze(addToMenu.track);
               setAddToMenu(null);
             }}
@@ -5004,14 +4938,12 @@ export default function App() {
             </button>
           </div>
 
-          {savedPlaylists.filter((p) => p.id !== FAVORITES_ID).length > 0 && (
+          {savedPlaylists.length > 0 && (
             <div className="border-t border-white/[0.07] mt-1 pt-1 max-h-36 overflow-y-auto">
               <div className="px-3 py-1 text-[11px] text-[#6B7280]">
                 Playlists (any source)
               </div>
-              {savedPlaylists
-                .filter((p) => p.id !== FAVORITES_ID)
-                .map((pl) => {
+              {savedPlaylists.map((pl) => {
                   const inList = playlists.containsTrack(pl.id, addToMenu.track.id);
                   return (
                     <button

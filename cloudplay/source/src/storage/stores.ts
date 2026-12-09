@@ -52,8 +52,12 @@ export class PlaylistStore {
         if (Array.isArray(parsed)) {
           this.playlists = parsed
             .filter((item): item is SavedPlaylist => Boolean(item && typeof item === 'object' && typeof (item as SavedPlaylist).id === 'string'))
+            .filter(
+              (p) => !(p.id === FAVORITES_ID && p.builtIn && p.tracks.length === 0)
+            )
             .map((p) => ({
               ...p,
+              builtIn: false,
               name: typeof p.name === 'string' && p.name.trim() ? p.name : 'Playlist',
               visibility: p.visibility === 'public' ? 'public' : 'private',
               tracks: Array.isArray(p.tracks) ? p.tracks : [],
@@ -70,18 +74,6 @@ export class PlaylistStore {
       }
     } catch {
       this.playlists = [];
-    }
-
-    if (!this.playlists.some((p) => p.id === FAVORITES_ID)) {
-      this.playlists.unshift({
-        id: FAVORITES_ID,
-        name: 'Favorites',
-        builtIn: true,
-        visibility: 'private',
-        tracks: [],
-        updatedAt: new Date().toISOString(),
-      });
-      this.save();
     }
   }
 
@@ -126,7 +118,6 @@ export class PlaylistStore {
   }
 
   rename(id: string, name: string): boolean {
-    if (id === FAVORITES_ID) return false;
     const pl = this.playlists.find((p) => p.id === id);
     const trimmed = name.trim();
     if (!pl || !trimmed) return false;
@@ -154,7 +145,6 @@ export class PlaylistStore {
   }
 
   delete(id: string): boolean {
-    if (id === FAVORITES_ID) return false;
     const before = this.playlists.length;
     this.playlists = this.playlists.filter((p) => p.id !== id);
     if (this.playlists.length !== before) {

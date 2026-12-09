@@ -63,9 +63,13 @@ export function EqualizerView({
       if (document.hidden) pause();
       else resume();
     };
+    const onFocus = () => {
+      if (active && !document.hidden && paused) {
+        resume();
+      }
+    };
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('blur', pause);
-    window.addEventListener('focus', resume);
+    window.addEventListener('focus', onFocus);
     if (!paused) {
       raf = requestAnimationFrame(loop);
     }
@@ -73,8 +77,7 @@ export function EqualizerView({
       active = false;
       cancelAnimationFrame(raf);
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('blur', pause);
-      window.removeEventListener('focus', resume);
+      window.removeEventListener('focus', onFocus);
     };
   }, [audio]);
 

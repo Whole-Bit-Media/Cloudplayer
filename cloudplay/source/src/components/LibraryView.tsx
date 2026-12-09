@@ -11,7 +11,6 @@ import {
   Globe,
   GripVertical,
   Headphones,
-  Heart,
   HelpCircle,
   Image as ImageIcon,
   ImagePlus,
@@ -39,6 +38,7 @@ import { RepeatMode } from '../queue/queue';
 import {
   clearActiveDraggedTrack,
   getActiveDraggedTrack,
+  isTrackDragEvent,
   parseDraggedTrack,
   serializeDraggedTrack,
   setActiveDraggedTrack,
@@ -970,9 +970,18 @@ export function LibraryView({
   };
 
   const handleDropOntoPlaylist = (e: React.DragEvent, targetPlaylistId: string) => {
+    setDragOverPlaylistId(null);
+    // If this is an external OS file/folder drop from the desktop, let it bubble up to App.tsx's handleDrop!
+    if (!isTrackDragEvent(e.dataTransfer)) {
+      if (
+        (e.dataTransfer.files && e.dataTransfer.files.length > 0) ||
+        Array.from(e.dataTransfer.types ?? []).includes('Files')
+      ) {
+        return;
+      }
+    }
     e.preventDefault();
     e.stopPropagation();
-    setDragOverPlaylistId(null);
     const parsed = parseDraggedTrack(e.dataTransfer);
     const active = getActiveDraggedTrack();
     clearActiveDraggedTrack();
@@ -2112,6 +2121,7 @@ export function LibraryView({
                     <div
                       key={pl.id}
                       onDragOver={(e) => {
+                        if (!isTrackDragEvent(e.dataTransfer)) return;
                         e.preventDefault();
                         if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
                       }}
@@ -2147,19 +2157,13 @@ export function LibraryView({
                           type="button"
                           onClick={() => setSelectedPlaylistTabId(pl.id)}
                           onDoubleClick={() => {
-                            if (!pl.builtIn) {
-                              setRenamingTabId(pl.id);
-                              setRenameTabDraft(pl.name);
-                            }
+                            setRenamingTabId(pl.id);
+                            setRenameTabDraft(pl.name);
                           }}
                           className="inline-flex items-center gap-1.5 min-w-0"
-                          title={pl.builtIn ? pl.name : 'Click to view · Double-click to rename · Drop tracks to add'}
+                          title="Click to view · Double-click to rename · Drop tracks to add"
                         >
-                          {pl.builtIn ? (
-                            <Heart className="w-3 h-3 text-[#E08E45] shrink-0" />
-                          ) : (
-                            <ListMusic className="w-3 h-3 text-[#E08E45]/80 shrink-0" />
-                          )}
+                          <ListMusic className="w-3 h-3 text-[#E08E45]/80 shrink-0" />
                           <span className="truncate max-w-[140px]">{pl.name}</span>
                           <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
                             {pl.tracks.length}
@@ -2328,9 +2332,29 @@ export function LibraryView({
               </div>
 
               {/* Active Playlist Tab Panel (Dropzone + Tracks + Queue Setting Action) */}
-              {activeTabPlaylist && (
+              {!activeTabPlaylist ? (
+                <div className="rounded-xl border border-dashed border-white/15 bg-[#111318] px-6 py-8 text-center space-y-2.5">
+                  <ListMusic className="w-6 h-6 mx-auto text-[#E08E45]/80" />
+                  <p className="text-xs font-medium text-[#F3F4F6]">
+                    No playlists yet
+                  </p>
+                  <p className="text-xs text-[#9CA3AF] max-w-md mx-auto">
+                    Create your own playlists — such as Favorites, Late Night, or Drive — using{' '}
+                    <span className="text-[#E08E45] font-medium">+ New Tab</span> above, or drag audio, video, and image files directly from your desktop anywhere onto this window.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCreatingTab(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Create First Playlist</span>
+                  </button>
+                </div>
+              ) : (
                 <div
                   onDragOver={(e) => {
+                    if (!isTrackDragEvent(e.dataTransfer)) return;
                     e.preventDefault();
                     if (dragOverPlaylistId !== activeTabPlaylist.id) {
                       setDragOverPlaylistId(activeTabPlaylist.id);
@@ -2937,7 +2961,7 @@ export function LibraryView({
               {subtab === 'video'
                 ? 'Import local MP4, WebM, MOV, M4V, MKV, AVI, or WMV files or paste YouTube links from the sidebar to watch video tracks here.'
                 : activePlaylist
-                  ? 'Use the Heart or Add to… menu on any song from any source to collect tracks here.'
+                  ? 'Use the Add to… menu, Shift+Click right-click, or drag songs from any source to collect tracks here.'
                   : 'Import audio, video, images, or iTunes XML/M3U8 playlists without copying or displacing existing items.'}
             </p>
             {!activePlaylist && !searchQuery && (subtab === 'all' || subtab === 'video') && !selectedArtist && (
@@ -3252,20 +3276,6 @@ export function LibraryView({
                           title={trackNote ? `Note: ${trackNote.body}` : 'Add track note'}
                         >
                           <StickyNote className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onToggleFavorite(track)}
-                          className={`p-1.5 rounded hover:bg-white/10 transition-colors ${
-                            fav ? 'text-[#E08E45]' : 'text-[#6B7280] hover:text-[#F3F4F6]'
-                          }`}
-                          title={
-                            fav
-                              ? syncRec?.message || 'Liked in Favorites (click to remove)'
-                              : `Like & sync to ${track.sourceName} + Favorites`
-                          }
-                        >
-                          <Heart className={`w-3.5 h-3.5 ${fav ? 'fill-current' : ''}`} />
                         </button>
                         <button
                           type="button"
