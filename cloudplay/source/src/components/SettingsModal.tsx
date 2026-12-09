@@ -304,7 +304,37 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
             </label>
           </div>
 
-          <div className="pt-3 border-t border-white/[0.07]">
+          <div className="pt-3 border-t border-white/[0.07] space-y-4">
+            <label className="block space-y-1.5">
+              <div className="flex items-center justify-between text-[#D1D5DB]">
+                <div>
+                  <div className="text-[#F3F4F6] font-medium">
+                    Jam Song Title ↔ Attached Message Blink Rate
+                  </div>
+                  <div className="text-[#6B7280] text-[11px]">
+                    Alternates the Now Playing song title with a queued track&apos;s attached message (set to 0s to turn off)
+                  </div>
+                </div>
+                <span className="font-mono text-[#E08E45] tabular-nums shrink-0 ml-3">
+                  {settings.titleMessageBlinkSeconds === 0
+                    ? 'Off'
+                    : `Every ${settings.titleMessageBlinkSeconds}s`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={10}
+                step={1}
+                value={settings.titleMessageBlinkSeconds ?? 3}
+                onChange={(e) =>
+                  onChange({ titleMessageBlinkSeconds: Number(e.target.value) })
+                }
+                className="studio-slider w-full"
+                aria-label="Song title and message blink rate in seconds"
+              />
+            </label>
+
             <label className="flex items-center justify-between gap-3 cursor-pointer">
               <div>
                 <div className="text-[#F3F4F6] font-medium">MC Announcer (Sound On)</div>

@@ -4,6 +4,7 @@ import {
   doc,
   DocumentData,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -119,6 +120,7 @@ export function saveLocalFurniture(items: RoomFurnitureItem[]): void {
 export async function ensurePublicProfile(params: {
   uid: string;
   displayName: string;
+  photoUrl?: string | null;
   furniture: RoomFurnitureItem[];
 }): Promise<PublicProfileDoc> {
   const path = `publicProfiles/${params.uid}`;
@@ -129,9 +131,16 @@ export async function ensurePublicProfile(params: {
       normalizeFazeHandle(params.displayName || '') || `faze_${params.uid.slice(0, 6).toLowerCase()}`;
     if (snap.exists()) {
       const data = snap.data() as PublicProfileDoc;
-      if (!data.fazeHandle) {
-        void updateDoc(ref, { fazeHandle: defaultHandle, updatedAt: serverTimestamp() }).catch(() => {});
-        return { ...data, fazeHandle: defaultHandle };
+      const patch: UpdateData<DocumentData> = {};
+      if (!data.fazeHandle) patch.fazeHandle = defaultHandle;
+      if (!data.photoUrl && params.photoUrl) patch.photoUrl = clampStr(params.photoUrl, 500);
+      if (Object.keys(patch).length > 0) {
+        void updateDoc(ref, { ...patch, updatedAt: serverTimestamp() }).catch(() => {});
+        return {
+          ...data,
+          fazeHandle: data.fazeHandle || defaultHandle,
+          photoUrl: data.photoUrl || clampStr(params.photoUrl, 500),
+        };
       }
       return data;
     }
@@ -146,6 +155,9 @@ export async function ensurePublicProfile(params: {
       dayMood: 'Dialed in',
       avatarStyle: 'silhouette' as const,
       avatarColor: '#E08E45',
+      photoUrl: clampStr(params.photoUrl, 500),
+      musicPreference: 'Eclectic Mix',
+      proxyArea: 'World Proxy',
       nowPlayingTitle: '',
       nowPlayingArtist: '',
       nowPlayingArtwork: '',
@@ -186,6 +198,9 @@ export async function updatePublicProfile(
     if (patch.dayMood !== undefined) cleanPatch.dayMood = clampStr(patch.dayMood, 80);
     if (patch.avatarStyle !== undefined) cleanPatch.avatarStyle = patch.avatarStyle;
     if (patch.avatarColor !== undefined) cleanPatch.avatarColor = clampStr(patch.avatarColor, 24) || '#E08E45';
+    if (patch.photoUrl !== undefined) cleanPatch.photoUrl = clampStr(patch.photoUrl, 500);
+    if (patch.musicPreference !== undefined) cleanPatch.musicPreference = clampStr(patch.musicPreference, 80);
+    if (patch.proxyArea !== undefined) cleanPatch.proxyArea = clampStr(patch.proxyArea, 60);
     if (patch.nowPlayingTitle !== undefined) cleanPatch.nowPlayingTitle = clampStr(patch.nowPlayingTitle, 140);
     if (patch.nowPlayingArtist !== undefined) cleanPatch.nowPlayingArtist = clampStr(patch.nowPlayingArtist, 120);
     if (patch.nowPlayingArtwork !== undefined) cleanPatch.nowPlayingArtwork = clampStr(patch.nowPlayingArtwork, 500);
@@ -261,6 +276,7 @@ export async function syncUserSettingsToCloud(
       mcAnnouncerEnabled: Boolean(settings.mcAnnouncerEnabled),
       chameleonOpacity: Math.min(1, Math.max(0.25, settings.chameleonOpacity)),
       safetyStrictness: settings.safetyStrictness,
+      titleMessageBlinkSeconds: Math.min(15, Math.max(0, Math.round(settings.titleMessageBlinkSeconds ?? 3))),
       updatedAt: serverTimestamp(),
     };
     if (snap.exists()) {
@@ -280,11 +296,25 @@ export function subscribePublicJams(
   onError?: (err: unknown) => void
 ): () => void {
   const path = 'jams';
-  const q = query(collection(db, path), where('visibility', '==', 'public'), limit(30));
+  const q = query(collection(db, path), where('visibility', '==', 'public'), limit(40));
   return onSnapshot(
     q,
     (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<JamRoomDoc, 'id'>) }));
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const cTs = data.createdAt as Timestamp | null | undefined;
+          const uTs = data.updatedAt as Timestamp | null | undefined;
+          const createdAtMs = cTs?.toMillis ? cTs.toMillis() : Date.now();
+          const updatedAtMs = uTs?.toMillis ? uTs.toMillis() : createdAtMs;
+          return {
+            id: d.id,
+            ...(data as Omit<JamRoomDoc, 'id'>),
+            createdAtMs,
+            updatedAtMs,
+          };
+        })
+        .sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
       onUpdate(list);
     },
     (err) => {
@@ -310,6 +340,7 @@ export async function createJamRoom(params: {
   scheduleLabel: string;
   promoLabel: string;
   promoUrl: string;
+  queueMode?: 'distribute-evenly' | 'mix-best';
   activeTrack?: Track | null;
 }): Promise<string> {
   const jamId = makeSafeId('jam');
@@ -339,13 +370,42 @@ export async function createJamRoom(params: {
       activeTrackIsNew: false,
       speakerUids: [params.hostUid],
       mixInRequests: [],
+      participantTokens: [`${params.hostUid}:${clampStr(params.hostName, 40) || 'Host'}`],
       status: params.scheduleLabel.toLowerCase().includes('live') ? 'live' : 'scheduled',
+      queueMode: params.queueMode ?? 'distribute-evenly',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     return jamId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateJamSettings(
+  jamId: string,
+  patch: Partial<
+    Pick<
+      JamRoomDoc,
+      'genre' | 'ageRating' | 'videosOnly' | 'flirtLevel' | 'energyLevel' | 'cooldownSeconds' | 'queueMode'
+    >
+  >
+): Promise<void> {
+  const path = `jams/${jamId}`;
+  const cleanPatch: UpdateData<DocumentData> = { updatedAt: serverTimestamp() };
+  if (patch.genre !== undefined) cleanPatch.genre = clampStr(patch.genre, 60);
+  if (patch.ageRating !== undefined) cleanPatch.ageRating = patch.ageRating;
+  if (patch.videosOnly !== undefined) cleanPatch.videosOnly = Boolean(patch.videosOnly);
+  if (patch.flirtLevel !== undefined) cleanPatch.flirtLevel = patch.flirtLevel;
+  if (patch.energyLevel !== undefined) cleanPatch.energyLevel = patch.energyLevel;
+  if (patch.cooldownSeconds !== undefined) {
+    cleanPatch.cooldownSeconds = Math.min(600, Math.max(0, Math.round(patch.cooldownSeconds)));
+  }
+  if (patch.queueMode !== undefined) cleanPatch.queueMode = patch.queueMode;
+  try {
+    await updateDoc(doc(db, 'jams', jamId), cleanPatch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -417,6 +477,55 @@ export async function archiveJamToGhostTrain(jamId: string): Promise<void> {
   }
 }
 
+/** Records a listener's attendance on a public Jam so it appears in their Sessions history even if they didn't host. */
+export async function recordJamParticipant(
+  jam: JamRoomDoc,
+  uid: string,
+  displayName: string
+): Promise<void> {
+  if (jam.status === 'ghost-train' || jam.visibility !== 'public') return;
+  const existing = Array.isArray(jam.participantTokens) ? jam.participantTokens : [];
+  if (existing.some((t) => t.startsWith(`${uid}:`))) return;
+  const token = `${uid}:${clampStr(displayName, 40) || 'Listener'}`;
+  const next = [...existing, token].slice(0, 50);
+  try {
+    await updateDoc(doc(db, 'jams', jam.id), {
+      participantTokens: next,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking attendance log (e.g., if offline or archived)
+  }
+}
+
+/** One-time read of a Jam session's track list and chat participants for Sessions drill-down. */
+export async function fetchJamSessionDetail(
+  jamId: string
+): Promise<{ queue: JamQueueItemDoc[]; messages: JamMessageDoc[] }> {
+  const queueQuery = query(
+    collection(db, 'jams', jamId, 'queue'),
+    where('jamId', '==', jamId),
+    orderBy('createdAt', 'asc'),
+    limit(60)
+  );
+  const msgQuery = query(
+    collection(db, 'jams', jamId, 'messages'),
+    where('jamId', '==', jamId),
+    orderBy('createdAt', 'asc'),
+    limit(60)
+  );
+  const [qSnap, mSnap] = await Promise.all([getDocs(queueQuery), getDocs(msgQuery)]);
+  const queue = qSnap.docs.map((d) => ({
+    id: d.id,
+    ...(d.data() as Omit<JamQueueItemDoc, 'id'>),
+  }));
+  const messages = mSnap.docs.map((d) => ({
+    id: d.id,
+    ...(d.data() as Omit<JamMessageDoc, 'id'>),
+  }));
+  return { queue, messages };
+}
+
 // ─── Jam Queue & Auditions ───
 
 export function subscribeJamQueue(
@@ -453,6 +562,7 @@ export async function addTrackToJamQueue(params: {
   purchaseUrl?: string;
   isNewRelease?: boolean;
   safetyStatus?: 'verified' | 'host-review';
+  attachedMessage?: string;
 }): Promise<string> {
   const itemId = makeSafeId('qi');
   const path = `jams/${params.jamId}/queue/${itemId}`;
@@ -478,6 +588,9 @@ export async function addTrackToJamQueue(params: {
       upvotes: 1,
       voterUids: [params.requesterUid],
       safetyStatus: params.safetyStatus ?? 'verified',
+      attachedMessage: clampStr(params.attachedMessage, 240),
+      genre: clampStr(params.track.genre, 60),
+      greyedOut: false,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -519,6 +632,31 @@ export async function promoteJamQueueItem(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleJamQueueItemGreyedOut(
+  jamId: string,
+  itemId: string,
+  greyedOut: boolean
+): Promise<void> {
+  const path = `jams/${jamId}/queue/${itemId}`;
+  try {
+    await updateDoc(doc(db, 'jams', jamId, 'queue', itemId), {
+      greyedOut: Boolean(greyedOut),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeJamQueueItem(jamId: string, itemId: string): Promise<void> {
+  const path = `jams/${jamId}/queue/${itemId}`;
+  try {
+    await deleteDoc(doc(db, 'jams', jamId, 'queue', itemId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

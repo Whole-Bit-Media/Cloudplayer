@@ -1,53 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
-  Archive,
-  BookOpen,
   CalendarClock,
-  Check,
-  Copy,
   ExternalLink,
-  Flame,
   Globe,
-  Headphones,
   ListMusic,
   Lock,
   LogIn,
   LogOut,
-  Mail,
-  MessageSquare,
-  Mic,
   Play,
   Plus,
   Radio,
-  Send,
   ShieldAlert,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Star,
-  ThumbsUp,
-  UserCheck,
   Users,
   Volume2,
 } from 'lucide-react';
-import {
-  announceParticipantArrival,
-  moderateWithSafetyEngine,
-  parseWhisprRequest,
-} from '../social/safety';
-import {
-  addTrackToJamQueue,
-  archiveJamToGhostTrain,
-  approveSpeakerMixIn,
-  createJamRoom,
-  postJamMessage,
-  promoteJamQueueItem,
-  requestMixIn,
-  submitWormTrack,
-  upvoteJamQueueItem,
-  upvoteWormTrack,
-} from '../social/socialService';
+import { announceParticipantArrival } from '../social/safety';
 import { FirebaseAuthDiagnostic, HOSTED_STUDIO_URL } from '../social/firebase';
 import { StoredAccountProfile } from '../social/accountVault';
 import {
@@ -55,21 +25,23 @@ import {
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
+  LocalJamSessionRecord,
   normalizeFazeHandle,
   PresenceStatus,
   PublicProfileDoc,
-  RehearsalJournalNote,
   SocialUserSettings,
   VinePlaylistDoc,
-  WormEntryDoc,
 } from '../social/types';
 import { computeMatchKey } from '../sources/match';
 import { Track } from '../sources/types';
-import { PlaylistVisibility, SavedPlaylist } from '../storage/stores';
+import { HistoryEntry, PlaylistVisibility, SavedPlaylist } from '../storage/stores';
 import { isRunningInTauri, openExternalUrl } from '../utils/tauriWindow';
+import { JamKratesWorkspace, LocalSessionMessage } from './JamKratesWorkspace';
+import { SessionsTabView } from './SessionsTabView';
+import { SoloDaysView } from './SoloDaysView';
 
 interface JamsAndSocialViewProps {
-  brandName: string;
+  brandName?: string;
   user: User | null;
   authReady: boolean;
   authError: FirebaseAuthDiagnostic | null;
@@ -80,14 +52,16 @@ interface JamsAndSocialViewProps {
   activeJam: JamRoomDoc | null;
   jamQueue: JamQueueItemDoc[];
   jamMessages: JamMessageDoc[];
-  worms: WormEntryDoc[];
+  localJamQueue: JamQueueItemDoc[];
+  localSessionMessages: LocalSessionMessage[];
+  savedJamSessions: LocalJamSessionRecord[];
+  soloOpenDays: string[];
+  historyEntries: HistoryEntry[];
   fazeInbox: FazeShareDoc[];
   fazeSent: FazeShareDoc[];
   catalog: Track[];
   currentTrack: Track | null;
-  currentTimeSec: number;
   settings: SocialUserSettings;
-  rehearsalNotes: RehearsalJournalNote[];
   savedPlaylists: SavedPlaylist[];
   vinePlaylists: VinePlaylistDoc[];
   savedAccounts: StoredAccountProfile[];
@@ -101,22 +75,38 @@ interface JamsAndSocialViewProps {
   onRemoveAccount: (accountId: string) => void;
   onSelectJam: (jamId: string | null) => void;
   onUpdateStatus: (status: PresenceStatus) => void;
-  onUpdateProfileMeta: (patch: { bio?: string; siteUrl?: string; dayMood?: string; fazeHandle?: string }) => void;
+  onUpdateProfileMeta: (patch: {
+    bio?: string;
+    siteUrl?: string;
+    dayMood?: string;
+    fazeHandle?: string;
+    musicPreference?: string;
+    proxyArea?: string;
+  }) => void;
+  onUpdateSocialSettings: (patch: Partial<SocialUserSettings>) => void;
+  onAddLocalQueueItem: (item: JamQueueItemDoc) => void;
+  onToggleLocalQueueGreyedOut: (itemId: string) => void;
+  onRemoveLocalQueueItem: (itemId: string) => void;
+  onUpvoteLocalQueueItem: (itemId: string) => void;
+  onAddLocalSessionMessage: (msg: LocalSessionMessage) => void;
   onOpenFazeShare: (share: FazeShareDoc) => void;
   onDeleteFazeShare: (shareId: string) => void;
+  onPlayTrack: (track: Track, contextList?: Track[]) => void;
   onAuditionTrack: (track: Track) => void;
-  onPlayTrack: (track: Track) => void;
+  onPlayJamTrack: (track: Track, attachedMessage?: string, queueTracks?: Track[]) => void;
   onPlayPlaylistTracks: (tracks: Track[]) => void;
   onUsePlaylistAsQueue: (playlist: SavedPlaylist) => void;
   onTogglePlaylistVisibility: (playlistId: string, visibility: PlaylistVisibility) => void;
-  onAddRehearsalNote: (text: string, starred: boolean) => void;
-  onToggleRehearsalStar: (noteId: string) => void;
+  onCreatePlaylistFromTracks: (name: string, tracks: Track[]) => void;
+  onAddTracksToPlaylist: (playlistId: string, tracks: Track[]) => void;
+  onSendTracksToFaze: (tracks: Track[]) => void;
+  onLoopSelectionInfinitely: (tracks: Track[]) => void;
   onOpenSettings: () => void;
   onOpenProxyRoom: (profile?: PublicProfileDoc) => void;
   onNotify: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
-type SocialSubtab = 'jams' | 'drops' | 'rehearsal' | 'stations' | 'people';
+type SocialSubtab = 'jams' | 'drops' | 'solo' | 'sessions' | 'people';
 
 const STATUS_META: Record<PresenceStatus, { label: string; dot: string }> = {
   here: { label: 'Here', dot: 'bg-emerald-400' },
@@ -126,7 +116,6 @@ const STATUS_META: Record<PresenceStatus, { label: string; dot: string }> = {
 };
 
 export function JamsAndSocialView({
-  brandName,
   user,
   authReady,
   authError,
@@ -137,14 +126,16 @@ export function JamsAndSocialView({
   activeJam,
   jamQueue,
   jamMessages,
-  worms,
+  localJamQueue,
+  localSessionMessages,
+  savedJamSessions,
+  soloOpenDays,
+  historyEntries,
   fazeInbox,
   fazeSent,
   catalog,
   currentTrack,
-  currentTimeSec,
   settings,
-  rehearsalNotes,
   savedPlaylists,
   vinePlaylists,
   savedAccounts,
@@ -159,66 +150,35 @@ export function JamsAndSocialView({
   onSelectJam,
   onUpdateStatus,
   onUpdateProfileMeta,
+  onUpdateSocialSettings,
+  onAddLocalQueueItem,
+  onToggleLocalQueueGreyedOut,
+  onRemoveLocalQueueItem,
+  onUpvoteLocalQueueItem,
+  onAddLocalSessionMessage,
   onOpenFazeShare,
   onDeleteFazeShare,
-  onAuditionTrack,
   onPlayTrack,
+  onAuditionTrack,
+  onPlayJamTrack,
   onPlayPlaylistTracks,
   onUsePlaylistAsQueue,
   onTogglePlaylistVisibility,
-  onAddRehearsalNote,
-  onToggleRehearsalStar,
+  onCreatePlaylistFromTracks,
+  onAddTracksToPlaylist,
+  onSendTracksToFaze,
+  onLoopSelectionInfinitely,
   onOpenSettings,
   onOpenProxyRoom,
   onNotify,
 }: JamsAndSocialViewProps) {
   const [subtab, setSubtab] = useState<SocialSubtab>('jams');
-  const [showCreateJam, setShowCreateJam] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showAccountsPanel, setShowAccountsPanel] = useState(false);
   const [newLocalAccountName, setNewLocalAccountName] = useState('');
   const [quickSignupHandle, setQuickSignupHandle] = useState('');
   const [handleDraft, setHandleDraft] = useState(myFazeHandle);
   const isTauriDesktop = isRunningInTauri();
-
-  // Create Jam Party List state
-  const [jamTitle, setJamTitle] = useState('Late Night Studio Jam');
-  const [visibility, setVisibility] = useState<JamRoomDoc['visibility']>('public');
-  const [ageRating, setAgeRating] = useState<JamRoomDoc['ageRating']>('all');
-  const [videosOnly, setVideosOnly] = useState(false);
-  const [mentality, setMentality] = useState('Relaxed focus & discovery');
-  const [genre, setGenre] = useState('Eclectic');
-  const [flirtLevel, setFlirtLevel] = useState<JamRoomDoc['flirtLevel']>('off');
-  const [energyLevel, setEnergyLevel] = useState<JamRoomDoc['energyLevel']>('groove');
-  const [maxMsgLen, setMaxMsgLen] = useState(240);
-  const [cooldownSec, setCooldownSec] = useState(300);
-  const [scheduleLabel, setScheduleLabel] = useState('Live Now');
-  const [promoLabel, setPromoLabel] = useState('');
-  const [promoUrl, setPromoUrl] = useState('');
-  const [creatingJam, setCreatingJam] = useState(false);
-
-  // Messaging + Sub Talks state
-  const [selectedQueueItemId, setSelectedQueueItemId] = useState<string>('room');
-  const [replyParentId, setReplyParentId] = useState<string>('');
-  const [chatDraft, setChatDraft] = useState('');
-  const [reasonTag, setReasonTag] = useState('vibe');
-  const [sendingChat, setSendingChat] = useState(false);
-  const [safetyBanner, setSafetyBanner] = useState<string | null>(null);
-
-  // Whispr open-mic & track queueing state
-  const [whisprInput, setWhisprInput] = useState('');
-  const [whisprListening, setWhisprListening] = useState(false);
-  const [purchaseUrlDraft, setPurchaseUrlDraft] = useState('');
-  const [isNewReleaseDraft, setIsNewReleaseDraft] = useState(false);
-  const [lastRequestAt, setLastRequestAt] = useState<number>(0);
-
-  // Connect & Spread invite email
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [copiedInvite, setCopiedInvite] = useState(false);
-
-  // Rehearsal Haunted House journal
-  const [journalDraft, setJournalDraft] = useState('');
-  const [journalStarred, setJournalStarred] = useState(false);
 
   // Profile MC Bio foldout
   const [bioDraft, setBioDraft] = useState(myProfile?.bio ?? '');
@@ -267,262 +227,6 @@ export function JamsAndSocialView({
     );
   }, [publicProfiles, currentTrack, user?.uid]);
 
-  const isHost = Boolean(activeJam && user && activeJam.hostUid === user.uid);
-  const isSpeaker = Boolean(
-    activeJam &&
-      user &&
-      (activeJam.hostUid === user.uid || activeJam.speakerUids.includes(user.uid))
-  );
-
-  const cooldownRemainingSec = useMemo(() => {
-    if (!activeJam || isSpeaker || lastRequestAt === 0) return 0;
-    const elapsed = Math.floor((Date.now() - lastRequestAt) / 1000);
-    return Math.max(0, activeJam.cooldownSeconds - elapsed);
-  }, [activeJam, isSpeaker, lastRequestAt, jamQueue.length]);
-
-  const handleCreateJamSubmit = async () => {
-    if (!user) {
-      onNotify('Sign in with Google first to host a live Jam', 'warning');
-      return;
-    }
-    setCreatingJam(true);
-    try {
-      const id = await createJamRoom({
-        hostUid: user.uid,
-        hostName: myProfile?.displayName || user.displayName || 'Host',
-        title: jamTitle,
-        visibility,
-        ageRating,
-        videosOnly,
-        mentality,
-        genre,
-        flirtLevel,
-        energyLevel,
-        maxMessageLength: maxMsgLen,
-        cooldownSeconds: cooldownSec,
-        scheduleLabel,
-        promoLabel,
-        promoUrl,
-        activeTrack: currentTrack,
-      });
-      setShowCreateJam(false);
-      onSelectJam(id);
-      onNotify(`Jam "${jamTitle}" is live!`);
-    } catch {
-      onNotify('Could not create Jam — verify your sign-in status.', 'error');
-    } finally {
-      setCreatingJam(false);
-    }
-  };
-
-  const handleSendMessage = async () => {
-    if (!activeJam || !user || !chatDraft.trim() || sendingChat) return;
-    setSendingChat(true);
-    setSafetyBanner(null);
-    try {
-      const check = await moderateWithSafetyEngine(chatDraft, {
-        kind: 'message',
-        ageRating: activeJam.ageRating,
-        flirtLevel: activeJam.flirtLevel,
-        strictness: settings.safetyStrictness,
-        maxMessageLength: activeJam.maxMessageLength,
-      });
-
-      if (!check.allowed) {
-        setSafetyBanner(`${check.reason} (${check.source})`);
-        return;
-      }
-
-      await postJamMessage({
-        jamId: activeJam.id,
-        queueItemId: selectedQueueItemId || 'room',
-        parentMessageId: replyParentId,
-        authorUid: user.uid,
-        authorName: myProfile?.displayName || user.displayName || 'Listener',
-        authorStatus: myProfile?.status || 'here',
-        text: chatDraft.trim(),
-        reasonTag,
-        safetyVerified: true,
-      });
-      setChatDraft('');
-      setReplyParentId('');
-    } catch {
-      onNotify('Message could not be posted (room may be archived or over limit).', 'error');
-    } finally {
-      setSendingChat(false);
-    }
-  };
-
-  const handleSubmitTrackToJam = async (track: Track, mode: 'audition' | 'queued') => {
-    if (!activeJam || !user) return;
-    if (activeJam.videosOnly && track.mediaKind !== 'video' && !track.youtubeVideoId) {
-      setSafetyBanner('This Jam is set to Videos Only — choose a video or YouTube track.');
-      return;
-    }
-    if (mode === 'queued' && !isSpeaker && cooldownRemainingSec > 0) {
-      setSafetyBanner(
-        `Request cooldown active (${Math.ceil(cooldownRemainingSec / 60)}m remaining). Click "Hey, mix me in?" or submit an Audition.`
-      );
-      return;
-    }
-
-    const check = await moderateWithSafetyEngine(`${track.artist} - ${track.title}`, {
-      kind: 'song',
-      ageRating: activeJam.ageRating,
-      flirtLevel: activeJam.flirtLevel,
-      strictness: settings.safetyStrictness,
-      maxMessageLength: 200,
-    });
-
-    const finalMode: 'audition' | 'queued' =
-      !check.allowed && check.action === 'audition' ? 'audition' : mode;
-    if (!check.allowed && check.action === 'reject') {
-      setSafetyBanner(check.reason);
-      return;
-    }
-
-    try {
-      await addTrackToJamQueue({
-        jamId: activeJam.id,
-        requesterUid: user.uid,
-        requesterName: myProfile?.displayName || user.displayName || 'Listener',
-        track,
-        queueStatus: finalMode,
-        purchaseUrl: purchaseUrlDraft.trim(),
-        isNewRelease: isNewReleaseDraft,
-        safetyStatus: check.allowed ? 'verified' : 'host-review',
-      });
-      if (!isSpeaker && finalMode === 'queued') {
-        setLastRequestAt(Date.now());
-      }
-      setPurchaseUrlDraft('');
-      setIsNewReleaseDraft(false);
-      onNotify(
-        finalMode === 'audition'
-          ? `Added "${track.title}" as an Audition`
-          : `Queued "${track.title}" in ${activeJam.title}`
-      );
-    } catch {
-      onNotify('Could not add track to Jam.', 'error');
-    }
-  };
-
-  const handleRunWhispr = async (rawText?: string) => {
-    const queryText = (rawText ?? whisprInput).trim();
-    if (!queryText) return;
-    const parsed = await parseWhisprRequest(queryText);
-    const needle = parsed.searchQuery.toLowerCase();
-    const matched =
-      catalog.find(
-        (t) =>
-          t.title.toLowerCase().includes(needle) || t.artist.toLowerCase().includes(needle)
-      ) ?? catalog[0];
-
-    if (!matched) {
-      onNotify(`Whispr could not find "${parsed.searchQuery}" in your library.`, 'warning');
-      return;
-    }
-
-    setWhisprInput('');
-    if (parsed.intent === 'audition') {
-      onAuditionTrack(matched);
-      if (activeJam && user) {
-        await handleSubmitTrackToJam(matched, 'audition');
-      }
-    } else if (parsed.intent === 'play') {
-      onPlayTrack(matched);
-    } else if (activeJam && user) {
-      await handleSubmitTrackToJam(matched, 'queued');
-    } else {
-      onAuditionTrack(matched);
-    }
-  };
-
-  const handleWhisprVoiceMic = () => {
-    const win = window as unknown as {
-      SpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-        onerror: (() => void) | null;
-        onend: (() => void) | null;
-        start: () => void;
-      };
-      webkitSpeechRecognition?: new () => {
-        lang: string;
-        interimResults: boolean;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-        onerror: (() => void) | null;
-        onend: (() => void) | null;
-        start: () => void;
-      };
-    };
-    const Rec = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!Rec) {
-      onNotify('Voice mic not available in this browser — type your Whispr request instead.', 'warning');
-      return;
-    }
-    const rec = new Rec();
-    rec.lang = 'en-US';
-    rec.interimResults = false;
-    setWhisprListening(true);
-    rec.onresult = (e) => {
-      const transcript = e.results[0]?.[0]?.transcript ?? '';
-      if (transcript) {
-        setWhisprInput(transcript);
-        void handleRunWhispr(transcript);
-      }
-    };
-    rec.onerror = () => setWhisprListening(false);
-    rec.onend = () => setWhisprListening(false);
-    rec.start();
-  };
-
-  const handleCopyInvite = async () => {
-    const url = `${window.location.origin}${window.location.pathname}?jam=${activeJam?.id ?? ''}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedInvite(true);
-      window.setTimeout(() => setCopiedInvite(false), 2000);
-      onNotify('Visual music party invite link copied!');
-    } catch {
-      onNotify('Copy link: ' + url);
-    }
-  };
-
-  const handleSendInviteEmail = () => {
-    if (!inviteEmail.trim()) return;
-    const subject = encodeURIComponent(
-      `Join my ${brandName} Visual Music Party${activeJam ? `: ${activeJam.title}` : ''}`
-    );
-    const body = encodeURIComponent(
-      `Jump into our live listening room or grab the app:\n${window.location.origin}${window.location.pathname}?jam=${activeJam?.id ?? ''}`
-    );
-    window.location.href = `mailto:${encodeURIComponent(inviteEmail.trim())}?subject=${subject}&body=${body}`;
-    setInviteEmail('');
-    onNotify('Opened invite draft in your mail app.');
-  };
-
-  // Partition Jam messages into top-level & nested Sub Talks for selected track/room
-  const filteredTopMessages = useMemo(() => {
-    return jamMessages.filter(
-      (m) =>
-        m.parentMessageId === '' &&
-        (selectedQueueItemId === 'room' || m.queueItemId === selectedQueueItemId)
-    );
-  }, [jamMessages, selectedQueueItemId]);
-
-  const subTalksByParent = useMemo(() => {
-    const map = new Map<string, JamMessageDoc[]>();
-    for (const m of jamMessages) {
-      if (!m.parentMessageId) continue;
-      const arr = map.get(m.parentMessageId) ?? [];
-      arr.push(m);
-      map.set(m.parentMessageId, arr);
-    }
-    return map;
-  }, [jamMessages]);
-
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#0B0C0E]">
       {/* Top Social Bar */}
@@ -530,11 +234,11 @@ export function JamsAndSocialView({
         <div className="flex items-center gap-2 overflow-x-auto">
           {(
             [
-              ['jams', 'Live Jams & Party Lists'],
+              ['jams', 'Jams & Krates'],
               ['drops', `FAZE Drops${fazeInbox.length > 0 ? ` (${fazeInbox.length})` : ''}`],
               ['people', 'Proxy Vine & Rooms'],
-              ['stations', 'Stations & Worms Pool'],
-              ['rehearsal', 'Solo Rehearsal'],
+              ['sessions', 'Sessions'],
+              ['solo', 'Solo'],
             ] as Array<[SocialSubtab, string]>
           ).map(([id, label]) => (
             <button
@@ -912,968 +616,84 @@ export function JamsAndSocialView({
         </div>
       )}
 
-      {/* Main Content Scroll */}
+      {/* Main Content: Jams & Krates (full-bleed 3/4 + 1/4 layout) vs. other Social Subtabs */}
+      {subtab === 'jams' ? (
+        <JamKratesWorkspace
+          user={user}
+          myProfile={myProfile}
+          myFazeHandle={myFazeHandle}
+          publicProfiles={publicProfiles}
+          jams={jams}
+          activeJam={activeJam}
+          jamQueue={jamQueue}
+          jamMessages={jamMessages}
+          localJamQueue={localJamQueue}
+          localSessionMessages={localSessionMessages}
+          savedPlaylists={savedPlaylists}
+          catalog={catalog}
+          currentTrack={currentTrack}
+          settings={settings}
+          onSelectJam={onSelectJam}
+          onUpdateProfileMeta={onUpdateProfileMeta}
+          onUpdateSocialSettings={onUpdateSocialSettings}
+          onAddLocalQueueItem={onAddLocalQueueItem}
+          onToggleLocalQueueGreyedOut={onToggleLocalQueueGreyedOut}
+          onRemoveLocalQueueItem={onRemoveLocalQueueItem}
+          onUpvoteLocalQueueItem={onUpvoteLocalQueueItem}
+          onAddLocalSessionMessage={onAddLocalSessionMessage}
+          onPlayJamTrack={onPlayJamTrack}
+          onAuditionTrack={onAuditionTrack}
+          onOpenProxyRoom={onOpenProxyRoom}
+          onOpenSettings={onOpenSettings}
+          onNotify={onNotify}
+        />
+      ) : (
       <div className="flex-1 min-h-0 overflow-y-auto px-7 py-6">
         <div className="max-w-6xl mx-auto space-y-6">
-          {/* ─── TAB 1: LIVE JAMS & PARTY LISTS ─── */}
-          {subtab === 'jams' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
-                    {activeJam ? activeJam.title : 'Live & Scheduled Music Jams'}
-                  </h1>
-                  <p className="text-xs text-[#9CA3AF] mt-0.5">
-                    {activeJam
-                      ? `${activeJam.scheduleLabel} · Hosted by ${activeJam.hostName} · Age: ${activeJam.ageRating.toUpperCase()} · Flirt: ${activeJam.flirtLevel} · ${activeJam.genre}`
-                      : 'Host a Pool Party, Hot Tub, Hot Mic, or Deep-Work session with custom Party Lists, Auditions, and AI safety guards.'}
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {activeJam && (
-                    <button
-                      type="button"
-                      onClick={() => onSelectJam(null)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
-                    >
-                      All Jams
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateJam((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>{showCreateJam ? 'Close Form' : 'Host / Schedule Jam'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Create / Schedule Jam Form (Party Lists) */}
-              {showCreateJam && (
-                <div className="rounded-xl bg-[#111318] border border-white/10 p-5 space-y-4">
-                  <div className="text-sm font-display font-semibold text-[#F3F4F6]">
-                    Party List &amp; Jam Controls
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Jam Name</span>
-                      <input
-                        type="text"
-                        value={jamTitle}
-                        onChange={(e) => setJamTitle(e.target.value)}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Schedule / Theme</span>
-                      <select
-                        value={scheduleLabel}
-                        onChange={(e) => setScheduleLabel(e.target.value)}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      >
-                        <option value="Live Now">Live Now</option>
-                        <option value="Pool Party · Tonight 8PM">Pool Party · Tonight 8PM</option>
-                        <option value="Hot Tub Session · Late Night">Hot Tub Session · Late Night</option>
-                        <option value="Hot Mic Open Floor">Hot Mic Open Floor</option>
-                        <option value="Deep Work Focus Block">Deep Work Focus Block</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Party List Audience</span>
-                      <select
-                        value={visibility}
-                        onChange={(e) => setVisibility(e.target.value as JamRoomDoc['visibility'])}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      >
-                        <option value="public">Public (Anyone)</option>
-                        <option value="friends">Friends Only</option>
-                        <option value="family">Family Only</option>
-                      </select>
-                    </label>
-
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Age Restriction</span>
-                      <select
-                        value={ageRating}
-                        onChange={(e) => setAgeRating(e.target.value as JamRoomDoc['ageRating'])}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      >
-                        <option value="all">All Ages (Strict Child Safeguard)</option>
-                        <option value="13+">13+</option>
-                        <option value="18+">18+</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Flirt Level</span>
-                      <select
-                        value={flirtLevel}
-                        onChange={(e) => setFlirtLevel(e.target.value as JamRoomDoc['flirtLevel'])}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      >
-                        <option value="off">Off (Music &amp; Work Only)</option>
-                        <option value="light">Light</option>
-                        <option value="open">Open (18+)</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Energy Level</span>
-                      <select
-                        value={energyLevel}
-                        onChange={(e) => setEnergyLevel(e.target.value as JamRoomDoc['energyLevel'])}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      >
-                        <option value="chill">Chill</option>
-                        <option value="groove">Groove</option>
-                        <option value="peak">Peak</option>
-                      </select>
-                    </label>
-
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Genre Focus</span>
-                      <input
-                        type="text"
-                        value={genre}
-                        onChange={(e) => setGenre(e.target.value)}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Mentality / Vibe</span>
-                      <input
-                        type="text"
-                        value={mentality}
-                        onChange={(e) => setMentality(e.target.value)}
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Max Message Length / Cooldown</span>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="number"
-                          min={60}
-                          max={500}
-                          value={maxMsgLen}
-                          onChange={(e) => setMaxMsgLen(Number(e.target.value))}
-                          className="w-1/2 rounded-lg bg-[#0B0C0E] border border-white/10 px-2.5 py-2 text-[#F3F4F6] font-mono"
-                          title="Max characters per message"
-                        />
-                        <input
-                          type="number"
-                          min={0}
-                          max={600}
-                          value={cooldownSec}
-                          onChange={(e) => setCooldownSec(Number(e.target.value))}
-                          className="w-1/2 rounded-lg bg-[#0B0C0E] border border-white/10 px-2.5 py-2 text-[#F3F4F6] font-mono"
-                          title="Non-speaker cooldown seconds (300 = 5 min)"
-                        />
-                      </div>
-                    </label>
-
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Creator Showcase / Merch Slot (Optional)</span>
-                      <input
-                        type="text"
-                        value={promoLabel}
-                        onChange={(e) => setPromoLabel(e.target.value)}
-                        placeholder="New vinyl drop / Indie EP…"
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[#9CA3AF]">Showcase Link (Optional)</span>
-                      <input
-                        type="url"
-                        value={promoUrl}
-                        onChange={(e) => setPromoUrl(e.target.value)}
-                        placeholder="https://…"
-                        className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-[#F3F4F6]"
-                      />
-                    </label>
-                    <label className="flex items-center gap-2 pt-5 text-[#D1D5DB] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={videosOnly}
-                        onChange={(e) => setVideosOnly(e.target.checked)}
-                        className="accent-[#E08E45]"
-                      />
-                      <span>Videos Only room</span>
-                    </label>
-                  </div>
-
-                  <div className="flex justify-end gap-2 pt-2 border-t border-white/[0.06]">
-                    <button
-                      type="button"
-                      onClick={() => setShowCreateJam(false)}
-                      className="px-3 py-1.5 text-xs text-[#9CA3AF] hover:text-white"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      disabled={creatingJam}
-                      onClick={() => void handleCreateJamSubmit()}
-                      className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-50"
-                    >
-                      {creatingJam ? 'Launching…' : 'Launch Jam Room'}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Active Jam Workspace OR Directory of Jams */}
-              {!activeJam ? (
-                <div className="space-y-4">
-                  {!user && (
-                    <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-6 text-center space-y-3">
-                      <Users className="w-8 h-8 text-[#E08E45] mx-auto" />
-                      <h2 className="text-base font-display font-semibold text-[#F3F4F6]">
-                        Sign in to join live Jams &amp; real-time song chat
-                      </h2>
-                      <p className="text-xs text-[#9CA3AF] max-w-md mx-auto leading-relaxed">
-                        Solo Rehearsals, local music, and 3D visualizers work offline right now. Sign in with Google to host or enter live cloud Jam rooms with friends.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => void onSignIn()}
-                        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
-                      >
-                        <LogIn className="w-3.5 h-3.5" />
-                        <span>Sign In with Google</span>
-                      </button>
-                    </div>
-                  )}
-
-                  {user && jams.length === 0 ? (
-                    <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-8 text-center space-y-2">
-                      <p className="text-sm font-medium text-[#F3F4F6]">No active Jams yet</p>
-                      <p className="text-xs text-[#9CA3AF]">
-                        Click &ldquo;Host / Schedule Jam&rdquo; above to launch the first room.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {jams.map((jam) => (
-                        <div
-                          key={jam.id}
-                          className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 flex flex-col justify-between gap-4 hover:border-[#E08E45]/50 transition-colors"
-                        >
-                          <div className="space-y-2">
-                            <div className="flex items-start justify-between gap-2">
-                              <h3 className="text-sm font-display font-semibold text-[#F3F4F6]">
-                                {jam.title}
-                              </h3>
-                              <span
-                                className={`text-[10px] font-mono px-2 py-0.5 rounded shrink-0 ${
-                                  jam.status === 'ghost-train'
-                                    ? 'bg-zinc-800 text-zinc-400'
-                                    : 'bg-emerald-500/15 text-emerald-300'
-                                }`}
-                              >
-                                {jam.status === 'ghost-train' ? 'GHOST TRAIN' : jam.scheduleLabel}
-                              </span>
-                            </div>
-                            <div className="text-xs text-[#9CA3AF]">
-                              Host: {jam.hostName} · {jam.genre} · Age {jam.ageRating}
-                            </div>
-                            {jam.activeTrackTitle && (
-                              <div className="text-xs text-[#D1D5DB] truncate bg-[#0B0C0E] rounded px-2.5 py-1.5 border border-white/[0.06]">
-                                Playing: {jam.activeTrackTitle} — {jam.activeTrackArtist}
-                              </div>
-                            )}
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => onSelectJam(jam.id)}
-                            className="w-full py-2 rounded-lg text-xs font-semibold bg-[#1B1F28] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45] transition-colors"
-                          >
-                            {jam.status === 'ghost-train' ? 'Read Archived Ghost Train' : 'Enter Jam Room'}
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                /* ─── INSIDE ACTIVE JAM ROOM ─── */
-                <div className="space-y-5">
-                  {safetyBanner && (
-                    <div className="rounded-lg bg-red-500/12 border border-red-500/30 px-4 py-2.5 text-xs text-red-200 flex items-center justify-between gap-3">
-                      <span className="inline-flex items-center gap-2">
-                        <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                        <span>{safetyBanner}</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setSafetyBanner(null)}
-                        className="text-red-300 hover:text-white text-[11px]"
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Top Jam Action Strip: Creator Promo, Mix-In Requests, Connect & Spread, Ghost Train */}
-                  <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-3 text-xs">
-                      <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium">
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        <span>AI Safety Active</span>
-                      </span>
-                      {activeJam.promoLabel && (
-                        <a
-                          href={activeJam.promoUrl || '#'}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#E08E45]/15 text-[#E08E45] hover:bg-[#E08E45]/25 transition-colors"
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          <span>{activeJam.promoLabel}</span>
-                          {activeJam.promoUrl && <ExternalLink className="w-3 h-3" />}
-                        </a>
-                      )}
-                      {!isSpeaker && activeJam.status !== 'ghost-train' && user && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void requestMixIn(
-                              activeJam,
-                              user.uid,
-                              myProfile?.displayName || user.displayName || 'Listener'
-                            ).then(() => onNotify('Sent "Hey, mix me in?" request to host!'))
-                          }
-                          className="px-2.5 py-1 rounded bg-[#1B1F27] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]"
-                        >
-                          Hey, mix me in?
-                        </button>
-                      )}
-                      {isHost && activeJam.mixInRequests.length > 0 && (
-                        <div className="flex items-center gap-1.5">
-                          {activeJam.mixInRequests.map((tok) => {
-                            const [reqUid, reqName] = tok.split(':');
-                            return (
-                              <button
-                                key={tok}
-                                type="button"
-                                onClick={() =>
-                                  void approveSpeakerMixIn(activeJam, reqUid).then(() =>
-                                    onNotify(`Mixed in ${reqName || 'listener'} as Speaker!`)
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                              >
-                                <UserCheck className="w-3 h-3" />
-                                <span>Mix in {reqName || 'user'}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {/* Connect & Spread */}
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyInvite()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs bg-[#171A21] border border-white/10 text-[#D1D5DB] hover:text-white"
-                      >
-                        {copiedInvite ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                        <span>Invite Link</span>
-                      </button>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="email"
-                          value={inviteEmail}
-                          onChange={(e) => setInviteEmail(e.target.value)}
-                          placeholder="Friend email…"
-                          className="w-36 rounded bg-[#0B0C0E] border border-white/10 px-2 py-1 text-xs text-[#F3F4F6]"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleSendInviteEmail}
-                          className="p-1.5 rounded bg-[#171A21] border border-white/10 text-[#E08E45] hover:bg-[#1E222D]"
-                          title="Send Visual Music Party email invite"
-                        >
-                          <Mail className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                      {isHost && activeJam.status !== 'ghost-train' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void archiveJamToGhostTrain(activeJam.id).then(() =>
-                              onNotify('Jam archived as a Ghost Train with conversations intact!')
-                            )
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-[#1B1F27] text-[#9CA3AF] hover:text-white"
-                          title="Lock and preserve this session & chat as a Ghost Train archive"
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                          <span>Archive Ghost Train</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Whispr Open-Mic Request Bar + Quick Queue Current Track */}
-                  {activeJam.status !== 'ghost-train' && (
-                    <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-4 space-y-3">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleWhisprVoiceMic}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                            whisprListening
-                              ? 'bg-cyan-400 text-[#0B0C0E]'
-                              : 'bg-[#181B22] border border-cyan-400/40 text-cyan-300 hover:bg-cyan-400/15'
-                          }`}
-                        >
-                          <Mic className="w-3.5 h-3.5" />
-                          <span>{whisprListening ? 'Listening…' : 'Whispr Mic'}</span>
-                        </button>
-                        <input
-                          type="text"
-                          value={whisprInput}
-                          onChange={(e) => setWhisprInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') void handleRunWhispr();
-                          }}
-                          placeholder='Whispr a request… e.g. "audition Midnight Groove" or "queue Miles Davis"'
-                          className="flex-1 min-w-[220px] rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleRunWhispr()}
-                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#1D212B] text-[#F3F4F6] hover:bg-[#272C3A]"
-                        >
-                          Send Whispr
-                        </button>
-                      </div>
-
-                      {currentTrack && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06] text-xs">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            <span className="text-[#9CA3AF]">Your Deck:</span>
-                            <span className="text-[#F3F4F6] font-medium truncate max-w-[200px]">
-                              {currentTrack.title}
-                            </span>
-                            <input
-                              type="url"
-                              value={purchaseUrlDraft}
-                              onChange={(e) => setPurchaseUrlDraft(e.target.value)}
-                              placeholder="Optional album/buy link…"
-                              className="w-40 rounded bg-[#0B0C0E] border border-white/10 px-2 py-1 text-[11px] text-[#F3F4F6]"
-                            />
-                            <label className="inline-flex items-center gap-1 text-[11px] text-[#9CA3AF]">
-                              <input
-                                type="checkbox"
-                                checked={isNewReleaseDraft}
-                                onChange={(e) => setIsNewReleaseDraft(e.target.checked)}
-                                className="accent-[#E08E45]"
-                              />
-                              <span>NEW / On Sale</span>
-                            </label>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleSubmitTrackToJam(currentTrack, 'audition')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#181B22] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]"
-                            >
-                              <Headphones className="w-3 h-3 text-[#E08E45]" />
-                              <span>Drop Audition</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleSubmitTrackToJam(currentTrack, 'queued')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
-                            >
-                              <Plus className="w-3 h-3" />
-                              <span>Queue to Jam</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Two-Column Split: Left = Jam Queue & Auditions | Right = Song-Attached Messages & Sub Talks */}
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                    {/* Queue & Auditions Column */}
-                    <div className="lg:col-span-5 rounded-xl bg-[#111318] border border-white/[0.08] p-4 space-y-3">
-                      <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
-                        <span className="text-xs font-display font-semibold text-[#F3F4F6]">
-                          Jam Queue &amp; Auditions ({jamQueue.length})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedQueueItemId('room')}
-                          className={`text-[11px] px-2 py-0.5 rounded ${
-                            selectedQueueItemId === 'room'
-                              ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                              : 'text-[#9CA3AF] hover:text-white'
-                          }`}
-                        >
-                          All Room Chat
-                        </button>
-                      </div>
-
-                      {jamQueue.length === 0 ? (
-                        <p className="text-xs text-[#6B7280] py-6 text-center">
-                          Drop an Audition or Whispr a song above to start the shared queue.
-                        </p>
-                      ) : (
-                        <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
-                          {jamQueue.map((item) => {
-                            const selected = selectedQueueItemId === item.id;
-                            const msgCount = jamMessages.filter((m) => m.queueItemId === item.id).length;
-                            const matchedLocal = catalog.find(
-                              (t) =>
-                                (item.matchKey &&
-                                  (t.matchKey || computeMatchKey(t.title, t.artist).key) ===
-                                    item.matchKey) ||
-                                t.title.toLowerCase() === item.title.toLowerCase()
-                            );
-                            return (
-                              <div
-                                key={item.id}
-                                className={`rounded-lg border p-3 space-y-2 transition-colors ${
-                                  selected
-                                    ? 'bg-[#1A1E28] border-[#E08E45]/60'
-                                    : 'bg-[#0D0F14] border-white/[0.06]'
-                                }`}
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => setSelectedQueueItemId(item.id)}
-                                    className="text-left min-w-0 flex-1"
-                                  >
-                                    <div className="text-xs font-medium text-[#F3F4F6] truncate">
-                                      {item.title}
-                                      {item.isNewRelease && (
-                                        <span className="ml-1.5 text-[10px] font-mono text-[#E08E45]">
-                                          NEW
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="text-[11px] text-[#9CA3AF] truncate">
-                                      {item.artist} · by {item.requesterName} · {item.queueStatus}
-                                    </div>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={!user}
-                                    onClick={() =>
-                                      user &&
-                                      void upvoteJamQueueItem(activeJam.id, item, user.uid).then(
-                                        (ok) => ok && onNotify(`Upvoted "${item.title}"!`)
-                                      )
-                                    }
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181B22] text-[11px] font-mono text-[#E08E45] hover:bg-[#222733] shrink-0"
-                                  >
-                                    <ThumbsUp className="w-3 h-3" />
-                                    <span>{item.upvotes}</span>
-                                  </button>
-                                </div>
-
-                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.05] text-[11px]">
-                                  <div className="flex items-center gap-2">
-                                    {matchedLocal && (
-                                      <>
-                                        <button
-                                          type="button"
-                                          onClick={() => onAuditionTrack(matchedLocal)}
-                                          className="inline-flex items-center gap-1 text-[#E08E45] hover:underline"
-                                        >
-                                          <Headphones className="w-3 h-3" />
-                                          <span>Audition ({settings.auditionSeconds}s)</span>
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => onPlayTrack(matchedLocal)}
-                                          className="inline-flex items-center gap-1 text-[#D1D5DB] hover:text-white"
-                                        >
-                                          <Play className="w-3 h-3 fill-current" />
-                                          <span>Play</span>
-                                        </button>
-                                      </>
-                                    )}
-                                    {item.purchaseUrl && (
-                                      <a
-                                        href={item.purchaseUrl}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="inline-flex items-center gap-0.5 text-emerald-400 hover:underline"
-                                      >
-                                        <span>Buy</span>
-                                        <ExternalLink className="w-2.5 h-2.5" />
-                                      </a>
-                                    )}
-                                  </div>
-
-                                  <div className="flex items-center gap-2">
-                                    {isHost && item.queueStatus === 'audition' && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void promoteJamQueueItem(activeJam.id, item.id, 'queued')
-                                        }
-                                        className="text-emerald-400 hover:underline"
-                                      >
-                                        Approve
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() => setSelectedQueueItemId(item.id)}
-                                      className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-white"
-                                    >
-                                      <MessageSquare className="w-3 h-3" />
-                                      <span>{msgCount}</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Song-Attached Messaging & Nested Sub Talks Column */}
-                    <div className="lg:col-span-7 rounded-xl bg-[#111318] border border-white/[0.08] p-4 flex flex-col justify-between gap-3">
-                      <div className="space-y-3">
-                        <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
-                          <span className="text-xs font-display font-semibold text-[#F3F4F6]">
-                            {selectedQueueItemId === 'room'
-                              ? 'Live Jam Messages & Sub Talks (Mirrored in Visualizer)'
-                              : `Track Thread: ${
-                                  jamQueue.find((q) => q.id === selectedQueueItemId)?.title || 'Song'
-                                }`}
-                          </span>
-                          <span className="text-[11px] font-mono text-[#6B7280]">
-                            Max {activeJam.maxMessageLength} chars
-                          </span>
-                        </div>
-
-                        <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
-                          {filteredTopMessages.length === 0 ? (
-                            <p className="text-xs text-[#6B7280] py-10 text-center">
-                              No messages on this track yet. Start the conversation below — live messages also scroll cleanly across the 3D visualizer.
-                            </p>
-                          ) : (
-                            filteredTopMessages.map((msg) => {
-                              const replies = subTalksByParent.get(msg.id) ?? [];
-                              return (
-                                <div
-                                  key={msg.id}
-                                  className="rounded-lg bg-[#0D0F14] border border-white/[0.06] p-3 space-y-2"
-                                >
-                                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                                    <div className="flex items-center gap-1.5">
-                                      <span
-                                        className={`w-1.5 h-1.5 rounded-full ${
-                                          STATUS_META[msg.authorStatus]?.dot || 'bg-emerald-400'
-                                        }`}
-                                      />
-                                      <span className="font-semibold text-[#F3F4F6]">
-                                        {msg.authorName}
-                                      </span>
-                                      {msg.reasonTag && (
-                                        <span className="font-mono text-[#E08E45]">
-                                          #{msg.reasonTag}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {activeJam.status !== 'ghost-train' && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setReplyParentId(msg.id)}
-                                        className="text-[#9CA3AF] hover:text-[#E08E45]"
-                                      >
-                                        Sub Talk ({replies.length})
-                                      </button>
-                                    )}
-                                  </div>
-                                  <p className="text-xs text-[#D1D5DB] leading-relaxed">{msg.text}</p>
-
-                                  {replies.length > 0 && (
-                                    <div className="pl-3 border-l border-[#E08E45]/30 space-y-1.5 pt-1">
-                                      {replies.map((sub) => (
-                                        <div key={sub.id} className="text-[11px] space-y-0.5">
-                                          <span className="font-medium text-[#E08E45]">
-                                            {sub.authorName}:{' '}
-                                          </span>
-                                          <span className="text-[#D1D5DB]">{sub.text}</span>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                      </div>
-
-                      {activeJam.status !== 'ghost-train' && (
-                        <div className="pt-2 border-t border-white/[0.07] space-y-2">
-                          {replyParentId && (
-                            <div className="flex items-center justify-between text-[11px] text-[#E08E45]">
-                              <span>Replying in Sub Talk…</span>
-                              <button
-                                type="button"
-                                onClick={() => setReplyParentId('')}
-                                className="text-[#9CA3AF] hover:text-white"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          )}
-                          <div className="flex items-center gap-2">
-                            <select
-                              value={reasonTag}
-                              onChange={(e) => setReasonTag(e.target.value)}
-                              className="rounded-lg bg-[#0B0C0E] border border-white/10 px-2 py-2 text-xs text-[#9CA3AF]"
-                              aria-label="Message reason tag"
-                            >
-                              <option value="vibe">#vibe</option>
-                              <option value="memory">#memory</option>
-                              <option value="work">#work</option>
-                              <option value="shoutout">#shoutout</option>
-                            </select>
-                            <input
-                              type="text"
-                              maxLength={activeJam.maxMessageLength}
-                              value={chatDraft}
-                              onChange={(e) => setChatDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') void handleSendMessage();
-                              }}
-                              placeholder={
-                                replyParentId
-                                  ? 'Add to Sub Talk (address & safety monitored)…'
-                                  : 'Comment on this track (no home addresses)…'
-                              }
-                              className="flex-1 rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563]"
-                            />
-                            <button
-                              type="button"
-                              disabled={sendingChat || !chatDraft.trim()}
-                              onClick={() => void handleSendMessage()}
-                              className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40"
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                              <span>Send</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+          {/* ─── TAB 2: SOLO (DAYS YOU OPENED FAZE + WHAT WAS PLAYED) ─── */}
+          {subtab === 'solo' && (
+            <SoloDaysView
+              soloOpenDays={soloOpenDays}
+              historyEntries={historyEntries}
+              catalog={catalog}
+              savedPlaylists={savedPlaylists}
+              onPlayTrack={onPlayTrack}
+              onAuditionTrack={onAuditionTrack}
+              onCreatePlaylistFromTracks={onCreatePlaylistFromTracks}
+              onAddTracksToPlaylist={onAddTracksToPlaylist}
+              onSendTracksToFaze={onSendTracksToFaze}
+              onLoopSelectionInfinitely={onLoopSelectionInfinitely}
+              onNotify={onNotify}
+            />
           )}
 
-          {/* ─── TAB 2: SOLO REHEARSAL ("HAUNTED HOUSE" JOURNAL) ─── */}
-          {subtab === 'rehearsal' && (
-            <div className="space-y-5">
-              <div>
-                <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
-                  Solo Rehearsal &amp; Haunted House Journal
-                </h1>
-                <p className="text-xs text-[#9CA3AF] mt-0.5">
-                  Stay completely solo and capture timestamped sub-thoughts, production notes, or starred memories on whatever track is playing — saved locally offline.
-                </p>
-              </div>
-
-              <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 space-y-3">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#D1D5DB] font-medium">
-                    {currentTrack
-                      ? `Now Rehearsing: ${currentTrack.title} — ${currentTrack.artist}`
-                      : 'Play any track to stamp notes with its exact playback time'}
-                  </span>
-                  <span className="font-mono text-[#E08E45] tabular-nums">
-                    @{Math.floor(currentTimeSec / 60)}:{String(Math.floor(currentTimeSec % 60)).padStart(2, '0')}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={journalDraft}
-                    onChange={(e) => setJournalDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && journalDraft.trim()) {
-                        onAddRehearsalNote(journalDraft.trim(), journalStarred);
-                        setJournalDraft('');
-                        setJournalStarred(false);
-                      }
-                    }}
-                    placeholder="Jot a solo rehearsal note or starred memory…"
-                    className="flex-1 min-w-[240px] rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-xs text-[#F3F4F6]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setJournalStarred((v) => !v)}
-                    className={`p-2 rounded-lg border transition-colors ${
-                      journalStarred
-                        ? 'bg-[#E08E45]/20 border-[#E08E45] text-[#E08E45]'
-                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF]'
-                    }`}
-                    title="Star this rehearsal moment"
-                  >
-                    <Star className={`w-4 h-4 ${journalStarred ? 'fill-current' : ''}`} />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!journalDraft.trim()}
-                    onClick={() => {
-                      onAddRehearsalNote(journalDraft.trim(), journalStarred);
-                      setJournalDraft('');
-                      setJournalStarred(false);
-                    }}
-                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40"
-                  >
-                    Save Note
-                  </button>
-                </div>
-              </div>
-
-              {rehearsalNotes.length === 0 ? (
-                <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-10 text-center text-xs text-[#6B7280] space-y-2">
-                  <BookOpen className="w-7 h-7 mx-auto text-[#4B5563]" />
-                  <p>No solo Haunted House journal notes saved yet.</p>
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {rehearsalNotes.map((note) => (
-                    <div
-                      key={note.id}
-                      className="rounded-xl bg-[#111318] border border-white/[0.08] p-4 flex items-start justify-between gap-3"
-                    >
-                      <div className="space-y-1">
-                        <div className="text-xs font-medium text-[#F3F4F6]">
-                          {note.trackTitle}{' '}
-                          <span className="text-[#6B7280] font-normal">· {note.trackArtist}</span>{' '}
-                          <span className="font-mono text-[#E08E45] ml-1">
-                            @{Math.floor(note.timestampSec / 60)}:
-                            {String(Math.floor(note.timestampSec % 60)).padStart(2, '0')}
-                          </span>
-                        </div>
-                        <p className="text-xs text-[#D1D5DB]">{note.text}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onToggleRehearsalStar(note.id)}
-                        className={note.starred ? 'text-[#E08E45]' : 'text-[#6B7280] hover:text-white'}
-                      >
-                        <Star className={`w-4 h-4 ${note.starred ? 'fill-current' : ''}`} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* ─── TAB 3: STATIONS & WORMS -> VIRUS POOL ─── */}
-          {subtab === 'stations' && (
-            <div className="space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
-                    Community Stations &amp; Worms Discovery Pool
-                  </h1>
-                  <p className="text-xs text-[#9CA3AF] mt-0.5">
-                    Drop a &ldquo;Worm&rdquo; — a song you want others to hear. Upvoted tracks rise into hybrid Stations, and a bucket reaching 100+ Worms becomes a &ldquo;Virus&rdquo; Station candidate.
-                  </p>
-                </div>
-                {currentTrack && user && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void submitWormTrack({
-                        submitterUid: user.uid,
-                        submitterName: myProfile?.displayName || user.displayName || 'Listener',
-                        track: currentTrack,
-                      }).then(() => onNotify(`Dropped "${currentTrack.title}" into the Worms pool!`))
-                    }
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
-                  >
-                    <Flame className="w-3.5 h-3.5" />
-                    <span>Drop Current Track as Worm</span>
-                  </button>
-                )}
-              </div>
-
-              {!user ? (
-                <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-8 text-center text-xs text-[#9CA3AF]">
-                  Sign in with Google to view and upvote community Worms &amp; hybrid Stations.
-                </div>
-              ) : worms.length === 0 ? (
-                <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-8 text-center text-xs text-[#6B7280]">
-                  The Worms pool is open — play a song and click &ldquo;Drop Current Track as Worm&rdquo; to seed the first station candidate!
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {worms.map((worm) => {
-                    const pct = Math.min(100, worm.upvotes);
-                    return (
-                      <div
-                        key={worm.id}
-                        className="rounded-xl bg-[#111318] border border-white/[0.08] p-4 space-y-3"
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="text-sm font-medium text-[#F3F4F6] truncate">
-                              {worm.title}
-                            </div>
-                            <div className="text-xs text-[#9CA3AF] truncate">
-                              {worm.artist} · {worm.genre} · shared by {worm.submitterName}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void upvoteWormTrack(worm, user.uid).then(
-                                (ok) => ok && onNotify(`Upvoted Worm "${worm.title}"`)
-                              )
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#181B22] text-xs font-mono text-[#E08E45] hover:bg-[#232834] shrink-0"
-                          >
-                            <ThumbsUp className="w-3 h-3" />
-                            <span>{worm.upvotes}</span>
-                          </button>
-                        </div>
-
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px] font-mono text-[#6B7280]">
-                            <span>
-                              {worm.stage === 'virus-station' ? 'VIRUS STATION ACTIVE' : 'WORM POOL'}
-                            </span>
-                            <span>{pct} / 100 to Virus Station</span>
-                          </div>
-                          <div className="h-1.5 rounded-full bg-[#0B0C0E] overflow-hidden">
-                            <div
-                              className="h-full bg-[#E08E45] transition-all"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+          {/* ─── TAB 3: SESSIONS (JAMS YOU HAD WITH OTHERS BY DATE — DRILL IN FOR TRACKS & PARTICIPANTS) ─── */}
+          {subtab === 'sessions' && (
+            <SessionsTabView
+              user={user}
+              myDisplayName={
+                myProfile?.displayName ||
+                user?.displayName ||
+                (myFazeHandle ? `@${myFazeHandle}` : 'You')
+              }
+              jams={jams}
+              savedJamSessions={savedJamSessions}
+              publicProfiles={publicProfiles}
+              savedPlaylists={savedPlaylists}
+              catalog={catalog}
+              onEnterJam={(jamId) => {
+                onSelectJam(jamId);
+                setSubtab('jams');
+              }}
+              onPlayTrack={onPlayTrack}
+              onAuditionTrack={onAuditionTrack}
+              onCreatePlaylistFromTracks={onCreatePlaylistFromTracks}
+              onAddTracksToPlaylist={onAddTracksToPlaylist}
+              onSendTracksToFaze={onSendTracksToFaze}
+              onLoopSelectionInfinitely={onLoopSelectionInfinitely}
+              onOpenProxyRoom={onOpenProxyRoom}
+              onNotify={onNotify}
+            />
           )}
 
           {/* ─── TAB 4: PROXY VINE (PUBLIC LISTS) & PROXY ROOMS ─── */}
@@ -2354,6 +1174,7 @@ export function JamsAndSocialView({
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

@@ -50,6 +50,7 @@ import { BrandEmblem } from './components/BrandEmblem';
 import { DesktopRepoView } from './components/DesktopRepoView';
 import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LocalSessionMessage } from './components/JamKratesWorkspace';
 import { JamsAndSocialView } from './components/JamsAndSocialView';
 import { getTrackOriginLabel, LibraryView } from './components/LibraryView';
 import { MediaViewerDock } from './components/MediaViewerDock';
@@ -102,17 +103,22 @@ import {
   TRACK_DRAG_MIME,
 } from './social/playlistAi';
 import {
+  getLocalDateKey,
+  loadSavedJamSessions,
+  recordSoloOpenDay,
+  upsertSavedJamSession,
+} from './social/sessionsStore';
+import {
   deleteFazeShare,
   ensurePublicProfile,
   heartbeatPresence,
   loadLocalFazeShares,
   loadLocalFurniture,
   loadLocalSocialSettings,
-  loadRehearsalJournal,
   publishVinePlaylist,
+  recordJamParticipant,
   saveLocalFurniture,
   saveLocalSocialSettings,
-  saveRehearsalJournal,
   sendFazeShare,
   subscribeFazeShares,
   subscribeJamMessages,
@@ -120,7 +126,6 @@ import {
   subscribePublicJams,
   subscribePublicProfiles,
   subscribeVinePlaylists,
-  subscribeWormsPool,
   syncUserSettingsToCloud,
   unpublishVinePlaylist,
   updateFazeShare,
@@ -137,14 +142,15 @@ import {
   JamMessageDoc,
   JamQueueItemDoc,
   JamRoomDoc,
+  JamSessionParticipant,
+  JamSessionTrackEntry,
+  LocalJamSessionRecord,
   normalizeFazeHandle,
   PresenceStatus,
   PublicProfileDoc,
-  RehearsalJournalNote,
   RoomFurnitureItem,
   SocialUserSettings,
   VinePlaylistDoc,
-  WormEntryDoc,
 } from './social/types';
 import {
   AudiusProvider,
@@ -164,6 +170,7 @@ import { computeMatchKey } from './sources/match';
 import { Track } from './sources/types';
 import {
   FAVORITES_ID,
+  HistoryEntry,
   LibraryNoteEntry,
   loadSettings,
   LocalJsonlHistoryStore,
@@ -323,7 +330,15 @@ export default function App() {
   const [activeJamId, setActiveJamId] = useState<string | null>(null);
   const [jamQueue, setJamQueue] = useState<JamQueueItemDoc[]>([]);
   const [jamMessages, setJamMessages] = useState<JamMessageDoc[]>([]);
-  const [worms, setWorms] = useState<WormEntryDoc[]>([]);
+  const [localJamQueue, setLocalJamQueue] = useState<JamQueueItemDoc[]>([]);
+  const [localSessionMessages, setLocalSessionMessages] = useState<LocalSessionMessage[]>([]);
+  const [activePlayingAttachedMsg, setActivePlayingAttachedMsg] = useState<{
+    trackId: string;
+    matchKey: string;
+    title: string;
+    text: string;
+  } | null>(null);
+  const [showBlinkedMsg, setShowBlinkedMsg] = useState(false);
   const [vinePlaylists, setVinePlaylists] = useState<VinePlaylistDoc[]>([]);
   const [fazeInbox, setFazeInbox] = useState<FazeShareDoc[]>([]);
   const [fazeSent, setFazeSent] = useState<FazeShareDoc[]>(() => loadLocalFazeShares());
@@ -337,7 +352,7 @@ export default function App() {
     title: string;
     body: string;
     share?: FazeShareDoc;
-    actionKind?: 'open-drawer' | 'stream-send' | 'request-stream';
+    actionKind?: 'open-drawer' | 'stream-send' | 'request-stream' | 'open-jams';
   } | null>(null);
   const [desktopAlertPermission, setDesktopAlertPermission] = useState<
     NotificationPermission | 'unsupported'
@@ -347,11 +362,14 @@ export default function App() {
   const seenRequestedIdsRef = useRef<Set<string>>(new Set());
   const seenOfferIdsRef = useRef<Set<string>>(new Set());
   const prevOnlinePeersRef = useRef<Set<string>>(new Set());
+  const everSeenOnlinePeersRef = useRef<Set<string>>(new Set());
+  const initialProfilesLoadedRef = useRef(false);
   const initialSharesLoadedRef = useRef(false);
   const [activeImage, setActiveImage] = useState<Track | null>(null);
   const [activeImageUrl, setActiveImageUrl] = useState<string | null>(null);
-  const [rehearsalNotes, setRehearsalNotes] = useState<RehearsalJournalNote[]>(() =>
-    loadRehearsalJournal()
+  const [soloOpenDays, setSoloOpenDays] = useState<string[]>(() => recordSoloOpenDay());
+  const [savedJamSessions, setSavedJamSessions] = useState<LocalJamSessionRecord[]>(() =>
+    loadSavedJamSessions()
   );
   const [furniture, setFurniture] = useState<RoomFurnitureItem[]>(() => loadLocalFurniture());
   const [avatarStyle, setAvatarStyle] = useState<AvatarStyle>('silhouette');
@@ -368,6 +386,7 @@ export default function App() {
   const auditionTimerRef = useRef<number | null>(null);
   const matchedSongNoticeRef = useRef<string>('');
 
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>(() => [...history.list()]);
   const [historyCount, setHistoryCount] = useState(() => history.list().length);
   const [notice, setNotice] = useState<PlayerNotice | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -434,7 +453,11 @@ export default function App() {
     const unsubPlayer = player.subscribe(() => {
       setCatalog([...player.getCatalog()]);
       setQueueSnap(player.getQueueSnapshot());
-      setHistoryCount(history.list().length);
+      const latestHistory = [...history.list()];
+      setHistoryCount(latestHistory.length);
+      setHistoryEntries(latestHistory);
+      const todayKey = getLocalDateKey();
+      setSoloOpenDays((prev) => (prev.includes(todayKey) ? prev : recordSoloOpenDay()));
       const ys = player.youtube.getSnapshot();
       setYtSnap(ys);
       if (ys.active) {
@@ -527,6 +550,7 @@ export default function App() {
         void ensurePublicProfile({
           uid: fbUser.uid,
           displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Listener',
+          photoUrl: fbUser.photoURL,
           furniture: loadLocalFurniture(),
         })
           .then((profile) => {
@@ -564,10 +588,6 @@ export default function App() {
       (list) => setJams(list),
       () => {}
     );
-    const unsubWorms = subscribeWormsPool(
-      (list) => setWorms(list),
-      () => {}
-    );
     const unsubVine = subscribeVinePlaylists(
       (list) => setVinePlaylists(list),
       () => {}
@@ -575,7 +595,6 @@ export default function App() {
     return () => {
       unsubProfiles();
       unsubJams();
-      unsubWorms();
       unsubVine();
     };
   }, [authReady]);
@@ -849,62 +868,111 @@ export default function App() {
     }
   }, [user, fazeInbox, fazeSent, isPeerProfileOnline, player, showNotice]);
 
-  // Peer-came-online detector: alert when a sender or recipient with a pending local-file drop comes online!
+  // Peer arrival / return detector:
+  // 1) Signals on desktop whenever any user arrives or comes back online
+  // 2) Also alerts immediately if they have a pending local-file drop waiting to stream
   useEffect(() => {
-    if (!user) {
-      prevOnlinePeersRef.current.clear();
-      return;
-    }
+    const myUid = user?.uid ?? null;
     const currentOnlineUids = new Set<string>();
+    const newlyOnlinePeers: PublicProfileDoc[] = [];
+
     for (const p of publicProfiles) {
-      if (p.uid !== user.uid && isProfileOnline(p)) {
+      if (p.uid !== myUid && isProfileOnline(p)) {
         currentOnlineUids.add(p.uid);
         if (!prevOnlinePeersRef.current.has(p.uid)) {
-          const handle = normalizeFazeHandle(p.fazeHandle || p.displayName);
-          // Did this newly-online peer send us a local file waiting to stream?
-          const waitingInbound = fazeInbox.find(
+          newlyOnlinePeers.push(p);
+        }
+      }
+    }
+
+    // Seed baseline on first loaded roster snapshot so opening the app doesn't spam alerts
+    if (!initialProfilesLoadedRef.current) {
+      if (publicProfiles.length > 0) {
+        initialProfilesLoadedRef.current = true;
+        prevOnlinePeersRef.current = currentOnlineUids;
+        for (const uid of currentOnlineUids) {
+          everSeenOnlinePeersRef.current.add(uid);
+        }
+      }
+      return;
+    }
+
+    for (const p of newlyOnlinePeers) {
+      const handle = normalizeFazeHandle(p.fazeHandle || p.displayName);
+      const returned = everSeenOnlinePeersRef.current.has(p.uid);
+      everSeenOnlinePeersRef.current.add(p.uid);
+
+      // Did this newly-online peer send us a local file waiting to stream?
+      const waitingInbound = user
+        ? fazeInbox.find(
             (s) =>
               s.requiresLiveStream &&
               !streamedBlobUrls[s.id] &&
               (s.senderUid === p.uid || normalizeFazeHandle(s.senderHandle) === handle)
-          );
-          if (waitingInbound) {
-            const title = `@${handle || p.displayName} is now ONLINE!`;
-            const body = `They can stream "${waitingInbound.title}" to you right now.`;
-            playNotificationChime();
-            sendDesktopAlert(title, body);
-            setLiveAlertBanner({
-              id: `peer-in:${p.uid}:${waitingInbound.id}`,
-              title,
-              body,
-              share: waitingInbound,
-              actionKind: 'request-stream',
-            });
-          } else {
-            // Did WE send this newly-online peer a local file waiting to stream?
-            const waitingOutbound = fazeSent.find(
-              (s) =>
-                s.requiresLiveStream &&
-                s.streamStatus !== 'completed' &&
-                (s.recipientUid === p.uid || normalizeFazeHandle(s.recipientHandle) === handle)
-            );
-            if (waitingOutbound) {
-              const title = `@${handle || p.displayName} just came ONLINE!`;
-              const body = `Both of you are online — ready to stream "${waitingOutbound.title}" now.`;
-              playNotificationChime();
-              sendDesktopAlert(title, body);
-              setLiveAlertBanner({
-                id: `peer-out:${p.uid}:${waitingOutbound.id}`,
-                title,
-                body,
-                share: waitingOutbound,
-                actionKind: 'stream-send',
-              });
-            }
-          }
-        }
+          )
+        : undefined;
+
+      if (waitingInbound) {
+        const title = `@${handle || p.displayName} is now ONLINE!`;
+        const body = `They can stream "${waitingInbound.title}" to you right now.`;
+        playNotificationChime();
+        sendDesktopAlert(title, body);
+        setLiveAlertBanner({
+          id: `peer-in:${p.uid}:${waitingInbound.id}`,
+          title,
+          body,
+          share: waitingInbound,
+          actionKind: 'request-stream',
+        });
+        continue;
       }
+
+      // Did WE send this newly-online peer a local file waiting to stream?
+      const waitingOutbound = user
+        ? fazeSent.find(
+            (s) =>
+              s.requiresLiveStream &&
+              s.streamStatus !== 'completed' &&
+              (s.recipientUid === p.uid || normalizeFazeHandle(s.recipientHandle) === handle)
+          )
+        : undefined;
+
+      if (waitingOutbound) {
+        const title = `@${handle || p.displayName} just came ONLINE!`;
+        const body = `Both of you are online — ready to stream "${waitingOutbound.title}" now.`;
+        playNotificationChime();
+        sendDesktopAlert(title, body);
+        setLiveAlertBanner({
+          id: `peer-out:${p.uid}:${waitingOutbound.id}`,
+          title,
+          body,
+          share: waitingOutbound,
+          actionKind: 'stream-send',
+        });
+        continue;
+      }
+
+      // General desktop arrival / return notification
+      const title = returned
+        ? `@${handle || p.displayName} is back online`
+        : `@${handle || p.displayName} just arrived`;
+      const body = [
+        p.musicPreference ? `Prefers ${p.musicPreference}` : null,
+        p.proxyArea ? `Proxy: ${p.proxyArea}` : null,
+        p.nowPlayingTitle ? `Listening to "${p.nowPlayingTitle}"` : 'Ready in Jams & Proxy',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      playNotificationChime();
+      sendDesktopAlert(title, body);
+      setLiveAlertBanner({
+        id: `arrive:${p.uid}:${Date.now()}`,
+        title,
+        body,
+        actionKind: 'open-jams',
+      });
     }
+
     prevOnlinePeersRef.current = currentOnlineUids;
   }, [user, publicProfiles, fazeInbox, fazeSent, streamedBlobUrls]);
 
@@ -954,6 +1022,173 @@ export default function App() {
       void updateJamActiveTrack(activeJam.id, t).catch(() => {});
     }
   }, [queueSnap.current?.id, user?.uid, activeJam?.id, activeJam?.hostUid]);
+
+  // Record cloud Jam attendance (even when not the host) & archive session tracks/participants locally
+  useEffect(() => {
+    if (!activeJam) return;
+    const myName =
+      myProfile?.displayName ||
+      user?.displayName ||
+      (myFazeHandle ? `@${myFazeHandle}` : 'You');
+
+    if (user && activeJam.visibility === 'public') {
+      void recordJamParticipant(activeJam, user.uid, myName).catch(() => {});
+    }
+
+    const pMap = new Map<string, JamSessionParticipant>();
+    const addP = (uid: string, name: string, role: 'host' | 'participant') => {
+      const cleanName = (name || '').trim() || 'Listener';
+      const key = uid || `name:${cleanName.toLowerCase()}`;
+      const existing = pMap.get(key);
+      if (!existing || role === 'host') {
+        pMap.set(key, { uid: uid || key, displayName: cleanName, role });
+      }
+    };
+
+    addP(activeJam.hostUid, activeJam.hostName || 'Host', 'host');
+    if (user) {
+      addP(user.uid, myName, activeJam.hostUid === user.uid ? 'host' : 'participant');
+    }
+    for (const tok of activeJam.participantTokens || []) {
+      const sep = tok.indexOf(':');
+      if (sep > 0) {
+        const pUid = tok.slice(0, sep);
+        const pName = tok.slice(sep + 1);
+        addP(pUid, pName, pUid === activeJam.hostUid ? 'host' : 'participant');
+      }
+    }
+    for (const q of jamQueue) {
+      addP(
+        q.requesterUid,
+        q.requesterName,
+        q.requesterUid === activeJam.hostUid ? 'host' : 'participant'
+      );
+    }
+    for (const m of jamMessages) {
+      addP(
+        m.authorUid,
+        m.authorName,
+        m.authorUid === activeJam.hostUid ? 'host' : 'participant'
+      );
+    }
+
+    const tracks: JamSessionTrackEntry[] = jamQueue.map((q) => ({
+      id: q.id,
+      title: q.title,
+      artist: q.artist,
+      album: q.album || '',
+      genre: q.genre || '',
+      matchKey: q.matchKey || '',
+      sourceName: q.sourceName || 'FAZER',
+      artworkUrl: q.artworkUrl || undefined,
+      youtubeVideoId: q.youtubeVideoId || undefined,
+      previewUrl: q.previewUrl || undefined,
+      requesterUid: q.requesterUid,
+      requesterName: q.requesterName,
+      attachedMessage: q.attachedMessage || undefined,
+      addedAtMs: Date.now(),
+    }));
+    if (
+      activeJam.activeTrackTitle &&
+      !tracks.some(
+        (t) =>
+          t.title.toLowerCase() === activeJam.activeTrackTitle.toLowerCase() &&
+          t.artist.toLowerCase() === (activeJam.activeTrackArtist || '').toLowerCase()
+      )
+    ) {
+      tracks.unshift({
+        id: `active:${activeJam.id}`,
+        title: activeJam.activeTrackTitle,
+        artist: activeJam.activeTrackArtist || activeJam.hostName || 'Unknown Artist',
+        album: activeJam.title,
+        genre: activeJam.genre || '',
+        matchKey: computeMatchKey(
+          activeJam.activeTrackTitle,
+          activeJam.activeTrackArtist || ''
+        ).key,
+        sourceName: activeJam.activeTrackSource || 'Jam Live',
+        artworkUrl: activeJam.activeTrackArtwork || undefined,
+        requesterUid: activeJam.hostUid,
+        requesterName: activeJam.hostName || 'Host',
+        addedAtMs: activeJam.updatedAtMs || Date.now(),
+      });
+    }
+
+    const startedAtMs = activeJam.createdAtMs || activeJam.updatedAtMs || Date.now();
+    const record: LocalJamSessionRecord = {
+      id: `cloud:${activeJam.id}`,
+      jamId: activeJam.id,
+      kind: 'cloud',
+      title: activeJam.title,
+      dateKey: getLocalDateKey(startedAtMs),
+      startedAtMs,
+      updatedAtMs: Date.now(),
+      genre: activeJam.genre || 'All Genres',
+      hostUid: activeJam.hostUid,
+      hostName: activeJam.hostName || 'Host',
+      isInitiator: Boolean(user && activeJam.hostUid === user.uid),
+      participants: Array.from(pMap.values()),
+      tracks,
+    };
+    setSavedJamSessions((prev) => upsertSavedJamSession(prev, record));
+  }, [activeJam, jamQueue, jamMessages, user?.uid, myProfile?.displayName, myFazeHandle]);
+
+  // Archive local Jam Queue sessions by date so they appear in Sessions immediately
+  useEffect(() => {
+    if (localJamQueue.length === 0) return;
+    const now = Date.now();
+    const dateKey = getLocalDateKey(now);
+    const myUid = user?.uid || 'local-user';
+    const myName =
+      myProfile?.displayName ||
+      user?.displayName ||
+      (myFazeHandle ? `@${myFazeHandle}` : 'You');
+
+    const pMap = new Map<string, JamSessionParticipant>();
+    pMap.set(myUid, { uid: myUid, displayName: myName, role: 'host' });
+    for (const q of localJamQueue) {
+      if (!pMap.has(q.requesterUid)) {
+        pMap.set(q.requesterUid, {
+          uid: q.requesterUid,
+          displayName: q.requesterName || 'Listener',
+          role: q.requesterUid === myUid ? 'host' : 'participant',
+        });
+      }
+    }
+
+    const tracks: JamSessionTrackEntry[] = localJamQueue.map((q) => ({
+      id: q.id,
+      title: q.title,
+      artist: q.artist,
+      album: q.album || '',
+      genre: q.genre || '',
+      matchKey: q.matchKey || '',
+      sourceName: q.sourceName || 'FAZER',
+      artworkUrl: q.artworkUrl || undefined,
+      youtubeVideoId: q.youtubeVideoId || undefined,
+      previewUrl: q.previewUrl || undefined,
+      requesterUid: q.requesterUid,
+      requesterName: q.requesterName,
+      attachedMessage: q.attachedMessage || undefined,
+      addedAtMs: now,
+    }));
+
+    const record: LocalJamSessionRecord = {
+      id: `local:${dateKey}`,
+      kind: 'local',
+      title: `Local Jam Session (${dateKey})`,
+      dateKey,
+      startedAtMs: now,
+      updatedAtMs: now,
+      genre: 'All Genres',
+      hostUid: myUid,
+      hostName: myName,
+      isInitiator: true,
+      participants: Array.from(pMap.values()),
+      tracks,
+    };
+    setSavedJamSessions((prev) => upsertSavedJamSession(prev, record));
+  }, [localJamQueue, user?.uid, myProfile?.displayName, myFazeHandle]);
 
   // "Uh… we both heard the same song at the same time today!" live match callout
   useEffect(() => {
@@ -1175,19 +1410,73 @@ export default function App() {
   );
 
   const handleUpdateProfileMeta = useCallback(
-    (patch: { bio?: string; siteUrl?: string; dayMood?: string; fazeHandle?: string }) => {
+    (patch: {
+      bio?: string;
+      siteUrl?: string;
+      dayMood?: string;
+      fazeHandle?: string;
+      musicPreference?: string;
+      proxyArea?: string;
+    }) => {
       if (!user) return;
       void updatePublicProfile(user.uid, patch)
         .then(() =>
           showNotice(
             patch.fazeHandle
               ? `FAZE username updated to @${normalizeFazeHandle(patch.fazeHandle)}`
-              : 'Profile & MC intro updated'
+              : 'Profile updated'
           )
         )
         .catch(() => {});
     },
     [user, showNotice]
+  );
+
+  // Local Jam Queue handlers (work immediately even before joining a cloud Jam room)
+  const handleAddLocalQueueItem = useCallback((item: JamQueueItemDoc) => {
+    setLocalJamQueue((prev) => [...prev, item]);
+  }, []);
+
+  const handleToggleLocalQueueGreyedOut = useCallback((itemId: string) => {
+    setLocalJamQueue((prev) =>
+      prev.map((q) => (q.id === itemId ? { ...q, greyedOut: !q.greyedOut } : q))
+    );
+  }, []);
+
+  const handleRemoveLocalQueueItem = useCallback((itemId: string) => {
+    setLocalJamQueue((prev) => prev.filter((q) => q.id !== itemId));
+  }, []);
+
+  const handleUpvoteLocalQueueItem = useCallback((itemId: string) => {
+    setLocalJamQueue((prev) =>
+      prev.map((q) => (q.id === itemId ? { ...q, upvotes: q.upvotes + 1 } : q))
+    );
+  }, []);
+
+  const handleAddLocalSessionMessage = useCallback((msg: LocalSessionMessage) => {
+    setLocalSessionMessages((prev) => [...prev, msg]);
+  }, []);
+
+  const handlePlayJamTrack = useCallback(
+    (track: Track, attachedMessage?: string, queueTracks?: Track[]) => {
+      const cleanMsg = attachedMessage?.trim() || '';
+      if (cleanMsg) {
+        setActivePlayingAttachedMsg({
+          trackId: track.id,
+          matchKey: track.matchKey || computeMatchKey(track.title, track.artist).key,
+          title: track.title.toLowerCase(),
+          text: cleanMsg,
+        });
+      } else {
+        setActivePlayingAttachedMsg(null);
+      }
+      if (queueTracks && queueTracks.length > 0) {
+        void player.playTrackInList(track, queueTracks);
+      } else {
+        void player.playTrack(track);
+      }
+    },
+    [player]
   );
 
   // Special Images Viewer helpers
@@ -1682,37 +1971,6 @@ export default function App() {
     },
     [showNotice]
   );
-
-  const handleAddRehearsalNote = useCallback(
-    (text: string, starred: boolean) => {
-      const track = queueSnap.current;
-      const note: RehearsalJournalNote = {
-        id: `rn_${Date.now().toString(36)}`,
-        trackId: track?.id || 'solo',
-        trackTitle: track?.title || 'Solo Session',
-        trackArtist: track?.artist || 'Rehearsal',
-        timestampSec: Math.floor(timePos.currentTime),
-        text,
-        starred,
-        createdAt: new Date().toISOString(),
-      };
-      setRehearsalNotes((prev) => {
-        const next = [note, ...prev];
-        saveRehearsalJournal(next);
-        return next;
-      });
-      showNotice(starred ? 'Starred in Haunted House archive' : 'Added Rehearsal journal note');
-    },
-    [queueSnap.current, timePos.currentTime, showNotice]
-  );
-
-  const handleToggleRehearsalStar = useCallback((noteId: string) => {
-    setRehearsalNotes((prev) => {
-      const next = prev.map((n) => (n.id === noteId ? { ...n, starred: !n.starred } : n));
-      saveRehearsalJournal(next);
-      return next;
-    });
-  }, []);
 
   const handleOpenProxyRoom = useCallback((profile?: PublicProfileDoc) => {
     setVisualizerId('3d-proxy-room');
@@ -2664,6 +2922,54 @@ export default function App() {
     : null;
 
   const currentTrack = queueSnap.current;
+
+  // Match any attached Jam message for the currently playing track so the title slot can blink between title & message
+  const currentTrackAttachedMessage = useMemo(() => {
+    if (!currentTrack) return null;
+    const curMk = currentTrack.matchKey || computeMatchKey(currentTrack.title, currentTrack.artist).key;
+    const curTitleLower = currentTrack.title.toLowerCase();
+
+    if (activePlayingAttachedMsg) {
+      if (
+        activePlayingAttachedMsg.trackId === currentTrack.id ||
+        (curMk && activePlayingAttachedMsg.matchKey === curMk) ||
+        activePlayingAttachedMsg.title === curTitleLower
+      ) {
+        return activePlayingAttachedMsg.text;
+      }
+    }
+
+    const activeQueueList = activeJam ? jamQueue : localJamQueue;
+    const matched = activeQueueList.find(
+      (q) =>
+        !q.greyedOut &&
+        Boolean(q.attachedMessage?.trim()) &&
+        ((curMk && q.matchKey && q.matchKey === curMk) ||
+          q.title.toLowerCase() === curTitleLower)
+    );
+    return matched?.attachedMessage?.trim() || null;
+  }, [currentTrack, activePlayingAttachedMsg, activeJam, jamQueue, localJamQueue]);
+
+  useEffect(() => {
+    const blinkSec = socialSettings.titleMessageBlinkSeconds ?? 3;
+    setShowBlinkedMsg(false);
+    if (!currentTrackAttachedMessage || blinkSec <= 0) return;
+    const id = window.setInterval(() => {
+      setShowBlinkedMsg((prev) => !prev);
+    }, Math.max(1, blinkSec) * 1000);
+    return () => window.clearInterval(id);
+  }, [currentTrack?.id, currentTrackAttachedMessage, socialSettings.titleMessageBlinkSeconds]);
+
+  // Auto-dismiss transient peer arrival banners after 9s so desktop notifications stay clean
+  useEffect(() => {
+    if (!liveAlertBanner || liveAlertBanner.actionKind !== 'open-jams') return;
+    const bannerId = liveAlertBanner.id;
+    const t = window.setTimeout(() => {
+      setLiveAlertBanner((cur) => (cur?.id === bannerId ? null : cur));
+    }, 9000);
+    return () => window.clearTimeout(t);
+  }, [liveAlertBanner]);
+
   const currentIsFav = currentTrack ? playlists.isFavorite(currentTrack.id) : false;
   const effectivePlaying = ytSnap.active ? ytSnap.playing : audioSnap.playing;
   const progressValue =
@@ -3557,6 +3863,9 @@ export default function App() {
               onCreatePlaylistFromTracks={handleCreatePlaylistFromTracks}
               onAuditionTrack={handleAuditionTrack}
               auditionSeconds={socialSettings.auditionSeconds}
+              publicProfiles={publicProfiles}
+              myUid={user?.uid ?? null}
+              onOpenProxyRoom={handleOpenProxyRoom}
               onNotify={(msg) => showNotice(msg)}
             />
           )}
@@ -3627,14 +3936,16 @@ export default function App() {
                 activeJam={activeJam}
                 jamQueue={jamQueue}
                 jamMessages={jamMessages}
-                worms={worms}
+                localJamQueue={localJamQueue}
+                localSessionMessages={localSessionMessages}
+                savedJamSessions={savedJamSessions}
+                soloOpenDays={soloOpenDays}
+                historyEntries={historyEntries}
                 fazeInbox={fazeInbox}
                 fazeSent={fazeSent}
                 catalog={catalog}
                 currentTrack={currentTrack}
-                currentTimeSec={timePos.currentTime}
                 settings={socialSettings}
-                rehearsalNotes={rehearsalNotes}
                 savedPlaylists={savedPlaylists}
                 vinePlaylists={vinePlaylists}
                 savedAccounts={savedAccounts}
@@ -3649,15 +3960,31 @@ export default function App() {
                 onSelectJam={setActiveJamId}
                 onUpdateStatus={handleUpdateStatus}
                 onUpdateProfileMeta={handleUpdateProfileMeta}
+                onUpdateSocialSettings={handleUpdateSocialSettings}
+                onAddLocalQueueItem={handleAddLocalQueueItem}
+                onToggleLocalQueueGreyedOut={handleToggleLocalQueueGreyedOut}
+                onRemoveLocalQueueItem={handleRemoveLocalQueueItem}
+                onUpvoteLocalQueueItem={handleUpvoteLocalQueueItem}
+                onAddLocalSessionMessage={handleAddLocalSessionMessage}
                 onOpenFazeShare={handleOpenFazeShare}
                 onDeleteFazeShare={handleDeleteFazeShare}
+                onPlayTrack={(track, list) => {
+                  const targetList = list && list.length > 0 ? list : [track];
+                  const idx = Math.max(
+                    0,
+                    targetList.findIndex((t) => t.id === track.id)
+                  );
+                  void player.playTrackList(targetList, idx);
+                }}
                 onAuditionTrack={handleAuditionTrack}
-                onPlayTrack={(t) => void player.playTrack(t)}
+                onPlayJamTrack={handlePlayJamTrack}
                 onPlayPlaylistTracks={(list) => void player.playTrackList(list, 0)}
                 onUsePlaylistAsQueue={handleUsePlaylistAsQueue}
                 onTogglePlaylistVisibility={handleTogglePlaylistVisibility}
-                onAddRehearsalNote={handleAddRehearsalNote}
-                onToggleRehearsalStar={handleToggleRehearsalStar}
+                onCreatePlaylistFromTracks={handleCreatePlaylistFromTracks}
+                onAddTracksToPlaylist={handleAddTracksToPlaylist}
+                onSendTracksToFaze={handleSendTracksToFaze}
+                onLoopSelectionInfinitely={handleLoopSelectionInfinitely}
                 onOpenSettings={() => setSettingsOpen(true)}
                 onOpenProxyRoom={handleOpenProxyRoom}
                 onNotify={(msg, tone) => showNotice(msg, tone)}
@@ -3791,8 +4118,18 @@ export default function App() {
               <span className="font-mono text-[10px] uppercase tracking-wider text-[#E08E45] shrink-0">
                 Chameleon
               </span>
-              <span className="text-[#F3F4F6] font-medium truncate">
-                {currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : 'Idle'}
+              <span
+                className={`font-medium truncate transition-colors ${
+                  showBlinkedMsg && currentTrackAttachedMessage
+                    ? 'text-[#E08E45]'
+                    : 'text-[#F3F4F6]'
+                }`}
+              >
+                {currentTrack
+                  ? showBlinkedMsg && currentTrackAttachedMessage
+                    ? `“${currentTrackAttachedMessage}”`
+                    : `${currentTrack.title} — ${currentTrack.artist}`
+                  : 'Idle'}
               </span>
             </div>
 
@@ -4050,16 +4387,29 @@ export default function App() {
                 <span>Request Live Stream</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setLiveAlertBanner(null);
-                setNotificationsOpen(true);
-              }}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1C2230] border border-white/10 text-[#E5E7EB] hover:text-white"
-            >
-              Open Alerts
-            </button>
+            {liveAlertBanner.actionKind === 'open-jams' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveAlertBanner(null);
+                  setActiveTab('jams');
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+              >
+                Open Jams
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveAlertBanner(null);
+                  setNotificationsOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1C2230] border border-white/10 text-[#E5E7EB] hover:text-white"
+              >
+                Open Alerts
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -4148,8 +4498,25 @@ export default function App() {
             )}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium text-[#F3F4F6] truncate">
-              {currentTrack ? currentTrack.title : 'Nothing playing'}
+            <div
+              className={`text-sm font-medium truncate transition-colors ${
+                showBlinkedMsg && currentTrackAttachedMessage
+                  ? 'text-[#E08E45]'
+                  : 'text-[#F3F4F6]'
+              }`}
+              title={
+                currentTrack
+                  ? currentTrackAttachedMessage
+                    ? `${currentTrack.title} — Note: “${currentTrackAttachedMessage}”`
+                    : currentTrack.title
+                  : undefined
+              }
+            >
+              {currentTrack
+                ? showBlinkedMsg && currentTrackAttachedMessage
+                  ? `“${currentTrackAttachedMessage}”`
+                  : currentTrack.title
+                : 'Nothing playing'}
             </div>
             {currentTrack ? (
               <div className="text-xs text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1 min-w-0">

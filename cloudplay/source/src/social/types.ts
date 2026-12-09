@@ -54,6 +54,12 @@ export interface PublicProfileDoc {
   nowPlayingArtwork: string;
   nowPlayingMatchKey: string;
   furnitureItems: string[]; // encoded "kind:x:z:rot:color"
+  /** Optional profile photo URL (e.g., Google photoURL or custom avatar image). */
+  photoUrl?: string;
+  /** User's music taste / genre preference shown on profile cards. */
+  musicPreference?: string;
+  /** User's proxy area / zone label (e.g. Local Studio, Regional, World Proxy). */
+  proxyArea?: string;
   /** Max items another FAZE user can send in a single batch (default 5, user-configurable 1-50). */
   incomingShareLimit?: number;
   lastSeenMs?: number;
@@ -173,6 +179,8 @@ export interface SocialUserSettings {
   chameleonCompact: boolean;
   safetyStrictness: 'family' | 'standard' | 'relaxed';
   fontScale: 'compact' | 'standard' | 'large';
+  /** Interval in seconds to blink between playing song title and its attached Jam message (0 = Off). */
+  titleMessageBlinkSeconds: number;
 }
 
 export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
@@ -190,6 +198,7 @@ export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
   chameleonCompact: false,
   safetyStrictness: 'standard',
   fontScale: 'standard',
+  titleMessageBlinkSeconds: 3,
 };
 
 export interface JamRoomDoc {
@@ -217,8 +226,57 @@ export interface JamRoomDoc {
   activeTrackIsNew: boolean;
   speakerUids: string[];
   mixInRequests: string[]; // "uid:displayName"
+  /** Bounded list of "uid:displayName" tokens recording users who joined this Jam (even if they didn't host). */
+  participantTokens?: string[];
   status: 'live' | 'scheduled' | 'ghost-train';
+  /** Queue ordering strategy: round-robin per requester or genre-matched best mix. */
+  queueMode?: 'distribute-evenly' | 'mix-best';
+  /** Millisecond timestamp of when the Jam was created (for grouping Sessions by date). */
+  createdAtMs?: number;
+  /** Millisecond timestamp of the last Jam update. */
+  updatedAtMs?: number;
 }
+
+export interface JamSessionParticipant {
+  uid: string;
+  displayName: string;
+  role: 'host' | 'speaker' | 'participant';
+}
+
+export interface JamSessionTrackEntry {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  sourceName: string;
+  artworkUrl?: string;
+  previewUrl?: string;
+  youtubeVideoId?: string;
+  matchKey?: string;
+  requesterUid: string;
+  requesterName: string;
+  attachedMessage?: string;
+  genre?: string;
+  addedAtMs?: number;
+}
+
+export interface LocalJamSessionRecord {
+  id: string;
+  kind: 'cloud' | 'local';
+  jamId?: string;
+  title: string;
+  dateKey: string; // YYYY-MM-DD (local date)
+  startedAtMs: number;
+  updatedAtMs: number;
+  genre: string;
+  hostUid: string;
+  hostName: string;
+  isInitiator: boolean;
+  participants: JamSessionParticipant[];
+  tracks: JamSessionTrackEntry[];
+}
+
+export type JamQueueMode = 'distribute-evenly' | 'mix-best';
 
 export interface JamQueueItemDoc {
   id: string;
@@ -239,6 +297,12 @@ export interface JamQueueItemDoc {
   upvotes: number;
   voterUids: string[];
   safetyStatus: 'verified' | 'host-review';
+  /** Optional message left when adding the track from Krates, displayed blinking with the song title when playing. */
+  attachedMessage?: string;
+  /** Track genre used by Mix mode to match the Jam's genre restriction. */
+  genre?: string;
+  /** When true, the requester has greyed out (muted/skipped) their track without removing it. */
+  greyedOut?: boolean;
 }
 
 export interface JamMessageDoc {

@@ -31,6 +31,7 @@ import {
   StickyNote,
   Trash2,
   User,
+  Users,
   Volume2,
   X,
 } from 'lucide-react';
@@ -43,7 +44,12 @@ import {
   setActiveDraggedTrack,
   TRACK_DRAG_MIME,
 } from '../social/playlistAi';
-import { FazeShareTarget } from '../social/types';
+import {
+  FazeShareTarget,
+  isProfileOnline,
+  normalizeFazeHandle,
+  PublicProfileDoc,
+} from '../social/types';
 import { Track } from '../sources/types';
 import {
   ArtistPhotoMap,
@@ -140,6 +146,9 @@ interface LibraryViewProps {
   onReleaseSelectionLoop?: () => void;
   onAddTracksToPlaylist?: (playlistId: string, tracks: Track[]) => void;
   onCreatePlaylistFromTracks?: (name: string, tracks: Track[]) => void;
+  publicProfiles?: PublicProfileDoc[];
+  myUid?: string | null;
+  onOpenProxyRoom?: (profile?: PublicProfileDoc) => void;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -296,6 +305,9 @@ export function LibraryView({
   onReleaseSelectionLoop,
   onAddTracksToPlaylist,
   onCreatePlaylistFromTracks,
+  publicProfiles = [],
+  myUid = null,
+  onOpenProxyRoom,
 }: LibraryViewProps) {
   const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
   const [selectedPlaylistTabId, setSelectedPlaylistTabId] = useState<string>(
@@ -1008,8 +1020,21 @@ export function LibraryView({
     ? artistAlbums.find((a) => a.name === selectedAlbum) ?? null
     : null;
 
+  const onlineRoster = useMemo(() => {
+    return publicProfiles
+      .filter((p) => isProfileOnline(p))
+      .sort((a, b) => {
+        if (a.uid === myUid) return -1;
+        if (b.uid === myUid) return 1;
+        return (b.lastSeenMs ?? 0) - (a.lastSeenMs ?? 0);
+      });
+  }, [publicProfiles, myUid]);
+
+  const showAdRail = forcedSubtab !== 'images';
+
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+    <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
       {/* Hidden input for uploading custom artist portrait photos */}
       <input
         ref={artistFileInputRef}
@@ -2073,9 +2098,10 @@ export function LibraryView({
           </div>
         ) : showPlaylistGrid ? (
           <div className="px-7 py-5 space-y-6">
-            {/* Multi-Tab Playlist Strip with '+' Button (New playlists always start empty) */}
+            {/* Multi-Tab Playlist Favorites Strip + Online User Roster Side-by-Side */}
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.07] pb-3">
+              <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-3 border-b border-white/[0.07] pb-3">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
                 {allPlaylists.map((pl) => {
                   const isTabActive = activeTabPlaylist?.id === pl.id;
                   const isDragTarget = dragOverPlaylistId === pl.id;
@@ -2230,6 +2256,75 @@ export function LibraryView({
                     <span>New Tab</span>
                   </button>
                 )}
+                </div>
+
+                {/* Online User Roster right next to Playlist Favorites */}
+                <div className="xl:w-72 shrink-0 rounded-lg bg-[#111318] border border-white/[0.08] px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-display font-semibold text-[#F3F4F6]">
+                      <Users className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Online Roster</span>
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-emerald-400">
+                      {onlineRoster.length} in
+                    </span>
+                  </div>
+                  {onlineRoster.length === 0 ? (
+                    <div className="text-[11px] text-[#6B7280] leading-snug">
+                      No peers online yet — sign in to appear on the roster.
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto pr-0.5">
+                      {onlineRoster.map((person) => {
+                        const dot =
+                          person.status === 'busy'
+                            ? 'bg-amber-400'
+                            : person.status === 'bot'
+                              ? 'bg-cyan-400'
+                              : 'bg-emerald-400';
+                        const statusLabel =
+                          person.status === 'busy'
+                            ? 'Busy'
+                            : person.status === 'bot'
+                              ? 'AI Bot'
+                              : 'Here';
+                        const handle = normalizeFazeHandle(person.fazeHandle || person.displayName);
+                        return (
+                          <button
+                            key={person.uid}
+                            type="button"
+                            onClick={() => onOpenProxyRoom?.(person)}
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-[#0B0C0E] border border-white/[0.07] hover:border-[#E08E45]/50 text-[11px] text-[#D1D5DB] hover:text-white transition-colors max-w-full"
+                            title={`${person.displayName} (@${handle}) · ${statusLabel}${person.nowPlayingTitle ? ` · Playing: ${person.nowPlayingTitle}` : ''}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dot}`} />
+                            {person.photoUrl ? (
+                              <img
+                                src={person.photoUrl}
+                                alt={person.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-4 h-4 rounded-full object-cover shrink-0"
+                              />
+                            ) : (
+                              <span
+                                className="w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-bold text-[#0B0C0E] shrink-0"
+                                style={{ backgroundColor: person.avatarColor || '#E08E45' }}
+                              >
+                                {person.displayName.slice(0, 1).toUpperCase()}
+                              </span>
+                            )}
+                            <span className="truncate max-w-[96px]">
+                              {person.uid === myUid ? `${person.displayName} (You)` : person.displayName}
+                            </span>
+                            <span className="text-[9px] font-mono text-[#6B7280] shrink-0">
+                              {statusLabel}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Active Playlist Tab Panel (Dropzone + Tracks + Queue Setting Action) */}
@@ -3391,6 +3486,21 @@ export function LibraryView({
             </form>
           )}
         </div>
+      )}
+      </div>
+
+      {/* Right-Side Full-Height 1/4-Width Ad Placement Rail */}
+      {showAdRail && (
+        <aside
+          aria-label="Ad placement"
+          className="w-1/4 shrink-0 min-w-[180px] max-w-[340px] border-l border-white/[0.07] bg-[#0C0E13] p-5 flex flex-col"
+        >
+          <div className="flex-1 rounded-xl border border-dashed border-white/[0.14] bg-[#10131A]/70 flex flex-col items-center justify-center text-center px-5 py-8 gap-2">
+            <span className="text-sm font-display font-medium tracking-wide text-[#9CA3AF]">
+              Your Ad Here
+            </span>
+          </div>
+        </aside>
       )}
     </div>
   );
