@@ -103,6 +103,13 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn close_app_window(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    let _ = window.close();
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let vault = Arc::new(TokenVault::new());
@@ -131,7 +138,8 @@ pub fn run() {
             compute_track_match_key,
             record_listening_history,
             set_chameleon_window,
-            open_external_url
+            open_external_url,
+            close_app_window
         ])
         .run(tauri::generate_context!())
         .expect("error running CloudPlay desktop application");

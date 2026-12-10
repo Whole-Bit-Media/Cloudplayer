@@ -1,0 +1,25 @@
+FAZER / CloudPlay — Proprietary Software License
+
+Copyright (c) 2026 Wholebitmedia Systems LLC / Terence Daniels.
+All Rights Reserved.
+
+NOTICE: All source code, audiovisual designs, workflows, and documentation
+contained in this repository are, and remain, the sole property of
+Wholebitmedia Systems LLC and Terence Daniels.
+
+No permission is granted to copy, modify, merge, publish, distribute,
+sublicense, create derivative works from, or sell copies of this software, in
+whole or in part, without prior express written permission from Wholebitmedia
+Systems LLC / Terence Daniels.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+
+Third-Party Open-Source Components:
+This software incorporates third-party open-source packages (such as React,
+Vite, Three.js, Tailwind CSS, Lucide Icons, Firebase SDK, and Tauri / Rust
+crates). Each third-party package remains governed by its respective license.

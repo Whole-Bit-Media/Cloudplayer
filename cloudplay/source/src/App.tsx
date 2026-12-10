@@ -184,7 +184,11 @@ import {
   saveSettings,
 } from './storage/stores';
 import { applyStudioThemeToDom } from './themes/styleAtlasThemes';
-import { applyNativeChameleonWindow, startNativeWindowDrag } from './utils/tauriWindow';
+import {
+  applyNativeChameleonWindow,
+  closeNativeAppWindow,
+  startNativeWindowDrag,
+} from './utils/tauriWindow';
 import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
 import { VisualizerQuality } from './visualizers/types';
 
@@ -286,6 +290,7 @@ export default function App() {
     coreRef.current;
 
   const savedInit = useMemo(() => loadSettings(), []);
+  const [fazerClosed, setFazerClosed] = useState(false);
   const [activeTab, setActiveTab] = useState<AppTab>('library');
   const [audioSnap, setAudioSnap] = useState<AudioStateSnapshot>(() => engine.getSnapshot());
   const [ytSnap, setYtSnap] = useState<YouTubeDeckSnapshot>(() => player.youtube.getSnapshot());
@@ -3095,6 +3100,38 @@ export default function App() {
 
   const compactChameleon = socialSettings.chameleonEnabled && socialSettings.chameleonCompact;
 
+  const handleCloseFazer = () => {
+    try {
+      engine.pause();
+      player.youtube.pause();
+    } catch {
+      // Ignore pause errors during shutdown
+    }
+    void closeNativeAppWindow().then((closedNatively) => {
+      if (!closedNatively) {
+        setFazerClosed(true);
+      }
+    });
+  };
+
+  if (fazerClosed) {
+    return (
+      <div className="h-screen w-screen bg-[#0B0C0E] text-[#F3F4F6] flex flex-col items-center justify-center gap-4 select-none">
+        <BrandEmblem className="w-12 h-8 opacity-80" />
+        <div className="text-base font-display font-semibold tracking-tight">
+          {socialSettings.brandName} Closed
+        </div>
+        <button
+          type="button"
+          onClick={() => setFazerClosed(false)}
+          className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors"
+        >
+          Reopen {socialSettings.brandName}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       className="h-screen w-screen flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] relative"
@@ -3179,24 +3216,19 @@ export default function App() {
           data-tauri-drag-region
           className="h-14 shrink-0 border-b border-white/[0.07] fazer-rail px-5 flex items-center justify-between gap-5"
         >
-        {/* Zone 1: Loose Working Brand + Horizontal Gun-Grip Key Emblem */}
+        {/* Zone 1: Brand Name — Click to close FAZER cleanly */}
         <button
           type="button"
-          onClick={() => {
-            setActiveTab('library');
-            setActivePlaylistId(null);
-            setViewingHistory(false);
-            setSourceFilterId(null);
-            setSelectedArtist(null);
-            setSelectedAlbum(null);
-          }}
-          className="flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-white transition-colors"
-          title="Working brand name (switchable in Settings or Dossier)"
+          onClick={handleCloseFazer}
+          className="group flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-[#E08E45] transition-colors cursor-pointer"
+          title={`Click ${socialSettings.brandName} to close`}
         >
           <BrandEmblem className="w-8 h-5 shrink-0" />
           <span className="flex items-baseline gap-1.5">
             <span>{socialSettings.brandName}</span>
-            <span className="text-[11px] font-mono font-normal text-[#6B7280]">v0.8</span>
+            <span className="text-[11px] font-mono font-normal text-[#6B7280] group-hover:text-[#E08E45]/80">
+              v0.8
+            </span>
           </span>
         </button>
 
@@ -4061,28 +4093,38 @@ export default function App() {
           } rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.22)] px-3.5 py-2.5 text-xs space-y-2`}
         >
           <div className="flex items-center justify-between gap-2">
-            <div
-              onMouseDown={() => void startNativeWindowDrag()}
-              className="flex items-center gap-2 min-w-0 cursor-move select-none"
-              title="Drag window (Tauri Desktop)"
-            >
-              <GripHorizontal className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
-              <span className="font-mono text-[10px] uppercase tracking-wider text-[#E08E45] shrink-0">
-                Chameleon
-              </span>
-              <span
-                className={`font-medium truncate transition-colors ${
-                  showBlinkedMsg && currentTrackAttachedMessage
-                    ? 'text-[#E08E45]'
-                    : 'text-[#F3F4F6]'
-                }`}
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={handleCloseFazer}
+                className="font-display font-bold text-xs tracking-tight text-[#F3F4F6] hover:text-[#E08E45] transition-colors shrink-0 cursor-pointer"
+                title={`Click ${socialSettings.brandName} to close`}
               >
-                {currentTrack
-                  ? showBlinkedMsg && currentTrackAttachedMessage
-                    ? `“${currentTrackAttachedMessage}”`
-                    : `${currentTrack.title} — ${currentTrack.artist}`
-                  : 'Idle'}
-              </span>
+                {socialSettings.brandName}
+              </button>
+              <div
+                onMouseDown={() => void startNativeWindowDrag()}
+                className="flex items-center gap-2 min-w-0 cursor-move select-none"
+                title="Drag window (Tauri Desktop)"
+              >
+                <GripHorizontal className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+                <span className="font-mono text-[10px] uppercase tracking-wider text-[#E08E45] shrink-0">
+                  Chameleon
+                </span>
+                <span
+                  className={`font-medium truncate transition-colors ${
+                    showBlinkedMsg && currentTrackAttachedMessage
+                      ? 'text-[#E08E45]'
+                      : 'text-[#F3F4F6]'
+                  }`}
+                >
+                  {currentTrack
+                    ? showBlinkedMsg && currentTrackAttachedMessage
+                      ? `“${currentTrackAttachedMessage}”`
+                      : `${currentTrack.title} — ${currentTrack.artist}`
+                    : 'Idle'}
+                </span>
+              </div>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">

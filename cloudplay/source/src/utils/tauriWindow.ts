@@ -85,3 +85,41 @@ export async function startNativeWindowDrag(): Promise<void> {
     // Ignore outside Tauri or if unsupported
   }
 }
+
+/**
+ * Closes the native Tauri desktop application cleanly (including in frameless
+ * Chameleon mode). Outside Tauri, attempts window.close() and returns false if
+ * the browser tab remains open so the UI can show a closed/reopen state.
+ */
+export async function closeNativeAppWindow(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === 'function') {
+    try {
+      await internals.invoke('close_app_window');
+      return true;
+    } catch {
+      // Fallback for older binaries without close_app_window
+    }
+    try {
+      await internals.invoke('plugin:window|close', { label: 'main' });
+      return true;
+    } catch {
+      // Fall through to destroy
+    }
+    try {
+      await internals.invoke('plugin:window|destroy', { label: 'main' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    window.close();
+  } catch {
+    // Standard browser tabs opened by the user cannot self-close via script
+  }
+  return false;
+}
+

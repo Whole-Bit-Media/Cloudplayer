@@ -1,6 +1,8 @@
 {
   "name": "cloudplay",
   "private": true,
+  "license": "UNLICENSED",
+  "author": "Terence Daniels / Wholebitmedia Systems LLC",
   "version": "0.7.0",
   "type": "module",
   "scripts": {
