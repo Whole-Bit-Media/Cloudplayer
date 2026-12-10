@@ -279,6 +279,7 @@ export function JamKratesWorkspace({
 }: JamKratesWorkspaceProps) {
   // Krate drilldown navigation: null = Krates list, string = drilled-in Krate playlist ID
   const [drilledKrateId, setDrilledKrateId] = useState<string | null>(null);
+  const [mobilePane, setMobilePane] = useState<'krates' | 'people'>('krates');
   // Track message composer inside Krate drilldown
   const [expandedMsgTrackId, setExpandedMsgTrackId] = useState<string | null>(null);
   const [trackMsgDrafts, setTrackMsgDrafts] = useState<Record<string, string>>({});
@@ -888,11 +889,41 @@ export function JamKratesWorkspace({
   }, [orderedQueue, currentTrack, activeJam, jamMessages, jamQueue, localSessionMessages]);
 
   return (
-    <div className="flex-1 min-h-0 flex overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+      {/* Mobile Pane Switcher: Krates & Queue vs. User Profiles & Messages (< lg) */}
+      <div className="lg:hidden px-3 py-2 border-b border-white/[0.07] bg-[#0D0F13] grid grid-cols-2 gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => setMobilePane('krates')}
+          className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors ${
+            mobilePane === 'krates'
+              ? 'bg-[#E08E45] text-[#0B0C0E]'
+              : 'bg-[#151821] text-[#9CA3AF]'
+          }`}
+        >
+          Krates &amp; Queue ({orderedQueue.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('people')}
+          className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors ${
+            mobilePane === 'people'
+              ? 'bg-[#E08E45] text-[#0B0C0E]'
+              : 'bg-[#151821] text-[#9CA3AF]'
+          }`}
+        >
+          Profiles &amp; Chat ({railProfiles.length})
+        </button>
+      </div>
+
       {/* LEFT 3/4 WORKSPACE: Krates (Top) + Jam Queue (Middle) + Genre & User Restrictions Bar (Bottom) */}
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div
+        className={`${
+          mobilePane === 'krates' ? 'flex' : 'hidden'
+        } lg:flex flex-1 min-w-0 min-h-0 flex-col overflow-hidden`}
+      >
         {/* Compact Jam Session Header Strip */}
-        <div className="px-6 py-2.5 border-b border-white/[0.06] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div className="px-3 sm:px-6 py-2.5 border-b border-white/[0.06] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <h1 className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
               {activeJam ? activeJam.title : 'Jam Session — Krates & Queue'}
@@ -1690,7 +1721,11 @@ export function JamKratesWorkspace({
       </div>
 
       {/* ─── RIGHT 1/4 FULL-HEIGHT RAIL (Same slot as Ad Placement in Library, beside BOTH Krates & Queue) ─── */}
-      <aside className="w-1/4 shrink-0 min-w-[230px] max-w-[350px] border-l border-white/[0.07] bg-[#0C0E13] flex flex-col overflow-hidden">
+      <aside
+        className={`${
+          mobilePane === 'people' ? 'flex flex-1 w-full min-h-0' : 'hidden'
+        } lg:flex lg:flex-initial lg:w-1/4 shrink-0 lg:min-w-[230px] lg:max-w-[350px] lg:border-l border-white/[0.07] bg-[#0C0E13] flex-col overflow-hidden`}
+      >
         {/* TOP HALF: USER PROFILES (Picture, Music Preference, Name, Proxy Area) */}
         <div className="flex-1 min-h-0 flex flex-col border-b border-white/[0.07] overflow-hidden">
           <div className="px-4 py-2.5 border-b border-white/[0.06] bg-[#10131A] flex items-center justify-between gap-2 shrink-0">

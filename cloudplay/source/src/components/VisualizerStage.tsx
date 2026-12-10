@@ -133,9 +133,13 @@ export function VisualizerStage({
 }: VisualizerStageProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const processorRef = useRef<AudioFrameProcessor | null>(null);
-  const [dockOpen, setDockOpen] = useState(true);
+  const [dockOpen, setDockOpen] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768
+  );
   const [dockMode, setDockMode] = useState<DockMode>('split');
-  const [showChatHud, setShowChatHud] = useState(true);
+  const [showChatHud, setShowChatHud] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768
+  );
   const [creative, setCreative] = useState<VisualizerCreativeParams>(() => ({
     ...DEFAULT_CREATIVE_PARAMS,
   }));
@@ -609,7 +613,7 @@ export function VisualizerStage({
         </div>
 
         {dockOpen && (
-          <div className="w-full rounded-xl bg-[#111318]/96 border border-white/10 px-4 py-3 shadow-2xl space-y-3">
+          <div className="w-full max-h-[54vh] overflow-y-auto rounded-xl bg-[#111318]/96 border border-white/10 px-3 sm:px-4 py-3 shadow-2xl space-y-3">
             {/* Row 1: Visualizer Mode Switcher + Quality */}
             {(dockMode === 'visuals' || dockMode === 'split' || dockMode === 'room') && (
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.07]">
@@ -810,7 +814,8 @@ export function VisualizerStage({
                   </div>
 
                   {/* Compact Live 10-Band Fader Bank */}
-                  <div className="grid grid-cols-10 gap-1.5 items-center bg-[#0B0C0E] rounded-lg border border-white/[0.06] px-2.5 py-2">
+                  <div className="overflow-x-auto no-scrollbar bg-[#0B0C0E] rounded-lg border border-white/[0.06] px-2.5 py-2">
+                  <div className="grid grid-cols-10 gap-1.5 items-center min-w-[300px]">
                     {EQ_FREQUENCIES.map((freq, idx) => {
                       const gain = snapshot.eqGains[idx] ?? 0;
                       return (
@@ -838,6 +843,7 @@ export function VisualizerStage({
                         </div>
                       );
                     })}
+                  </div>
                   </div>
 
                   {/* Mixer Controls when in full EQ view */}

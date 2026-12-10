@@ -1054,7 +1054,7 @@ export function LibraryView({
       />
 
       {/* Contextual Workspace Toolbar */}
-      <div className="px-7 py-3.5 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-4 shrink-0 bg-[#0D0F13]">
+      <div className="px-3 sm:px-7 py-2.5 sm:py-3.5 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 bg-[#0D0F13]">
         <div className="flex items-center gap-3 min-w-0">
           {selectedArtist ? (
             <>
@@ -1141,16 +1141,16 @@ export function LibraryView({
           )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 w-full sm:w-auto">
           {/* Global Multi-Source Search */}
-          <div className="relative w-64 sm:w-72">
+          <div className="relative flex-1 sm:flex-initial sm:w-72">
             <Search className="w-3.5 h-3.5 text-[#6B7280] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search tracks, videos, images, artists…"
-              className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-3 py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
+              placeholder="Search tracks, artists…"
+              className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-3 py-2 sm:py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
             />
           </div>
 
@@ -1205,9 +1205,9 @@ export function LibraryView({
 
       {/* Library Subtabs & Contextual Loop Controls Row */}
       {!activePlaylist && (
-        <div className="px-7 py-2.5 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="px-3 sm:px-7 py-2 sm:py-2.5 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
           {!forcedSubtab ? (
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full">
               {subtabs.map((tab) => {
                 const active = subtab === tab.id && !selectedArtist;
                 return (
@@ -2978,15 +2978,15 @@ export function LibraryView({
           <table className="w-full border-collapse text-left">
             <thead className="sticky top-0 z-10 bg-[#0B0C0E] border-b border-white/[0.07] text-[11px] font-medium text-[#6B7280]">
               <tr>
-                <th className="py-2.5 pl-7 pr-2 w-12">#</th>
-                <th className="py-2.5 px-3">Title</th>
-                <th className="py-2.5 px-3">Artist</th>
+                <th className="py-2.5 pl-7 pr-2 w-12 hidden sm:table-cell">#</th>
+                <th className="py-2.5 pl-3 sm:px-3">Title</th>
+                <th className="py-2.5 px-3 hidden sm:table-cell">Artist</th>
                 <th className="py-2.5 px-3 hidden md:table-cell">
                   {subtab === 'date' && !selectedArtist ? 'Date' : 'Album / Origin'}
                 </th>
-                <th className="py-2.5 px-3">Source</th>
-                <th className="py-2.5 px-3 text-right w-20">Time</th>
-                <th className="py-2.5 pl-2 pr-7 text-right w-40">Actions</th>
+                <th className="py-2.5 px-3 hidden md:table-cell">Source</th>
+                <th className="py-2.5 px-3 text-right w-20 hidden sm:table-cell">Time</th>
+                <th className="py-2.5 pl-2 pr-3 sm:pr-7 text-right w-24 sm:w-40">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.04] text-sm">
@@ -3038,7 +3038,7 @@ export function LibraryView({
                             : 'hover:bg-white/[0.03]'
                     }`}
                   >
-                    <td className="py-2.5 pl-5 pr-2 font-mono text-xs tabular-nums text-[#6B7280]">
+                    <td className="py-2.5 pl-5 pr-2 font-mono text-xs tabular-nums text-[#6B7280] hidden sm:table-cell">
                       <div className="flex items-center gap-1">
                         {!image ? (
                           <span
@@ -3086,7 +3086,7 @@ export function LibraryView({
                       </div>
                     </td>
 
-                    <td className="py-2.5 px-3 max-w-[300px]">
+                    <td className="py-2.5 pl-3 pr-2 sm:px-3 max-w-[220px] sm:max-w-[300px]">
                       <div
                         draggable={!image && !shiftHeld}
                         onDragStart={(e) => {
@@ -3144,9 +3144,12 @@ export function LibraryView({
                             {track.title}
                           </div>
                           <div className="text-[11px] font-mono text-[#6B7280] truncate">
+                            <span className="sm:hidden font-sans text-[#9CA3AF] mr-1">
+                              {track.artist} ·
+                            </span>
                             {image ? `IMAGE · ${track.format || 'IMG'}` : video ? `VIDEO · ${track.format || 'VID'}` : track.format || 'AUDIO'}
                             {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
-                            <span className="md:hidden"> · {origin.primary}</span>
+                            <span className="hidden sm:inline md:hidden"> · {origin.primary}</span>
                             {track.isVariousArtists
                               ? ' · Various'
                               : track.isUntitledOrNumbered
@@ -3157,7 +3160,7 @@ export function LibraryView({
                       </div>
                     </td>
 
-                    <td className="py-2.5 px-3 text-xs text-[#D1D5DB] max-w-[190px] truncate">
+                    <td className="py-2.5 px-3 text-xs text-[#D1D5DB] max-w-[190px] truncate hidden sm:table-cell">
                       <button
                         type="button"
                         onClick={() => onVisitArtist(track.artist, null)}
@@ -3194,7 +3197,7 @@ export function LibraryView({
                       )}
                     </td>
 
-                    <td className="py-2.5 px-3 text-xs text-[#9CA3AF] whitespace-nowrap">
+                    <td className="py-2.5 px-3 text-xs text-[#9CA3AF] whitespace-nowrap hidden md:table-cell">
                       <div className="flex items-center gap-1.5">
                         <span>{track.sourceName}</span>
                         {fav && syncRec?.status === 'synced' && (
@@ -3217,17 +3220,17 @@ export function LibraryView({
                       </div>
                     </td>
 
-                    <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-[#9CA3AF]">
+                    <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-[#9CA3AF] hidden sm:table-cell">
                       {formatDuration(track.durationSec, track.isLiveStream)}
                     </td>
 
-                    <td className="py-2.5 pl-2 pr-7 text-right">
-                      <div className="inline-flex items-center justify-end gap-1">
+                    <td className="py-2.5 pl-1 pr-3 sm:pl-2 sm:pr-7 text-right">
+                      <div className="inline-flex items-center justify-end gap-0.5 sm:gap-1">
                         {onAuditionTrack && !image && (
                           <button
                             type="button"
                             onClick={() => onAuditionTrack(track)}
-                            className="p-1.5 rounded text-[#6B7280] hover:text-[#22D3EE] hover:bg-white/10 transition-colors"
+                            className="hidden sm:inline-flex p-1.5 rounded text-[#6B7280] hover:text-[#22D3EE] hover:bg-white/10 transition-colors"
                             title={`Audition ${auditionSeconds}s snippet before queuing`}
                           >
                             <Headphones className="w-3.5 h-3.5" />
@@ -3499,11 +3502,11 @@ export function LibraryView({
       )}
       </div>
 
-      {/* Right-Side Full-Height 1/4-Width Ad Placement Rail */}
+      {/* Right-Side Full-Height 1/4-Width Ad Placement Rail (desktop lg+) */}
       {showAdRail && (
         <aside
           aria-label="Ad placement"
-          className="w-1/4 shrink-0 min-w-[180px] max-w-[340px] border-l border-white/[0.07] bg-[#0C0E13] p-5 flex flex-col"
+          className="hidden lg:flex w-1/4 shrink-0 min-w-[180px] max-w-[340px] border-l border-white/[0.07] bg-[#0C0E13] p-5 flex-col"
         >
           <div className="flex-1 rounded-xl border border-dashed border-white/[0.14] bg-[#10131A]/70 flex flex-col items-center justify-center text-center px-5 py-8 gap-2">
             <span className="text-sm font-display font-medium tracking-wide text-[#9CA3AF]">

@@ -10,12 +10,15 @@ import {
   ExternalLink,
   Eye,
   FilePlus,
+  FileText,
   FolderPlus,
   GripHorizontal,
   GripVertical,
   Headphones,
   Heart,
+  Image as ImageIcon,
   Layers,
+  Library,
   ListMusic,
   ListPlus,
   LogIn,
@@ -291,6 +294,9 @@ export default function App() {
 
   const savedInit = useMemo(() => loadSettings(), []);
   const [fazerClosed, setFazerClosed] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [mobilePlayerExpanded, setMobilePlayerExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<AppTab>('library');
   const [audioSnap, setAudioSnap] = useState<AudioStateSnapshot>(() => engine.getSnapshot());
   const [ytSnap, setYtSnap] = useState<YouTubeDeckSnapshot>(() => player.youtube.getSnapshot());
@@ -3134,7 +3140,7 @@ export default function App() {
 
   return (
     <div
-      className="h-screen w-screen flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] relative"
+      className="h-[100dvh] w-screen flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] relative"
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -3210,30 +3216,41 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Bar — Brand — 6 Nav Links (Sources 3rd, Images 2nd-to-last, Dossier last) — Utility Actions */}
+      {/* Top Bar — Brand — Desktop Nav Links — Utility Actions */}
       {!compactChameleon && (
         <header
           data-tauri-drag-region
-          className="h-14 shrink-0 border-b border-white/[0.07] fazer-rail px-5 flex items-center justify-between gap-5"
+          className="h-13 lg:h-14 pt-safe shrink-0 border-b border-white/[0.07] fazer-rail px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-5"
         >
-        {/* Zone 1: Brand Name — Click to close FAZER cleanly */}
-        <button
-          type="button"
-          onClick={handleCloseFazer}
-          className="group flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-[#E08E45] transition-colors cursor-pointer"
-          title={`Click ${socialSettings.brandName} to close`}
-        >
-          <BrandEmblem className="w-8 h-5 shrink-0" />
-          <span className="flex items-baseline gap-1.5">
-            <span>{socialSettings.brandName}</span>
-            <span className="text-[11px] font-mono font-normal text-[#6B7280] group-hover:text-[#E08E45]/80">
-              v0.8
+        {/* Zone 1: Mobile Queue Drawer Trigger + Brand Name (Click name to close FAZER) */}
+        <div className="flex items-center gap-2 shrink-0 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileDrawerOpen(true)}
+            className="lg:hidden inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#D1D5DB] hover:text-white active:scale-95 transition-transform"
+            aria-label="Open Queue & Sources"
+            title="Open Queue & Connected Sources"
+          >
+            <ListMusic className="w-4 h-4 text-[#E08E45]" />
+          </button>
+          <button
+            type="button"
+            onClick={handleCloseFazer}
+            className="group flex items-center gap-2 text-base sm:text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-[#E08E45] transition-colors cursor-pointer min-h-[40px]"
+            title={`Click ${socialSettings.brandName} to close`}
+          >
+            <BrandEmblem className="w-7 h-4 sm:w-8 sm:h-5 shrink-0" />
+            <span className="flex items-baseline gap-1.5">
+              <span>{socialSettings.brandName}</span>
+              <span className="hidden sm:inline text-[11px] font-mono font-normal text-[#6B7280] group-hover:text-[#E08E45]/80">
+                v0.8
+              </span>
             </span>
-          </span>
-        </button>
+          </button>
+        </div>
 
-        {/* Zone 2: Focused Single-Line Navigation Links — Exact Order: Library, Visualizer & EQ, Sources (3rd), Jams, Images (2nd to last), Dossier (last) */}
-        <nav className="flex items-center gap-6 text-sm font-medium overflow-x-auto">
+        {/* Zone 2: Desktop Single-Line Navigation Links (Phones use Bottom Thumb Tab Bar) */}
+        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium overflow-x-auto">
           {(
             [
               ['library', 'Library'],
@@ -3274,11 +3291,11 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Sign In / Account + Live Alerts Bell + Chameleon Toggle + Settings + Download Repo / Add Music */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setAuthModalOpen(true)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               user
                 ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/20'
                 : 'bg-[#171A21] border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45]/15'
@@ -3286,21 +3303,24 @@ export default function App() {
             title={
               user
                 ? `Signed in as @${myFazeHandle || 'Online'} — manage account`
-                : 'Sign in with Google or choose an instant @FAZE profile'
+                : 'Sign in with Email/Google or choose an instant @FAZE profile'
             }
           >
             {user ? (
               <>
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                 <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono text-[11px] max-w-[110px] truncate">
+                <span className="font-mono text-[11px] max-w-[78px] sm:max-w-[110px] truncate">
                   @{myFazeHandle || 'Online'}
                 </span>
               </>
             ) : (
               <>
                 <LogIn className="w-3.5 h-3.5 shrink-0" />
-                <span>{activeAccount ? `@${activeAccount.fazeHandle} · Sign In` : 'Sign In'}</span>
+                <span className="hidden sm:inline">
+                  {activeAccount ? `@${activeAccount.fazeHandle} · Sign In` : 'Sign In'}
+                </span>
+                <span className="sm:hidden">Sign In</span>
               </>
             )}
           </button>
@@ -3318,7 +3338,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setNotificationsOpen(true)}
-                className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                className={`relative inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
                   totalAlerts > 0
                     ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                     : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
@@ -3351,7 +3371,7 @@ export default function App() {
             onClick={() =>
               handleUpdateSocialSettings({ chameleonEnabled: !socialSettings.chameleonEnabled })
             }
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               socialSettings.chameleonEnabled
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                 : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
@@ -3365,7 +3385,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
             title="Studio, Social & Safety Settings"
             aria-label="Settings"
           >
@@ -3376,7 +3396,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void downloadCloudPlayRepoZip()}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Download Repo</span>
@@ -3385,7 +3405,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void handlePickFiles()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
             >
               <FilePlus className="w-3.5 h-3.5" />
               <span>Import Media</span>
@@ -3395,11 +3415,41 @@ export default function App() {
       </header>
       )}
 
-      {/* Main Workspace: Sidebar + Content Viewport */}
+      {/* Main Workspace: Sidebar (permanent on desktop, slide-over drawer on phones) + Content Viewport */}
       {!compactChameleon && (
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+        {/* Mobile Drawer Backdrop */}
+        {mobileDrawerOpen && (
+          <div
+            onClick={() => setMobileDrawerOpen(false)}
+            className="fixed inset-0 z-40 bg-black/70 backdrop-blur-[2px] lg:hidden"
+            aria-hidden="true"
+          />
+        )}
+
         {/* Left Navigation & Expanded Queue Sidebar */}
-        <aside className="w-80 xl:w-[340px] shrink-0 border-r border-white/[0.07] fazer-rail flex flex-col overflow-hidden px-4 py-4 gap-4">
+        <aside
+          className={`${
+            mobileDrawerOpen
+              ? 'fixed inset-y-0 left-0 z-50 w-[min(340px,88vw)] flex shadow-2xl pt-safe pb-safe'
+              : 'hidden'
+          } lg:static lg:z-auto lg:flex lg:w-80 xl:w-[340px] shrink-0 border-r border-white/[0.07] fazer-rail flex-col overflow-hidden px-4 py-4 gap-4`}
+        >
+          {/* Mobile Drawer Close Header */}
+          <div className="flex lg:hidden items-center justify-between pb-2 border-b border-white/[0.07] shrink-0">
+            <span className="text-sm font-display font-semibold text-[#F3F4F6]">
+              Queue &amp; Sources
+            </span>
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(false)}
+              className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.06]"
+              aria-label="Close Queue & Sources"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
           {/* Connected Sources */}
           <section className="space-y-2.5 shrink-0">
             <div className="flex items-center justify-between">
@@ -4458,9 +4508,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom Transport Deck */}
+      {/* Desktop Bottom Transport Deck (md and up) */}
       {!compactChameleon && (
-      <footer className="h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-6 flex items-center justify-between gap-6">
+      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-4 lg:px-6 items-center justify-between gap-4 lg:gap-6">
         {/* Left: Now Playing Track, Clickable Artist + Album/Source Origin & Quick Actions */}
         <div
           draggable={Boolean(currentTrack)}
@@ -4864,6 +4914,386 @@ export default function App() {
           </div>
         </div>
       </footer>
+      )}
+
+      {/* Mobile Compact Player Strip + Expandable Controls + 5-Tab Thumb Navigation Bar (< md / < lg) */}
+      {!compactChameleon && (
+        <div className="lg:hidden shrink-0 border-t border-white/[0.08] fazer-rail">
+          {/* Expandable Phone Scrubber & Track Actions Sheet */}
+          {mobilePlayerExpanded && (
+            <div className="md:hidden px-4 pt-3 pb-2.5 border-b border-white/[0.07] bg-[#0E1016] space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-9 text-right">
+                  {formatClock(
+                    scrubValue !== null && timePos.duration > 0
+                      ? (scrubValue / 1000) * timePos.duration
+                      : timePos.currentTime
+                  )}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1000}
+                  value={scrubValue ?? progressValue}
+                  disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value);
+                    scrubValueRef.current = nextVal;
+                    setScrubValue(nextVal);
+                  }}
+                  onPointerUp={() => {
+                    if (scrubValueRef.current !== null && timePos.duration > 0) {
+                      const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                      scrubValueRef.current = null;
+                      setScrubValue(null);
+                      player.seek(targetSec);
+                    }
+                  }}
+                  className="studio-slider flex-1"
+                  aria-label="Seek timeline"
+                />
+                <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-9">
+                  {currentTrack?.isLiveStream ? 'LIVE' : formatClock(timePos.duration)}
+                </span>
+              </div>
+
+              {currentTrack && (
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFavorite(currentTrack)}
+                      className={`min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center ${
+                        currentIsFav ? 'text-[#E08E45] bg-[#E08E45]/10' : 'text-[#9CA3AF] bg-[#151821]'
+                      }`}
+                      aria-label="Favorite track"
+                    >
+                      <Heart className={`w-4 h-4 ${currentIsFav ? 'fill-current' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSendTrackToFaze(currentTrack)}
+                      className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-[#9CA3AF] bg-[#151821]"
+                      aria-label="Send track to FAZE user"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickAddTrackToActiveMix(currentTrack)}
+                      className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-[#9CA3AF] bg-[#151821]"
+                      aria-label="Add to active mix"
+                    >
+                      <ListPlus className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setNoteEditorTarget({
+                          key: makeTrackNoteKey(currentTrack.id),
+                          targetType: 'track',
+                          targetId: currentTrack.id,
+                          title: currentTrack.title,
+                          subtitle: `${currentTrack.artist} · ${getTrackOriginLabel(currentTrack).primary}`,
+                          artistName: currentTrack.artist,
+                          albumName: currentTrack.album,
+                          sourceName: currentTrack.sourceName,
+                        })
+                      }
+                      className={`min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center ${
+                        notesMap[makeTrackNoteKey(currentTrack.id)]
+                          ? 'text-[#E08E45] bg-[#E08E45]/10'
+                          : 'text-[#9CA3AF] bg-[#151821]'
+                      }`}
+                      aria-label="Add note for track"
+                    >
+                      <StickyNote className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {!inActiveJam && (
+                      <button
+                        type="button"
+                        onClick={handleCycleRepeatMode}
+                        className={`min-h-[40px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 ${
+                          queueSnap.repeatMode !== 'off'
+                            ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
+                            : 'text-[#9CA3AF] bg-[#151821]'
+                        }`}
+                      >
+                        {queueSnap.repeatMode === 'one' ? (
+                          <Repeat1 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Repeat className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {queueSnap.repeatMode === 'one'
+                            ? 'Loop 1'
+                            : queueSnap.repeatMode === 'all'
+                              ? 'Loop All'
+                              : 'Loop Off'}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setMobileDrawerOpen(true)}
+                      className="min-h-[40px] px-2.5 rounded-lg text-xs font-medium text-[#D1D5DB] bg-[#151821] inline-flex items-center gap-1"
+                    >
+                      <ListMusic className="w-3.5 h-3.5 text-[#E08E45]" />
+                      <span>Queue</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Compact Phone Mini-Player Bar (< md) */}
+          <div className="md:hidden relative">
+            {/* Slim Playback Progress Accent Line */}
+            <div className="h-[2px] w-full bg-white/[0.06] overflow-hidden">
+              <div
+                className="h-full bg-[#E08E45] transition-[width] duration-200"
+                style={{ width: `${Math.min(100, (progressValue / 1000) * 100)}%` }}
+              />
+            </div>
+            <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setMobilePlayerExpanded((v) => !v)}
+                className="flex items-center gap-2.5 min-w-0 flex-1 text-left min-h-[44px]"
+                aria-label="Toggle playback scrubber and track actions"
+              >
+                <div className="w-10 h-10 rounded-lg bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
+                  {currentTrack?.artworkUrl ? (
+                    <img
+                      src={currentTrack.artworkUrl}
+                      alt={currentTrack.album}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Disc3 className="w-4 h-4 text-[#4B5563]" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={`text-xs font-medium truncate ${
+                      showBlinkedMsg && currentTrackAttachedMessage
+                        ? 'text-[#E08E45]'
+                        : 'text-[#F3F4F6]'
+                    }`}
+                  >
+                    {currentTrack
+                      ? showBlinkedMsg && currentTrackAttachedMessage
+                        ? `“${currentTrackAttachedMessage}”`
+                        : currentTrack.title
+                      : 'Tap any track to play'}
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF] truncate">
+                    {currentTrack ? currentTrack.artist : 'FAZER Mobile Player'}
+                  </div>
+                </div>
+              </button>
+
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void player.prev()}
+                  className="min-h-[44px] min-w-[40px] flex items-center justify-center text-[#9CA3AF] active:text-white"
+                  aria-label="Previous track"
+                >
+                  <SkipBack className="w-4 h-4 fill-current" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (currentTrack) {
+                      void player.togglePlayPause();
+                    } else if (displayedTracks.length > 0) {
+                      void player.playTrack(displayedTracks[0]);
+                    }
+                  }}
+                  className="w-10 h-10 rounded-full bg-[#E08E45] text-[#0B0C0E] active:scale-95 flex items-center justify-center transition-transform"
+                  aria-label={effectivePlaying ? 'Pause' : 'Play'}
+                >
+                  {effectivePlaying ? (
+                    <Pause className="w-4 h-4 fill-current" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current ml-0.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void player.next()}
+                  className="min-h-[44px] min-w-[40px] flex items-center justify-center text-[#9CA3AF] active:text-white"
+                  aria-label="Next track"
+                >
+                  <SkipForward className="w-4 h-4 fill-current" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 5-Tab Thumb-Zone Bottom Navigation Bar (< lg) */}
+          <nav
+            aria-label="Mobile Navigation"
+            className="grid grid-cols-5 border-t border-white/[0.07] bg-[#0D0F14]/95 backdrop-blur-md pb-safe"
+          >
+            {(
+              [
+                ['library', 'Library', Library],
+                ['visualizer', 'Visuals', Sparkles],
+                ['jams', 'Jams', Radio],
+                ['sources', 'Sources', Headphones],
+              ] as const
+            ).map(([id, label, Icon]) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(id);
+                    setMobileMoreOpen(false);
+                  }}
+                  className={`min-h-[52px] flex flex-col items-center justify-center gap-0.5 transition-colors relative ${
+                    active ? 'text-[#E08E45]' : 'text-[#9CA3AF] active:text-white'
+                  }`}
+                >
+                  <span className="relative">
+                    <Icon className="w-5 h-5" />
+                    {id === 'jams' && activeJam && (
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 absolute -top-0.5 -right-1" />
+                    )}
+                  </span>
+                  <span className="text-[10px] font-medium tracking-tight">{label}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setMobileMoreOpen((v) => !v)}
+              className={`min-h-[52px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                mobileMoreOpen || activeTab === 'images' || activeTab === 'dossier'
+                  ? 'text-[#E08E45]'
+                  : 'text-[#9CA3AF] active:text-white'
+              }`}
+              aria-label="More views and actions"
+            >
+              <MoreHorizontal className="w-5 h-5" />
+              <span className="text-[10px] font-medium tracking-tight">More</span>
+            </button>
+          </nav>
+        </div>
+      )}
+
+      {/* Mobile "More" Bottom Sheet (Images, Dossier, Queue, Import Media, Desktop Download) */}
+      {mobileMoreOpen && (
+        <div
+          onClick={() => setMobileMoreOpen(false)}
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-end lg:hidden"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-3xl bg-[#12151C] border-t border-white/15 px-4 pt-3 pb-6 pb-safe space-y-3 shadow-2xl"
+          >
+            <div className="w-10 h-1 rounded-full bg-white/20 mx-auto" />
+            <div className="flex items-center justify-between px-1">
+              <span className="text-sm font-display font-semibold text-[#F3F4F6]">
+                More in {socialSettings.brandName}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#9CA3AF] hover:text-white"
+                aria-label="Close menu"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('images');
+                  setMobileMoreOpen(false);
+                }}
+                className={`min-h-[48px] px-3.5 rounded-xl border flex items-center gap-2.5 font-medium ${
+                  activeTab === 'images'
+                    ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#E08E45]'
+                    : 'bg-[#171B24] border-white/[0.08] text-[#E5E7EB]'
+                }`}
+              >
+                <ImageIcon className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Images Gallery</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('dossier');
+                  setMobileMoreOpen(false);
+                }}
+                className={`min-h-[48px] px-3.5 rounded-xl border flex items-center gap-2.5 font-medium ${
+                  activeTab === 'dossier'
+                    ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#E08E45]'
+                    : 'bg-[#171B24] border-white/[0.08] text-[#E5E7EB]'
+                }`}
+              >
+                <FileText className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Dossier &amp; Roadmap</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setMobileDrawerOpen(true);
+                }}
+                className="min-h-[48px] px-3.5 rounded-xl bg-[#171B24] border border-white/[0.08] text-[#E5E7EB] flex items-center gap-2.5 font-medium"
+              >
+                <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Queue &amp; Play Mode</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  void handlePickFiles();
+                }}
+                className="min-h-[48px] px-3.5 rounded-xl bg-[#171B24] border border-white/[0.08] text-[#E5E7EB] flex items-center gap-2.5 font-medium"
+              >
+                <FilePlus className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Import Media</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setSettingsOpen(true);
+                }}
+                className="min-h-[48px] px-3.5 rounded-xl bg-[#171B24] border border-white/[0.08] text-[#E5E7EB] flex items-center gap-2.5 font-medium"
+              >
+                <Settings className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Studio Settings</span>
+              </button>
+              {!IS_TAURI_DESKTOP && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    void downloadCloudPlayRepoZip();
+                  }}
+                  className="min-h-[48px] px-3.5 rounded-xl bg-[#E08E45] text-[#0B0C0E] flex items-center gap-2.5 font-semibold"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>Win/Mac Repo</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Floating "Add to…" Context Menu */}

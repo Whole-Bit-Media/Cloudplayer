@@ -23,7 +23,10 @@
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
     font-family: var(--font-body);
     background-color: var(--theme-canvas);
     color: #F3F4F6;
@@ -177,3 +180,38 @@ input[type='range'].eq-fader:hover::-webkit-slider-thumb {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.22);
 }
+
+/* Mobile safe-area utilities (iPhone notch/Dynamic Island + home bar, Android gesture bar) */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Larger touch-friendly slider thumbs on phones & tablets */
+@media (pointer: coarse) {
+  input[type='range'].studio-slider {
+    min-height: 32px;
+  }
+  input[type='range'].studio-slider::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
+    margin-top: -7px;
+  }
+  input[type='range'].studio-slider::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+  }
+}
+

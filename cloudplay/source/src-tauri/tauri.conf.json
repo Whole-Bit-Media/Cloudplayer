@@ -10,14 +10,15 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
         "title": "FAZER / CloudPlay v0.8.0",
         "width": 1380,
         "height": 860,
-        "minWidth": 1024,
-        "minHeight": 680,
+        "minWidth": 375,
+        "minHeight": 640,
         "resizable": true,
         "transparent": true,
         "dragDropEnabled": false,
@@ -34,10 +35,14 @@
     "category": "Music",
     "publisher": "Wholebitmedia Systems LLC",
     "copyright": "Copyright (c) 2026 Wholebitmedia Systems LLC / Terence Daniels. All rights reserved.",
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.png",
       "icons/icon.ico"
     ]
   }

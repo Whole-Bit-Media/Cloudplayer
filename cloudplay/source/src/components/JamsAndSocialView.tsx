@@ -230,8 +230,8 @@ export function JamsAndSocialView({
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#0B0C0E]">
       {/* Top Social Bar */}
-      <div className="px-7 py-3.5 border-b border-white/[0.07] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-2 overflow-x-auto">
+      <div className="px-3 sm:px-7 py-2.5 sm:py-3.5 border-b border-white/[0.07] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto no-scrollbar max-w-full">
           {(
             [
               ['jams', 'Jams & Krates'],
@@ -245,7 +245,7 @@ export function JamsAndSocialView({
               key={id}
               type="button"
               onClick={() => setSubtab(id)}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 subtab === id
                   ? 'bg-[#1D212B] text-[#F3F4F6] border border-white/10'
                   : 'text-[#9CA3AF] hover:text-[#F3F4F6] border border-transparent'
@@ -256,7 +256,7 @@ export function JamsAndSocialView({
           ))}
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {user && myProfile && (
             <div className="flex items-center gap-1.5 bg-[#14171F] border border-white/[0.08] rounded-md px-2.5 py-1">
               <span
@@ -648,7 +648,7 @@ export function JamsAndSocialView({
           onNotify={onNotify}
         />
       ) : (
-      <div className="flex-1 min-h-0 overflow-y-auto px-7 py-6">
+      <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-7 py-4 sm:py-6">
         <div className="max-w-6xl mx-auto space-y-6">
           {/* ─── TAB 2: SOLO (DAYS YOU OPENED FAZE + WHAT WAS PLAYED) ─── */}
           {subtab === 'solo' && (
