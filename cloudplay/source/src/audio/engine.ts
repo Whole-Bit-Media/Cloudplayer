@@ -49,6 +49,14 @@ export class WebAudioEngine implements IAudioEngine {
   private suppressCrossfade = false;
   private eqGains: number[] = EQ_FREQUENCIES.map(() => 0);
   private loading = false;
+  private deckVideoMuted = false;
+
+  // Dedicated standalone video element so a playing video can keep playing muted
+  // visually while a music track takes over the dual-deck Web Audio engine.
+  private bgVideoEl: HTMLVideoElement;
+  private bgVideoUrl: string | null = null;
+  private bgVideoRevokeOnCleanup = false;
+  private bgVideoMuted = true;
 
   private listeners: {
     [K in keyof AudioEngineEventMap]: Set<AudioEngineListener<K>>;
@@ -62,8 +70,23 @@ export class WebAudioEngine implements IAudioEngine {
 
   constructor() {
     this.decks = [this.createDeck('A'), this.createDeck('B')];
+    this.bgVideoEl = this.createBackgroundVideoElement();
     this.attachDeckListeners(0);
     this.attachDeckListeners(1);
+  }
+
+  private createBackgroundVideoElement(): HTMLVideoElement {
+    const el = document.createElement('video');
+    el.preload = 'auto';
+    el.playsInline = true;
+    el.muted = true;
+    el.setAttribute('playsinline', '');
+    el.addEventListener('play', () => this.emitState());
+    el.addEventListener('pause', () => this.emitState());
+    el.addEventListener('ended', () => this.emitState());
+    el.addEventListener('loadedmetadata', () => this.emitState());
+    el.addEventListener('volumechange', () => this.emitState());
+    return el;
   }
 
   private createDeck(id: 'A' | 'B'): Deck {
@@ -85,6 +108,14 @@ export class WebAudioEngine implements IAudioEngine {
 
   getActiveVideoElement(): HTMLVideoElement {
     return this.decks[this.activeIdx].el;
+  }
+
+  getBackgroundVideoElement(): HTMLVideoElement {
+    return this.bgVideoEl;
+  }
+
+  hasLoadedMedia(): boolean {
+    return Boolean(this.decks[this.activeIdx].url);
   }
 
   private ensureAudioGraph(): void {
@@ -220,6 +251,127 @@ export class WebAudioEngine implements IAudioEngine {
     deck.expectVideo = false;
   }
 
+  private isDeckVideo(deck: Deck): boolean {
+    return Boolean(deck.url) && (deck.expectVideo || (deck.el.videoWidth > 0 && deck.el.videoHeight > 0));
+  }
+
+  private promoteDeckToMutedBackground(deck: Deck): void {
+    if (!deck.url) return;
+    const url = deck.url;
+    const revoke = deck.revokeOnCleanup;
+    const resumeTime = Number.isFinite(deck.el.currentTime) ? deck.el.currentTime : 0;
+    const wasPlaying = !deck.el.paused && !deck.el.ended;
+    const rate = deck.el.playbackRate || 1;
+
+    // Transfer URL ownership so cleanupDeck(prevDeck) does not revoke a live blob URL
+    deck.revokeOnCleanup = false;
+    this.cleanupBackgroundVideoInternal();
+
+    this.bgVideoUrl = url;
+    this.bgVideoRevokeOnCleanup = revoke;
+    this.bgVideoMuted = true;
+
+    const bg = this.bgVideoEl;
+    bg.muted = true;
+    bg.volume = this.muted ? 0 : this.volume;
+    bg.playbackRate = rate;
+    if (/^https?:\/\//i.test(url)) {
+      bg.crossOrigin = 'anonymous';
+    } else {
+      bg.removeAttribute('crossorigin');
+    }
+    bg.src = url;
+
+    const startFromOffset = () => {
+      try {
+        if (resumeTime > 0.05 && Number.isFinite(bg.duration) && resumeTime < bg.duration - 0.1) {
+          bg.currentTime = resumeTime;
+        }
+      } catch {
+        // Ignore seek errors on unseekable streams
+      }
+      bg.muted = this.bgVideoMuted;
+      if (wasPlaying) {
+        void bg.play().catch(() => {
+          // Ignore autoplay restriction if any
+        });
+      }
+      this.emitState();
+    };
+
+    if (bg.readyState >= 1) {
+      startFromOffset();
+    } else {
+      bg.addEventListener('loadedmetadata', startFromOffset, { once: true });
+      bg.load();
+    }
+  }
+
+  private cleanupBackgroundVideoInternal(): void {
+    this.bgVideoEl.pause();
+    this.bgVideoEl.removeAttribute('src');
+    this.bgVideoEl.load();
+    if (this.bgVideoUrl && this.bgVideoRevokeOnCleanup && this.bgVideoUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(this.bgVideoUrl);
+    }
+    this.bgVideoUrl = null;
+    this.bgVideoRevokeOnCleanup = false;
+    this.bgVideoMuted = true;
+  }
+
+  stopBackgroundVideo(): void {
+    if (!this.bgVideoUrl) return;
+    this.cleanupBackgroundVideoInternal();
+    this.emitState();
+  }
+
+  async toggleBackgroundVideoPlayPause(): Promise<void> {
+    if (!this.bgVideoUrl) return;
+    if (this.bgVideoEl.paused) {
+      if (this.bgVideoEl.ended) {
+        try {
+          this.bgVideoEl.currentTime = 0;
+        } catch {
+          // Ignore
+        }
+      }
+      await this.bgVideoEl.play();
+    } else {
+      this.bgVideoEl.pause();
+    }
+    this.emitState();
+  }
+
+  setVideoMuted(muted: boolean): void {
+    if (this.bgVideoUrl) {
+      this.bgVideoMuted = muted;
+      this.bgVideoEl.muted = muted;
+      this.bgVideoEl.volume = this.muted ? 0 : this.volume;
+      this.emitState();
+      return;
+    }
+
+    const deck = this.decks[this.activeIdx];
+    if (!this.isDeckVideo(deck)) return;
+    this.deckVideoMuted = muted;
+    deck.el.muted = muted;
+    if (deck.gain && this.ctx) {
+      deck.gain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.02);
+    }
+    this.emitState();
+  }
+
+  toggleVideoMute(): void {
+    if (this.bgVideoUrl) {
+      this.setVideoMuted(!this.bgVideoMuted);
+      return;
+    }
+    const deck = this.decks[this.activeIdx];
+    if (this.isDeckVideo(deck)) {
+      this.setVideoMuted(!this.deckVideoMuted);
+    }
+  }
+
   async play(
     url: string,
     options: {
@@ -233,11 +385,28 @@ export class WebAudioEngine implements IAudioEngine {
     this.ensureAudioGraph();
     const myGen = ++this.playGeneration;
     this.loading = true;
-    this.emitState();
 
     const prevIdx = this.activeIdx;
     const prevDeck = this.decks[prevIdx];
+    const prevWasVideo = this.isDeckVideo(prevDeck);
+    let promotedVideoToBg = false;
+
+    if (options.expectVideo) {
+      // Starting a new video replaces any muted background video
+      if (this.bgVideoUrl) {
+        this.cleanupBackgroundVideoInternal();
+      }
+    } else if (prevWasVideo && prevDeck.url) {
+      // A music track was selected while a video is active: keep the video playing visually with mute triggered!
+      this.promoteDeckToMutedBackground(prevDeck);
+      promotedVideoToBg = true;
+    }
+
+    this.deckVideoMuted = false;
+    this.emitState();
+
     const shouldFade =
+      !promotedVideoToBg &&
       Boolean(options.crossfade ?? this.crossfadeEnabled) &&
       !prevDeck.el.paused &&
       Boolean(prevDeck.url);
@@ -261,6 +430,7 @@ export class WebAudioEngine implements IAudioEngine {
     nextDeck.revokeOnCleanup = Boolean(options.revokeOnCleanup);
     nextDeck.isLiveStream = Boolean(options.isLiveStream);
     nextDeck.expectVideo = Boolean(options.expectVideo);
+    nextDeck.el.muted = false;
     if (/^https?:\/\//i.test(url)) {
       nextDeck.el.crossOrigin = 'anonymous';
     } else {
@@ -432,7 +602,8 @@ export class WebAudioEngine implements IAudioEngine {
     if (!deck.url) return;
     if (deck.gain && this.ctx) {
       deck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
-      deck.gain.gain.setValueAtTime(1, this.ctx.currentTime);
+      const gainTarget = this.isDeckVideo(deck) && this.deckVideoMuted ? 0 : 1;
+      deck.gain.gain.setValueAtTime(gainTarget, this.ctx.currentTime);
     }
     await deck.el.play();
     this.emitState();
@@ -458,7 +629,8 @@ export class WebAudioEngine implements IAudioEngine {
     }
     if (deck.gain && this.ctx) {
       deck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
-      deck.gain.gain.setValueAtTime(1, this.ctx.currentTime);
+      const gainTarget = this.isDeckVideo(deck) && this.deckVideoMuted ? 0 : 1;
+      deck.gain.gain.setValueAtTime(gainTarget, this.ctx.currentTime);
     }
     if (otherDeck.gain && this.ctx) {
       otherDeck.gain.gain.cancelScheduledValues(this.ctx.currentTime);
@@ -607,6 +779,7 @@ export class WebAudioEngine implements IAudioEngine {
         0.02
       );
     }
+    this.bgVideoEl.volume = this.muted ? 0 : this.volume;
     this.emitState();
   }
 
@@ -619,6 +792,7 @@ export class WebAudioEngine implements IAudioEngine {
         0.02
       );
     }
+    this.bgVideoEl.volume = this.muted ? 0 : this.volume;
     this.emitState();
   }
 
@@ -660,6 +834,7 @@ export class WebAudioEngine implements IAudioEngine {
   getSnapshot(): AudioStateSnapshot {
     const deck = this.decks[this.activeIdx];
     const hasVideoFrames = deck.el.videoWidth > 0 && deck.el.videoHeight > 0;
+    const bgVideoActive = Boolean(this.bgVideoUrl);
     return {
       playing: Boolean(deck.url) && !deck.el.paused,
       loading: this.loading,
@@ -673,6 +848,10 @@ export class WebAudioEngine implements IAudioEngine {
       activeDeck: deck.id,
       eqGains: [...this.eqGains],
       hasVideo: Boolean(deck.url) && (hasVideoFrames || deck.expectVideo),
+      videoMuted: bgVideoActive ? this.bgVideoMuted : this.deckVideoMuted,
+      bgVideoActive,
+      bgVideoPlaying: bgVideoActive && !this.bgVideoEl.paused && !this.bgVideoEl.ended,
+      bgVideoMuted: this.bgVideoMuted,
     };
   }
 
@@ -726,6 +905,7 @@ export class WebAudioEngine implements IAudioEngine {
 
   dispose(): void {
     this.stop();
+    this.cleanupBackgroundVideoInternal();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

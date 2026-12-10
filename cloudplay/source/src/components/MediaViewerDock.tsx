@@ -11,6 +11,8 @@ import {
   Repeat,
   Repeat1,
   Send,
+  Volume2,
+  VolumeX,
   X,
   ZoomIn,
   ZoomOut,
@@ -41,6 +43,7 @@ interface MediaViewerDockProps {
   inActiveJam?: boolean;
   onCycleRepeatMode?: () => void;
   onSetLoopCount?: (count: number) => void;
+  onVideoDisplayChange?: (state: { active: boolean; fullSize: boolean }) => void;
 }
 
 /**
@@ -70,6 +73,7 @@ export function MediaViewerDock({
   inActiveJam = false,
   onCycleRepeatMode,
   onSetLoopCount,
+  onVideoDisplayChange,
 }: MediaViewerDockProps) {
   const videoHostRef = useRef<HTMLDivElement | null>(null);
   const slideshowLoopsRef = useRef(0);
@@ -79,6 +83,7 @@ export function MediaViewerDock({
   const [slideshow, setSlideshow] = useState(false);
   const [preferMode, setPreferMode] = useState<'video' | 'image'>('video');
 
+  const isBgVideo = audioSnap.bgVideoActive;
   const currentIsDirectVideo = Boolean(
     currentVideoTrack &&
       !youtubeActive &&
@@ -88,8 +93,11 @@ export function MediaViewerDock({
         ))
   );
   const videoVisible =
-    (audioSnap.hasVideo || (audioSnap.loading && currentIsDirectVideo)) && !youtubeActive;
+    isBgVideo ||
+    ((audioSnap.hasVideo || (audioSnap.loading && currentIsDirectVideo)) && !youtubeActive);
   const imageVisible = Boolean(activeImage);
+  const videoIsPlaying = isBgVideo ? audioSnap.bgVideoPlaying : audioSnap.playing;
+  const videoIsMuted = isBgVideo ? audioSnap.bgVideoMuted : audioSnap.videoMuted || audioSnap.muted;
 
   // Switch active viewer mode automatically when a new image opens or video starts
   const prevImageIdRef = useRef<string | null>(null);
@@ -111,25 +119,27 @@ export function MediaViewerDock({
     prevVideoIdRef.current = videoVisible ? (currentVideoTrack?.id ?? null) : null;
   }, [videoVisible, currentVideoTrack]);
 
-  // Detect natural video ending to return to Visualizer (ignore brief loading gap between looped videos)
+  // Detect natural video ending to return to Visualizer (ignore brief loading gap or background muted mode)
   const wasVideoActiveRef = useRef(false);
+  const wasBgVideoRef = useRef(false);
   const manualStopRef = useRef(false);
   useEffect(() => {
     if (wasVideoActiveRef.current && !videoVisible && !audioSnap.loading) {
       setSizeMode('compact');
-      if (!manualStopRef.current && !imageVisible) {
+      if (!manualStopRef.current && !wasBgVideoRef.current && !imageVisible) {
         onVideoEnded?.();
       }
       manualStopRef.current = false;
     }
     wasVideoActiveRef.current = videoVisible;
-  }, [videoVisible, audioSnap.loading, imageVisible, onVideoEnded]);
+    wasBgVideoRef.current = isBgVideo;
+  }, [videoVisible, isBgVideo, audioSnap.loading, imageVisible, onVideoEnded]);
 
   const showingImage = imageVisible && (preferMode === 'image' || !videoVisible);
   const showingVideo = videoVisible && !showingImage;
   const visible = showingVideo || showingImage;
 
-  // Mount WebAudioEngine's active HTMLVideoElement into the dock viewport cleanly
+  // Mount WebAudioEngine's active or background HTMLVideoElement into the dock viewport cleanly
   useEffect(() => {
     const host = videoHostRef.current;
     if (!host) return;
@@ -137,7 +147,7 @@ export function MediaViewerDock({
       while (host.firstChild) host.removeChild(host.firstChild);
       return;
     }
-    const videoEl = engine.getActiveVideoElement();
+    const videoEl = isBgVideo ? engine.getBackgroundVideoElement() : engine.getActiveVideoElement();
     videoEl.className = 'w-full h-full object-contain bg-black block';
     videoEl.controls = false;
     if (videoEl.parentElement !== host) {
@@ -149,7 +159,7 @@ export function MediaViewerDock({
         host.removeChild(videoEl);
       }
     };
-  }, [engine, showingVideo, audioSnap.activeDeck, currentVideoTrack?.id]);
+  }, [engine, showingVideo, isBgVideo, audioSnap.activeDeck, currentVideoTrack?.id]);
 
   // Slideshow auto-advance for Images Viewer (respects Loop Off / All / One + Loop Times 0=∞)
   useEffect(() => {
@@ -201,6 +211,13 @@ export function MediaViewerDock({
   const isFull = sizeMode === 'full' && !minimized;
   const activeItem = showingImage ? activeImage : currentVideoTrack;
 
+  useEffect(() => {
+    onVideoDisplayChange?.({
+      active: showingVideo && !minimized,
+      fullSize: showingVideo && isFull,
+    });
+  }, [showingVideo, minimized, isFull, onVideoDisplayChange]);
+
   const cycleSize = () => {
     setMinimized(false);
     setSizeMode((prev) =>
@@ -214,10 +231,10 @@ export function MediaViewerDock({
     <div
       className={`fixed z-30 transition-all duration-200 ${
         isFull
-          ? 'inset-x-6 top-16 bottom-24'
+          ? 'inset-x-3 md:inset-x-6 top-16 bottom-32 md:bottom-24'
           : sizeMode === 'expanded'
-            ? 'bottom-24 right-6 w-[560px]'
-            : 'bottom-24 right-6 w-[360px]'
+            ? 'bottom-32 md:bottom-24 right-3 md:right-6 w-[min(560px,calc(100vw-24px))]'
+            : 'bottom-32 md:bottom-24 right-3 md:right-6 w-[min(360px,calc(100vw-24px))]'
       }`}
     >
       <div
@@ -270,6 +287,34 @@ export function MediaViewerDock({
             {showingVideo && (
               <button
                 type="button"
+                onClick={() => engine.toggleVideoMute()}
+                className={`px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                  videoIsMuted
+                    ? 'bg-[#E08E45]/20 border border-[#E08E45]/60 text-[#E08E45] font-semibold'
+                    : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] border border-transparent'
+                }`}
+                title={
+                  videoIsMuted
+                    ? 'Video speaker muted — click to unmute video audio'
+                    : 'Mute video speaker'
+                }
+                aria-label={videoIsMuted ? 'Unmute video' : 'Mute video'}
+                aria-pressed={videoIsMuted}
+              >
+                {videoIsMuted ? (
+                  <>
+                    <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                    <span>Muted</span>
+                  </>
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+            )}
+
+            {showingVideo && (
+              <button
+                type="button"
                 onClick={() => {
                   setMinimized((v) => !v);
                   if (!minimized) setSizeMode('compact');
@@ -314,6 +359,10 @@ export function MediaViewerDock({
                 if (showingImage) {
                   setSlideshow(false);
                   onCloseImage();
+                } else if (isBgVideo) {
+                  manualStopRef.current = true;
+                  setSizeMode('compact');
+                  engine.stopBackgroundVideo();
                 } else {
                   manualStopRef.current = true;
                   setSizeMode('compact');
@@ -321,7 +370,13 @@ export function MediaViewerDock({
                 }
               }}
               className="p-1 rounded text-[#9CA3AF] hover:text-red-400 hover:bg-white/[0.06]"
-              title={showingImage ? 'Close Image Viewer' : 'Stop Video Playback'}
+              title={
+                showingImage
+                  ? 'Close Image Viewer'
+                  : isBgVideo
+                    ? 'Close Video (Music Continues)'
+                    : 'Stop Video Playback'
+              }
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -474,10 +529,14 @@ export function MediaViewerDock({
           ) : (
             <>
               <div className="truncate">
-                {currentVideoTrack?.artist || 'Local Video'} · {currentVideoTrack?.format || 'VIDEO'} · EQ &amp; Visualizer Live
+                {isBgVideo
+                  ? videoIsMuted
+                    ? 'Video muted · Music playing'
+                    : 'Video playing alongside music'
+                  : `${currentVideoTrack?.artist || 'Local Video'} · ${currentVideoTrack?.format || 'VIDEO'} · EQ & Visualizer Live`}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                {!inActiveJam && onCycleRepeatMode && (
+                {!isBgVideo && !inActiveJam && onCycleRepeatMode && (
                   <div className="inline-flex items-center gap-1">
                     <button
                       type="button"
@@ -523,11 +582,15 @@ export function MediaViewerDock({
                 )}
                 <button
                   type="button"
-                  onClick={() => void engine.togglePlayPause()}
+                  onClick={() =>
+                    isBgVideo
+                      ? void engine.toggleBackgroundVideoPlayPause()
+                      : void engine.togglePlayPause()
+                  }
                   className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1"
                 >
-                  {audioSnap.playing ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                  <span>{audioSnap.playing ? 'Pause' : 'Play'}</span>
+                  {videoIsPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  <span>{videoIsPlaying ? 'Pause' : 'Play'}</span>
                 </button>
               </div>
             </>

@@ -264,3 +264,72 @@ export async function parseWhisprRequest(transcript: string): Promise<WhisprPars
     vibeNote: 'Whispr open-mic request',
   };
 }
+
+export type StreamXxxProtectionLevel = 'strict' | 'standard' | 'relaxed';
+export type XxxVisualRating = 'safe' | 'suggestive' | 'adult' | 'explicit_xxx' | 'graphic';
+
+export interface FrameXxxScanResult {
+  rating: XxxVisualRating;
+  confidence: number;
+  flagged: boolean;
+  recommendedAction: 'clear' | 'blur_safeguard' | 'block';
+  reason: string;
+  protectionLevel: StreamXxxProtectionLevel;
+}
+
+/**
+ * Sends a compact captured frame from a live Window Stream to the server-side Gemini
+ * XXX / NSFW visual protection model and returns the structured classification verdict.
+ */
+export async function scanStreamFrameForXxx(params: {
+  imageBase64: string;
+  mimeType?: 'image/jpeg' | 'image/png' | 'image/webp';
+  protectionLevel: StreamXxxProtectionLevel;
+  windowTitle?: string;
+}): Promise<FrameXxxScanResult> {
+  const res = await fetch('/api/safety/moderate-frame', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      imageBase64: params.imageBase64,
+      mimeType: params.mimeType ?? 'image/jpeg',
+      protectionLevel: params.protectionLevel,
+      windowTitle: params.windowTitle ?? '',
+    }),
+  });
+
+  const payload = (await res.json().catch(() => ({}))) as Partial<FrameXxxScanResult> & {
+    error?: string;
+  };
+
+  if (!res.ok) {
+    throw new Error(payload.error || `XXX protection scan failed (${res.status})`);
+  }
+
+  const validRatings: XxxVisualRating[] = ['safe', 'suggestive', 'adult', 'explicit_xxx', 'graphic'];
+  const rating: XxxVisualRating =
+    payload.rating && validRatings.includes(payload.rating) ? payload.rating : 'safe';
+  const confidence =
+    typeof payload.confidence === 'number' && Number.isFinite(payload.confidence)
+      ? Math.max(0, Math.min(100, Math.round(payload.confidence)))
+      : 85;
+  const flagged = Boolean(payload.flagged);
+  const recommendedAction =
+    payload.recommendedAction === 'block' ||
+    payload.recommendedAction === 'blur_safeguard' ||
+    payload.recommendedAction === 'clear'
+      ? payload.recommendedAction
+      : flagged
+        ? 'blur_safeguard'
+        : 'clear';
+
+  return {
+    rating,
+    confidence,
+    flagged,
+    recommendedAction,
+    reason: payload.reason || (flagged ? 'Adult / XXX visual content detected' : 'Frame clear'),
+    protectionLevel: params.protectionLevel,
+  };
+}
+

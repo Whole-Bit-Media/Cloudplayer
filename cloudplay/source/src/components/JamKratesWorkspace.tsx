@@ -16,6 +16,7 @@ import {
   Lock,
   MapPin,
   MessageSquare,
+  Monitor,
   Music2,
   Pencil,
   Play,
@@ -157,6 +158,9 @@ interface JamKratesWorkspaceProps {
   onAuditionTrack: (track: Track) => void;
   onOpenProxyRoom: (profile?: PublicProfileDoc) => void;
   onOpenSettings: () => void;
+  onOpenWindowStream?: () => void;
+  windowStreamActive?: boolean;
+  windowStreamRecording?: boolean;
   onNotify: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
@@ -275,6 +279,9 @@ export function JamKratesWorkspace({
   onAuditionTrack,
   onOpenProxyRoom,
   onOpenSettings,
+  onOpenWindowStream,
+  windowStreamActive,
+  windowStreamRecording,
   onNotify,
 }: JamKratesWorkspaceProps) {
   // Krate drilldown navigation: null = Krates list, string = drilled-in Krate playlist ID
@@ -949,7 +956,7 @@ export function JamKratesWorkspace({
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handlePlayAllJamQueue}
@@ -966,6 +973,25 @@ export function JamKratesWorkspace({
               <Plus className="w-3.5 h-3.5 text-[#E08E45]" />
               <span>{showCreateJam ? 'Close' : 'Host Cloud Jam'}</span>
             </button>
+            {onOpenWindowStream && (
+              <button
+                type="button"
+                onClick={onOpenWindowStream}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                  windowStreamActive
+                    ? 'bg-[#38BDF8]/15 border-[#38BDF8]/60 text-[#38BDF8] hover:bg-[#38BDF8]/25'
+                    : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-white hover:border-[#38BDF8]/50'
+                }`}
+              >
+                <Monitor className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>Start Window Stream</span>
+                {windowStreamRecording ? (
+                  <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" title="Recording" />
+                ) : windowStreamActive ? (
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" title="Live" />
+                ) : null}
+              </button>
+            )}
           </div>
         </div>
 

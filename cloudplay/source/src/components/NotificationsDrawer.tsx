@@ -5,13 +5,16 @@ import {
   Check,
   CheckCircle2,
   Disc3,
+  EyeOff,
   Film,
   Image as ImageIcon,
   ListMusic,
+  Monitor,
   Music2,
   Play,
   Radio,
   Send,
+  ShieldCheck,
   Trash2,
   User,
   Wifi,
@@ -24,6 +27,11 @@ import {
   normalizeFazeHandle,
   PublicProfileDoc,
 } from '../social/types';
+import {
+  EyeballSafeguardMode,
+  STREAM_DETECTION_META,
+  WindowStreamInvite,
+} from './WindowStreamStudio';
 
 export interface ActiveTransferState {
   shareId: string;
@@ -53,6 +61,8 @@ interface NotificationsDrawerProps {
   onStartSenderStream: (share: FazeShareDoc) => void;
   onMarkAcknowledged: (share: FazeShareDoc) => void;
   onDeleteShare: (shareId: string) => void;
+  activeStreamInvite?: WindowStreamInvite | null;
+  onJoinWindowStream?: (safeguardMode: EyeballSafeguardMode) => void;
 }
 
 function ItemBadgeIcon({ type }: { type: FazeShareDoc['itemType'] }) {
@@ -92,6 +102,8 @@ export function NotificationsDrawer({
   onStartSenderStream,
   onMarkAcknowledged,
   onDeleteShare,
+  activeStreamInvite,
+  onJoinWindowStream,
 }: NotificationsDrawerProps) {
   const profileLookup = useMemo(() => {
     const byUid = new Map<string, PublicProfileDoc>();
@@ -233,6 +245,63 @@ export function NotificationsDrawer({
               >
                 Sign In to Go Online
               </button>
+            </div>
+          )}
+
+          {/* Live Window Stream Attendee Invite Card (Click to Join + Safeguard Eyeballs) */}
+          {activeStreamInvite && onJoinWindowStream && (
+            <div className="rounded-xl bg-[#101A26] border border-[#38BDF8]/45 p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#38BDF8]/15 border border-[#38BDF8]/40 flex items-center justify-center shrink-0">
+                    <Monitor className="w-4 h-4 text-[#38BDF8]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#F3F4F6] truncate">
+                      {activeStreamInvite.hostName} started a Window Stream
+                    </div>
+                    <div className="text-[11px] text-[#9CA3AF] truncate">
+                      {activeStreamInvite.windowTitle}
+                      {activeStreamInvite.jamTitle ? ` · ${activeStreamInvite.jamTitle}` : ''}
+                    </div>
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-400/35 shrink-0">
+                  <ShieldCheck className="w-3 h-3" />
+                  {STREAM_DETECTION_META[activeStreamInvite.detectionLevel].shortLabel}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
+                Click to join the live stream. XXX Protection Level:{' '}
+                <strong className="text-white">
+                  {STREAM_DETECTION_META[activeStreamInvite.detectionLevel].label}
+                </strong>{' '}
+                — you can safeguard your eyeballs before viewing.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onJoinWindowStream('blur');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Safeguard Eyeballs &amp; Join</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onJoinWindowStream('off');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-[#38BDF8] text-[#0B0C0E] hover:bg-[#7DD3FC]"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>Click to Join</span>
+                </button>
+              </div>
             </div>
           )}
 

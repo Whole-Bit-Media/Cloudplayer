@@ -16,6 +16,7 @@ import {
   ImagePlus,
   ListMusic,
   ListPlus,
+  Loader2,
   Lock,
   MoreHorizontal,
   Music2,
@@ -50,6 +51,7 @@ import {
   normalizeFazeHandle,
   PublicProfileDoc,
 } from '../social/types';
+import { normalizeSearchText, searchTracksSmart } from '../sources/search';
 import { Track } from '../sources/types';
 import {
   ArtistPhotoMap,
@@ -148,7 +150,12 @@ interface LibraryViewProps {
   onCreatePlaylistFromTracks?: (name: string, tracks: Track[]) => void;
   publicProfiles?: PublicProfileDoc[];
   myUid?: string | null;
+  isUserOnline?: boolean;
+  videoAdMode?: 'none' | 'playing' | 'full';
+  adPlaying?: boolean;
+  onSignInRequest?: () => void;
   onOpenProxyRoom?: (profile?: PublicProfileDoc) => void;
+  layoutMode?: 'classic' | 'split';
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -307,7 +314,12 @@ export function LibraryView({
   onCreatePlaylistFromTracks,
   publicProfiles = [],
   myUid = null,
+  isUserOnline = false,
+  videoAdMode = 'none',
+  adPlaying = false,
+  onSignInRequest,
   onOpenProxyRoom,
+  layoutMode = 'classic',
 }: LibraryViewProps) {
   const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
   const [selectedPlaylistTabId, setSelectedPlaylistTabId] = useState<string>(
@@ -572,11 +584,17 @@ export function LibraryView({
   }, [selectedArtistTracks]);
 
   // Compute tracks after applying the active library subtab & secondary filters
+  const trimmedSearch = searchQuery.trim();
+  const hasSearchQuery = trimmedSearch.length > 0;
+
   const filteredTracks = useMemo(() => {
     if (selectedArtist) {
       let list = selectedArtistTracks;
       if (selectedAlbum) {
         list = list.filter((t) => (t.album || 'Singles & Loose Tracks').trim() === selectedAlbum);
+      }
+      if (hasSearchQuery) {
+        list = searchTracksSmart(list, trimmedSearch, 500);
       }
       return list;
     }
@@ -615,13 +633,25 @@ export function LibraryView({
     }
 
     return list;
-  }, [tracks, selectedArtistTracks, subtab, selectedArtist, selectedAlbum, selectedGenre, dateSort]);
+  }, [tracks, selectedArtistTracks, subtab, selectedArtist, selectedAlbum, selectedGenre, dateSort, hasSearchQuery, trimmedSearch]);
 
   const notesList = useMemo(() => {
-    const all = Object.values(notesMap).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    if (noteFilter === 'all') return all;
-    return all.filter((n) => n.targetType === noteFilter);
-  }, [notesMap, noteFilter]);
+    let all = Object.values(notesMap).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (noteFilter !== 'all') {
+      all = all.filter((n) => n.targetType === noteFilter);
+    }
+    if (hasSearchQuery) {
+      const qNorm = normalizeSearchText(trimmedSearch);
+      const qTokens = qNorm.split(/\s+/).filter(Boolean);
+      all = all.filter((n) => {
+        const hay = normalizeSearchText(
+          `${n.title} ${n.subtitle} ${n.body} ${n.artistName ?? ''} ${n.albumName ?? ''} ${n.sourceName ?? ''}`
+        );
+        return qTokens.every((tok) => hay.includes(tok));
+      });
+    }
+    return all;
+  }, [notesMap, noteFilter, hasSearchQuery, trimmedSearch]);
 
   const visibleTracks = filteredTracks.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredTracks.length - visibleTracks.length);
@@ -1012,7 +1042,8 @@ export function LibraryView({
 
   const showArtistGrid = subtab === 'artists' && !selectedArtist && !activePlaylist;
   const showAlbumGrid = subtab === 'albums' && !selectedArtist && !activePlaylist;
-  const showPlaylistGrid = subtab === 'playlists' && !selectedArtist && !activePlaylist;
+  // When typing a search query on the Playlists subtab, show live matching tracks immediately instead of hiding them behind the playlist grid
+  const showPlaylistGrid = subtab === 'playlists' && !selectedArtist && !activePlaylist && !hasSearchQuery;
   const showImagesGrid = subtab === 'images' && !selectedArtist && !activePlaylist;
   const showNotesView = subtab === 'notes' && !selectedArtist && !activePlaylist;
 
@@ -1039,11 +1070,22 @@ export function LibraryView({
       });
   }, [publicProfiles, myUid]);
 
-  const showAdRail = forcedSubtab !== 'images';
+  const otherOnlineUsers = useMemo(
+    () => onlineRoster.filter((p) => p.uid !== myUid),
+    [onlineRoster, myUid]
+  );
+
+  // If you are online AND other users are online AND no ad is playing, online users occupy the Ad space.
+  // If there are no users or you are not online (or an ad is playing), the Ad area persists.
+  const showUsersInAdSpace = isUserOnline && otherOnlineUsers.length > 0 && !adPlaying;
+  // Right rail appears when no video is playing; shrinks to title area when video plays; disappears at full-size video.
+  const showRightRail = forcedSubtab !== 'images' && videoAdMode === 'none';
+  const showTitleAreaAd = forcedSubtab !== 'images' && videoAdMode === 'playing';
+
+  const isSplitLayout = layoutMode === 'split';
 
   return (
-    <div className="flex-1 min-h-0 flex overflow-hidden">
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+    <div className={`flex-1 min-h-0 flex overflow-hidden ${isSplitLayout ? 'lg:gap-2' : ''}`}>
       {/* Hidden input for uploading custom artist portrait photos */}
       <input
         ref={artistFileInputRef}
@@ -1053,9 +1095,132 @@ export function LibraryView({
         onChange={(e) => void handleArtistPhotoFileSelected(e)}
       />
 
-      {/* Contextual Workspace Toolbar */}
-      <div className="px-3 sm:px-7 py-2.5 sm:py-3.5 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0 bg-[#0D0F13]">
-        <div className="flex items-center gap-3 min-w-0">
+      {/* Panel 1: Smaller Area List (Desktop Split Viewtype Only) */}
+      {!forcedSubtab && isSplitLayout && (
+        <nav
+          aria-label="Library areas"
+          className="hidden lg:flex w-36 xl:w-44 shrink-0 rounded-xl border border-white/[0.08] bg-[#0D0F14] flex-col overflow-hidden"
+        >
+          <div className="px-3 py-2.5 border-b border-white/[0.07] flex items-center justify-between">
+            <span className="text-xs font-display font-semibold text-[#9CA3AF]">Areas</span>
+            <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
+              {tracks.length.toLocaleString()}
+            </span>
+          </div>
+
+          <div className="p-1.5 space-y-0.5 overflow-y-auto shrink-0">
+            {subtabs.map((tab) => {
+              const active = !activePlaylist && subtab === tab.id && !selectedArtist;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    if (activePlaylist) onBackToLibrary();
+                    setSubtab(tab.id);
+                    onClearArtistSelection();
+                    if (tab.id !== 'genre') setSelectedGenre(null);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-[#1D212B] text-[#F3F4F6] font-medium'
+                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.03]'
+                  }`}
+                >
+                  <span className="truncate">{tab.label}</span>
+                  {typeof tab.count === 'number' && (
+                    <span
+                      className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                        active ? 'text-[#E08E45]' : 'text-[#6B7280]'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quick Playlists Jump & Drop Area inside Smaller Area List */}
+          <div className="flex-1 min-h-0 flex flex-col border-t border-white/[0.07]">
+            <div className="px-3 py-2 flex items-center justify-between shrink-0">
+              <span className="text-[11px] font-display font-semibold text-[#9CA3AF]">
+                Playlists
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (activePlaylist) onBackToLibrary();
+                  setSubtab('playlists');
+                  onClearArtistSelection();
+                  setCreatingTab(true);
+                }}
+                className="inline-flex items-center gap-0.5 text-[11px] text-[#E08E45] hover:text-[#EB9F59]"
+                title="Create new playlist"
+              >
+                <Plus className="w-3 h-3" />
+                <span>New</span>
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 space-y-0.5">
+              {allPlaylists.map((pl) => {
+                const isSelected =
+                  activePlaylist?.id === pl.id ||
+                  (!activePlaylist && subtab === 'playlists' && activeTabPlaylist?.id === pl.id);
+                const isDragTarget = dragOverPlaylistId === pl.id;
+                return (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onDragOver={(e) => {
+                      if (!isTrackDragEvent(e.dataTransfer)) return;
+                      e.preventDefault();
+                      if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
+                    }}
+                    onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
+                    onClick={() => {
+                      onClearArtistSelection();
+                      setSelectedPlaylistTabId(pl.id);
+                      if (activePlaylist) {
+                        onSelectPlaylist(pl.id);
+                      } else {
+                        setSubtab('playlists');
+                      }
+                    }}
+                    className={`w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors text-left ${
+                      isDragTarget
+                        ? 'bg-[#E08E45]/20 text-[#F3F4F6] ring-1 ring-[#E08E45]'
+                        : isSelected
+                          ? 'bg-[#171B24] text-[#F3F4F6] font-medium'
+                          : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.03]'
+                    }`}
+                    title={`${pl.name} (${pl.tracks.length}) — drop tracks to add`}
+                  >
+                    <span className="truncate">{pl.name}</span>
+                    <span className="font-mono text-[10px] tabular-nums text-[#6B7280] shrink-0">
+                      {pl.tracks.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </nav>
+      )}
+
+      {/* Panel 2: Context Area (Title Area + Contextual Bar + Active Workspace Content) */}
+      <div
+        className={`flex-1 min-w-0 flex flex-col overflow-hidden bg-[#0B0C0E] ${
+          isSplitLayout ? 'lg:rounded-xl lg:border lg:border-white/[0.08]' : ''
+        }`}
+      >
+      {/* Contextual Title Area Toolbar (Ad shrinks right here when video is playing, vanishes at full-size video) */}
+      <div className="px-3 sm:px-5 py-2.5 sm:py-3 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0 bg-[#0D0F13]">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           {selectedArtist ? (
             <>
               <button
@@ -1080,12 +1245,12 @@ export function LibraryView({
                     {selectedArtist}
                   </button>
                   <span className="text-[#4B5563]" aria-hidden="true">/</span>
-                  <h1 className="text-lg font-display font-semibold text-[#F3F4F6] truncate">
+                  <h1 className="text-base sm:text-lg font-display font-semibold text-[#F3F4F6] truncate">
                     {selectedAlbum}
                   </h1>
                 </>
               ) : (
-                <h1 className="text-lg font-display font-semibold text-[#F3F4F6] truncate">
+                <h1 className="text-base sm:text-lg font-display font-semibold text-[#F3F4F6] truncate">
                   {selectedArtist}
                 </h1>
               )}
@@ -1104,7 +1269,7 @@ export function LibraryView({
                 <span>Library</span>
               </button>
               <span className="text-[#4B5563]" aria-hidden="true">/</span>
-              <h1 className="text-lg font-display font-semibold text-[#F3F4F6] truncate">
+              <h1 className="text-base sm:text-lg font-display font-semibold text-[#F3F4F6] truncate">
                 {activePlaylist.name}
               </h1>
               <span className="text-xs font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
@@ -1113,7 +1278,7 @@ export function LibraryView({
             </>
           ) : (
             <>
-              <h1 className="text-lg font-display font-semibold text-[#F3F4F6] whitespace-nowrap">
+              <h1 className="text-base sm:text-lg font-display font-semibold text-[#F3F4F6] whitespace-nowrap truncate">
                 {forcedSubtab === 'images'
                   ? activeAccountName
                     ? `FAZE:${activeAccountName}'s Images`
@@ -1139,19 +1304,90 @@ export function LibraryView({
               )}
             </>
           )}
+
+          {/* Shrunken Ad / Online Strip in Title Area when video is playing (disappears completely at full-size video) */}
+          {showTitleAreaAd && (
+            <div
+              aria-label={showUsersInAdSpace ? 'Online users' : 'Compact ad placement'}
+              className={`ml-1 inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-[11px] shrink-0 transition-opacity duration-200 ${
+                adPlaying
+                  ? 'border-[#E08E45]/50 bg-[#E08E45]/10 text-[#F5CFA0]'
+                  : showUsersInAdSpace
+                    ? 'border-white/10 bg-[#131720] text-[#D1D5DB]'
+                    : 'border-dashed border-white/[0.18] bg-[#11141C] text-[#9CA3AF]'
+              }`}
+            >
+              {adPlaying ? (
+                <span className="font-medium whitespace-nowrap">Ad Playing</span>
+              ) : showUsersInAdSpace ? (
+                <>
+                  <Users className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <span className="font-mono tabular-nums text-emerald-300 whitespace-nowrap">
+                    {onlineRoster.length} online
+                  </span>
+                  <div className="hidden sm:flex items-center gap-1">
+                    {onlineRoster.slice(0, 3).map((person) => (
+                      <button
+                        key={person.uid}
+                        type="button"
+                        onClick={() => onOpenProxyRoom?.(person)}
+                        className="text-[11px] text-[#D1D5DB] hover:text-white truncate max-w-[74px]"
+                        title={`Open ${person.displayName}'s Proxy Room`}
+                      >
+                        {person.uid === myUid ? 'You' : person.displayName}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <span className="font-display font-medium tracking-wide whitespace-nowrap">
+                  Your Ad Here
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3 w-full sm:w-auto">
+        <div className="flex items-center gap-2 sm:gap-2.5 w-full sm:w-auto">
           {/* Global Multi-Source Search */}
-          <div className="relative flex-1 sm:flex-initial sm:w-72">
-            <Search className="w-3.5 h-3.5 text-[#6B7280] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="relative flex-1 sm:flex-initial sm:w-64">
+            {searching ? (
+              <Loader2 className="w-3.5 h-3.5 text-[#E08E45] animate-spin absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            ) : (
+              <Search className="w-3.5 h-3.5 text-[#6B7280] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            )}
             <input
-              type="search"
+              type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search tracks, artists…"
-              className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-3 py-2 sm:py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && searchQuery) {
+                  e.preventDefault();
+                  onSearchChange('');
+                }
+              }}
+              placeholder={
+                forcedSubtab === 'images'
+                  ? 'Search images…'
+                  : activePlaylist
+                    ? `Search ${activePlaylist.name}…`
+                    : selectedArtist
+                      ? `Search ${selectedArtist}…`
+                      : 'Search tracks, artists, albums, genres…'
+              }
+              className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-8 py-2 sm:py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => onSearchChange('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/[0.06]"
+                aria-label="Clear search"
+                title="Clear search (Esc)"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </div>
 
           {filteredTracks.length > 0 &&
@@ -1203,11 +1439,15 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* Library Subtabs & Contextual Loop Controls Row */}
+      {/* Mobile Area Strip (<lg) + Desktop Contextual Loop / View Controls Row */}
       {!activePlaylist && (
-        <div className="px-3 sm:px-7 py-2 sm:py-2.5 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
+        <div className="px-3 sm:px-5 py-2 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
           {!forcedSubtab ? (
-            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full">
+            <div
+              className={`${
+                isSplitLayout ? 'flex lg:hidden' : 'flex'
+              } items-center gap-1 overflow-x-auto no-scrollbar max-w-full`}
+            >
               {subtabs.map((tab) => {
                 const active = subtab === tab.id && !selectedArtist;
                 return (
@@ -2261,74 +2501,6 @@ export function LibraryView({
                   </button>
                 )}
                 </div>
-
-                {/* Online User Roster right next to Playlist Favorites */}
-                <div className="xl:w-72 shrink-0 rounded-lg bg-[#111318] border border-white/[0.08] px-3 py-2 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-display font-semibold text-[#F3F4F6]">
-                      <Users className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Online Roster</span>
-                    </span>
-                    <span className="text-[10px] font-mono tabular-nums text-emerald-400">
-                      {onlineRoster.length} in
-                    </span>
-                  </div>
-                  {onlineRoster.length === 0 ? (
-                    <div className="text-[11px] text-[#6B7280] leading-snug">
-                      No peers online yet — sign in to appear on the roster.
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto pr-0.5">
-                      {onlineRoster.map((person) => {
-                        const dot =
-                          person.status === 'busy'
-                            ? 'bg-amber-400'
-                            : person.status === 'bot'
-                              ? 'bg-cyan-400'
-                              : 'bg-emerald-400';
-                        const statusLabel =
-                          person.status === 'busy'
-                            ? 'Busy'
-                            : person.status === 'bot'
-                              ? 'AI Bot'
-                              : 'Here';
-                        const handle = normalizeFazeHandle(person.fazeHandle || person.displayName);
-                        return (
-                          <button
-                            key={person.uid}
-                            type="button"
-                            onClick={() => onOpenProxyRoom?.(person)}
-                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-[#0B0C0E] border border-white/[0.07] hover:border-[#E08E45]/50 text-[11px] text-[#D1D5DB] hover:text-white transition-colors max-w-full"
-                            title={`${person.displayName} (@${handle}) · ${statusLabel}${person.nowPlayingTitle ? ` · Playing: ${person.nowPlayingTitle}` : ''}`}
-                          >
-                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dot}`} />
-                            {person.photoUrl ? (
-                              <img
-                                src={person.photoUrl}
-                                alt={person.displayName}
-                                referrerPolicy="no-referrer"
-                                className="w-4 h-4 rounded-full object-cover shrink-0"
-                              />
-                            ) : (
-                              <span
-                                className="w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-bold text-[#0B0C0E] shrink-0"
-                                style={{ backgroundColor: person.avatarColor || '#E08E45' }}
-                              >
-                                {person.displayName.slice(0, 1).toUpperCase()}
-                              </span>
-                            )}
-                            <span className="truncate max-w-[96px]">
-                              {person.uid === myUid ? `${person.displayName} (You)` : person.displayName}
-                            </span>
-                            <span className="text-[9px] font-mono text-[#6B7280] shrink-0">
-                              {statusLabel}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
               </div>
 
               {/* Active Playlist Tab Panel (Dropzone + Tracks + Queue Setting Action) */}
@@ -2931,7 +3103,7 @@ export function LibraryView({
               </div>
             )}
           </div>
-        ) : searching ? (
+        ) : searching && filteredTracks.length === 0 ? (
           <div className="px-7 py-10 space-y-2.5">
             {[1, 2, 3, 4, 5].map((n) => (
               <div key={n} className="h-10 rounded bg-white/[0.03] animate-pulse" />
@@ -2947,24 +3119,63 @@ export function LibraryView({
               <Disc3 className="w-10 h-10 text-[#4B5563] mb-3" />
             )}
             <h2 className="text-base font-display font-medium text-[#F3F4F6]">
-              {activePlaylist
-                ? `No songs in ${activePlaylist.name} yet`
-                : subtab === 'video'
-                  ? 'No video tracks in your library yet'
-                  : subtab === 'untitled'
-                    ? 'No untitled, numbered, or Various Artists items found'
-                    : searchQuery
-                      ? `No tracks matching "${searchQuery}"`
+              {hasSearchQuery
+                ? `No matches for "${trimmedSearch}"${
+                    selectedArtist
+                      ? ` in ${selectedArtist}`
+                      : activePlaylist
+                        ? ` in ${activePlaylist.name}`
+                        : sourceFilter
+                          ? ` in ${sourceFilter}`
+                          : subtab !== 'all' && subtab !== 'playlists'
+                            ? ` in ${subtab}`
+                            : ''
+                  }`
+                : activePlaylist
+                  ? `No songs in ${activePlaylist.name} yet`
+                  : subtab === 'video'
+                    ? 'No video tracks in your library yet'
+                    : subtab === 'untitled'
+                      ? 'No untitled, numbered, or Various Artists items found'
                       : 'Your library is ready'}
             </h2>
             <p className="text-xs text-[#9CA3AF] mt-1 max-w-sm">
-              {subtab === 'video'
-                ? 'Import local MP4, WebM, MOV, M4V, MKV, AVI, or WMV files or paste YouTube links from the sidebar to watch video tracks here.'
-                : activePlaylist
-                  ? 'Use the Add to… menu, Shift+Click right-click, or drag songs from any source to collect tracks here.'
-                  : 'Import audio, video, images, or iTunes XML/M3U8 playlists without copying or displacing existing items.'}
+              {hasSearchQuery
+                ? 'Try fewer words, or search across your entire library.'
+                : subtab === 'video'
+                  ? 'Import local MP4, WebM, MOV, M4V, MKV, AVI, or WMV files or paste YouTube links from the sidebar to watch video tracks here.'
+                  : activePlaylist
+                    ? 'Use the Add to… menu, Shift+Click right-click, or drag songs from any source to collect tracks here.'
+                    : 'Import audio, video, images, or iTunes XML/M3U8 playlists without copying or displacing existing items.'}
             </p>
-            {!activePlaylist && !searchQuery && (subtab === 'all' || subtab === 'video') && !selectedArtist && (
+            {hasSearchQuery && (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {(!forcedSubtab &&
+                  (subtab !== 'all' || selectedArtist || activePlaylist || sourceFilter || selectedGenre)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedArtist) onClearArtistSelection();
+                      if (activePlaylist) onBackToLibrary();
+                      if (sourceFilter) onClearSourceFilter();
+                      setSelectedGenre(null);
+                      setSubtab('all');
+                    }}
+                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors"
+                  >
+                    Search Entire Library
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSearchChange('')}
+                  className="px-4 py-2 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white transition-colors"
+                >
+                  Clear Search
+                </button>
+              </div>
+            )}
+            {!activePlaylist && !hasSearchQuery && (subtab === 'all' || subtab === 'video') && !selectedArtist && (
               <button
                 type="button"
                 onClick={onAddFilesClick}
@@ -3502,17 +3713,128 @@ export function LibraryView({
       )}
       </div>
 
-      {/* Right-Side Full-Height 1/4-Width Ad Placement Rail (desktop lg+) */}
-      {showAdRail && (
+      {/* Panel 3: Right-Side Ad / Online Users Rail (collapses to Title Area when video plays; disappears at full-size video) */}
+      {showRightRail && (
         <aside
-          aria-label="Ad placement"
-          className="hidden lg:flex w-1/4 shrink-0 min-w-[180px] max-w-[340px] border-l border-white/[0.07] bg-[#0C0E13] p-5 flex-col"
+          aria-label={showUsersInAdSpace ? 'Online users' : 'Ad placement'}
+          className={`hidden lg:flex w-44 xl:w-60 shrink-0 bg-[#0C0E13] flex-col overflow-hidden ${
+            isSplitLayout
+              ? 'rounded-xl border border-white/[0.08]'
+              : 'border-l border-white/[0.07]'
+          }`}
         >
-          <div className="flex-1 rounded-xl border border-dashed border-white/[0.14] bg-[#10131A]/70 flex flex-col items-center justify-center text-center px-5 py-8 gap-2">
-            <span className="text-sm font-display font-medium tracking-wide text-[#9CA3AF]">
-              Your Ad Here
-            </span>
-          </div>
+          {showUsersInAdSpace ? (
+            <>
+              <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0 bg-[#0F1219]">
+                <span className="inline-flex items-center gap-1.5 text-xs font-display font-semibold text-[#F3F4F6]">
+                  <Users className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Online Users</span>
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-emerald-400">
+                  {onlineRoster.length}
+                </span>
+              </div>
+              <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
+                {onlineRoster.map((person) => {
+                  const dot =
+                    person.status === 'busy'
+                      ? 'bg-amber-400'
+                      : person.status === 'bot'
+                        ? 'bg-cyan-400'
+                        : 'bg-emerald-400';
+                  const statusLabel =
+                    person.status === 'busy'
+                      ? 'Busy'
+                      : person.status === 'bot'
+                        ? 'AI Bot'
+                        : 'Here';
+                  const handle = normalizeFazeHandle(person.fazeHandle || person.displayName);
+                  return (
+                    <button
+                      key={person.uid}
+                      type="button"
+                      onClick={() => onOpenProxyRoom?.(person)}
+                      className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg bg-[#11141C] border border-white/[0.06] hover:border-[#E08E45]/50 hover:bg-[#161A24] text-left transition-colors"
+                      title={`Open ${person.displayName}'s Proxy Room`}
+                    >
+                      <div className="relative shrink-0 mt-0.5">
+                        {person.photoUrl ? (
+                          <img
+                            src={person.photoUrl}
+                            alt={person.displayName}
+                            referrerPolicy="no-referrer"
+                            className="w-7 h-7 rounded-full object-cover"
+                          />
+                        ) : (
+                          <span
+                            className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-[#0B0C0E]"
+                            style={{ backgroundColor: person.avatarColor || '#E08E45' }}
+                          >
+                            {person.displayName.slice(0, 1).toUpperCase()}
+                          </span>
+                        )}
+                        <span
+                          className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-[#11141C] ${dot}`}
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-medium text-[#F3F4F6] truncate">
+                            {person.uid === myUid ? `${person.displayName} (You)` : person.displayName}
+                          </span>
+                          <span className="text-[10px] font-mono text-[#6B7280] shrink-0">
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-[#6B7280] truncate">
+                          @{handle}
+                        </div>
+                        {person.nowPlayingTitle && (
+                          <div className="text-[11px] text-[#9CA3AF] truncate mt-0.5">
+                            {person.nowPlayingTitle}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 p-4 flex flex-col">
+              <div
+                className={`flex-1 rounded-xl border flex flex-col items-center justify-center text-center px-4 py-6 gap-2.5 ${
+                  adPlaying
+                    ? 'border-[#E08E45]/50 bg-[#1B140C]'
+                    : 'border-dashed border-white/[0.14] bg-[#10131A]/70'
+                }`}
+              >
+                <span
+                  className={`text-sm font-display font-medium tracking-wide ${
+                    adPlaying ? 'text-[#F5CFA0]' : 'text-[#9CA3AF]'
+                  }`}
+                >
+                  {adPlaying ? 'Ad Playing' : 'Your Ad Here'}
+                </span>
+                <p className="text-[11px] text-[#6B7280] leading-relaxed max-w-[180px]">
+                  {adPlaying
+                    ? 'Sponsored spot active — online users return when the ad finishes.'
+                    : !isUserOnline
+                      ? 'Sign in to go online — active peers appear in this space when no ad is playing.'
+                      : 'No other users online right now — online peers will appear here automatically.'}
+                </p>
+                {!isUserOnline && onSignInRequest && (
+                  <button
+                    type="button"
+                    onClick={onSignInRequest}
+                    className="mt-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181C26] border border-white/10 text-[#E08E45] hover:border-[#E08E45]/50 transition-colors"
+                  >
+                    Sign In
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </aside>
       )}
     </div>

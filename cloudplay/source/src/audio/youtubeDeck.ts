@@ -16,6 +16,8 @@ export interface YouTubeDeckSnapshot {
   commercialReason: string | null;
   fading: boolean;
   commercialAction: CommercialFadeAction;
+  videoMuted: boolean;
+  backgroundVisualOnly: boolean;
 }
 
 interface YTPlayerInstance {
@@ -129,6 +131,8 @@ export class YouTubeDeckController {
   private duration = 0;
   private masterVolume = 0.8;
   private muted = false;
+  private videoMuted = false;
+  private backgroundVisualOnly = false;
   private fading = false;
   private fadeFrame = 0;
 
@@ -219,12 +223,16 @@ export class YouTubeDeckController {
           onError: (e) => {
             this.loading = false;
             this.playing = false;
-            this.onNoticeCb?.(
-              `YouTube video unavailable for embedded playback (code ${e.data}) — advancing…`,
-              'warning'
-            );
-            this.notify();
-            this.onEndedCb?.();
+            if (!this.backgroundVisualOnly) {
+              this.onNoticeCb?.(
+                `YouTube video unavailable for embedded playback (code ${e.data}) — advancing…`,
+                'warning'
+              );
+              this.notify();
+              this.onEndedCb?.();
+            } else {
+              this.notify();
+            }
           },
         },
       });
@@ -243,7 +251,9 @@ export class YouTubeDeckController {
         const curId = this.player?.getVideoData?.()?.video_id;
         if (curId) this.videoId = curId;
       }
-      this.inspectForCommercials();
+      if (!this.backgroundVisualOnly) {
+        this.inspectForCommercials();
+      }
     } else if (state === 2) {
       this.playing = false;
     } else if (state === 3) {
@@ -253,7 +263,7 @@ export class YouTubeDeckController {
       this.loading = false;
       const alreadyAdvanced = this.crossfadeTriggered;
       this.crossfadeTriggered = false;
-      if (!alreadyAdvanced) {
+      if (!alreadyAdvanced && !this.backgroundVisualOnly) {
         this.onEndedCb?.();
       }
     }
@@ -271,6 +281,8 @@ export class YouTubeDeckController {
     this.skipCrossfadeForCurrent = false;
     this.active = true;
     this.loading = true;
+    this.backgroundVisualOnly = false;
+    this.videoMuted = false;
 
     this.cancelFade();
     const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
@@ -298,6 +310,8 @@ export class YouTubeDeckController {
     this.skipCrossfadeForCurrent = false;
     this.active = true;
     this.loading = true;
+    this.backgroundVisualOnly = false;
+    this.videoMuted = false;
 
     this.cancelFade();
     const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
@@ -398,15 +412,23 @@ export class YouTubeDeckController {
     this.crossfadeTriggered = false;
     this.seekGraceUntil = performance.now() + 1800;
     this.skipCrossfadeForCurrent = dur > 0 && dur - target <= this.crossfadeSeconds + 1.5;
-    const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
-    if (!this.muted) this.player.setVolume(targetVol);
+    const effectivelyMuted = this.muted || this.videoMuted;
+    const targetVol = effectivelyMuted ? 0 : Math.round(this.masterVolume * 100);
+    if (!effectivelyMuted) this.player.setVolume(targetVol);
     this.notify();
   }
 
   setVolume(val: number): void {
     this.masterVolume = Math.max(0, Math.min(1, val));
-    if (this.active && this.player && this.playerReady && !this.fading && !this.commercialDetected) {
-      this.player.setVolume(this.muted ? 0 : Math.round(this.masterVolume * 100));
+    if (
+      this.active &&
+      this.player &&
+      this.playerReady &&
+      !this.fading &&
+      !this.commercialDetected
+    ) {
+      const effectivelyMuted = this.muted || this.videoMuted;
+      this.player.setVolume(effectivelyMuted ? 0 : Math.round(this.masterVolume * 100));
     }
     this.notify();
   }
@@ -414,13 +436,60 @@ export class YouTubeDeckController {
   setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.active && this.player && this.playerReady) {
-      if (muted) this.player.mute();
-      else {
+      const effectivelyMuted = this.muted || this.videoMuted;
+      if (effectivelyMuted) {
+        this.player.mute();
+      } else {
         this.player.unMute();
         this.player.setVolume(Math.round(this.masterVolume * 100));
       }
     }
     this.notify();
+  }
+
+  /**
+   * Keeps the YouTube video playing visually while triggering its mute speaker
+   * so a newly selected music track can play cleanly on the audio deck.
+   */
+  enterMutedVisualMode(): void {
+    if (!this.active) return;
+    this.cancelFade();
+    this.backgroundVisualOnly = true;
+    this.videoMuted = true;
+    this.commercialDetected = false;
+    this.commercialReason = null;
+    if (this.player && this.playerReady) {
+      try {
+        this.player.mute();
+        this.player.setVolume(0);
+      } catch {
+        // Ignore transient iframe errors
+      }
+    }
+    this.notify();
+  }
+
+  setVideoMuted(muted: boolean): void {
+    this.videoMuted = muted;
+    if (this.active && this.player && this.playerReady) {
+      const effectivelyMuted = this.muted || this.videoMuted;
+      try {
+        if (effectivelyMuted) {
+          this.player.mute();
+          this.player.setVolume(0);
+        } else {
+          this.player.unMute();
+          this.player.setVolume(Math.round(this.masterVolume * 100));
+        }
+      } catch {
+        // Ignore transient iframe errors
+      }
+    }
+    this.notify();
+  }
+
+  toggleVideoMute(): void {
+    this.setVideoMuted(!this.videoMuted);
   }
 
   setCrossfadeConfig(enabled: boolean, seconds: number): void {
@@ -492,6 +561,8 @@ export class YouTubeDeckController {
 
     this.active = false;
     this.playing = false;
+    this.backgroundVisualOnly = false;
+    this.videoMuted = false;
     this.notify();
 
     this.rampVolume(startVol, 0, fadeSec * 1000, () => {
@@ -507,6 +578,8 @@ export class YouTubeDeckController {
     this.active = false;
     this.playing = false;
     this.loading = false;
+    this.backgroundVisualOnly = false;
+    this.videoMuted = false;
     this.commercialDetected = false;
     this.commercialReason = null;
     if (this.player && this.playerReady) {
@@ -542,11 +615,14 @@ export class YouTubeDeckController {
           this.knownMainDuration = dur;
         }
 
-        this.inspectForCommercials();
+        if (!this.backgroundVisualOnly) {
+          this.inspectForCommercials();
+        }
 
-        // End-of-track crossfade trigger into next upcoming track (skipped in Loop One, single-video loop, or right after seek)
+        // End-of-track crossfade trigger into next upcoming track (skipped in background visual mode, Loop One, or right after seek)
         const withinSeekGrace = performance.now() < this.seekGraceUntil;
         if (
+          !this.backgroundVisualOnly &&
           !this.commercialDetected &&
           !this.singleLoop &&
           !this.suppressCrossfade &&
@@ -584,7 +660,15 @@ export class YouTubeDeckController {
    * 3. Active video URL diverges from queued videoId during playback.
    */
   private inspectForCommercials(): void {
-    if (!this.active || !this.player || !this.videoId || this.commercialAction === 'off') return;
+    if (
+      !this.active ||
+      this.backgroundVisualOnly ||
+      !this.player ||
+      !this.videoId ||
+      this.commercialAction === 'off'
+    ) {
+      return;
+    }
     const state = this.player.getPlayerState();
     if (state !== 1 && state !== 3) return;
 
@@ -705,6 +789,8 @@ export class YouTubeDeckController {
       commercialReason: this.commercialReason,
       fading: this.fading,
       commercialAction: this.commercialAction,
+      videoMuted: this.videoMuted || this.muted,
+      backgroundVisualOnly: this.backgroundVisualOnly,
     };
   }
 

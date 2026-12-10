@@ -24,6 +24,11 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   override componentDidCatch(error: unknown) {
+    try {
+      window.dispatchEvent(new Event('fazer:flush-queue-state'));
+    } catch {
+      // Ignore event dispatch errors during recovery
+    }
     console.error(`[${this.props.label || 'Workspace'}] recovered from error:`, error);
   }
 

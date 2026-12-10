@@ -8,6 +8,7 @@ import {
   savePersistedFolder,
   savePersistedTracks,
 } from '../storage/localLibraryDb';
+import { searchTracksSmart } from './search';
 import {
   MusicSourceProvider,
   NativeLikeResult,
@@ -487,19 +488,7 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   async search(query: string): Promise<Track[]> {
-    const q = query.toLowerCase();
-    const out: Track[] = [];
-    for (const t of this.tracks) {
-      if (
-        t.title.toLowerCase().includes(q) ||
-        t.artist.toLowerCase().includes(q) ||
-        t.album.toLowerCase().includes(q)
-      ) {
-        out.push(t);
-        if (out.length >= 500) break;
-      }
-    }
-    return out;
+    return searchTracksSmart(this.tracks, query, 500);
   }
 
   private async ensureHandleReadPermission(
@@ -618,13 +607,7 @@ export class StudioDeckProvider implements MusicSourceProvider {
   }
 
   async search(query: string): Promise<Track[]> {
-    const q = query.toLowerCase();
-    return this.tracks.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.artist.toLowerCase().includes(q) ||
-        t.album.toLowerCase().includes(q)
-    );
+    return searchTracksSmart(this.tracks, query, 100);
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
@@ -714,16 +697,19 @@ export class AudiusProvider implements MusicSourceProvider {
 
   async search(query: string): Promise<Track[]> {
     if (this.state !== 'connected' || !query.trim()) return [];
+    const localHits = searchTracksSmart(this.cached, query, 20);
     try {
       const res = await fetch(
         `${this.host}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=CloudPlay&limit=12`,
-        { signal: AbortSignal.timeout(7000) }
+        { signal: AbortSignal.timeout(4000) }
       );
-      if (!res.ok) return [];
+      if (!res.ok) return localHits;
       const json = (await res.json()) as { data?: Array<Parameters<AudiusProvider['mapAudiusTrack']>[0]> };
-      return (json.data ?? []).map((item) => this.mapAudiusTrack(item));
+      const remote = (json.data ?? []).map((item) => this.mapAudiusTrack(item));
+      const seen = new Set(localHits.map((t) => t.id));
+      return [...localHits, ...remote.filter((t) => !seen.has(t.id))];
     } catch {
-      return [];
+      return localHits;
     }
   }
 
@@ -846,15 +832,11 @@ export class InternetRadioProvider implements MusicSourceProvider {
 
   async search(query: string): Promise<Track[]> {
     if (this.state !== 'connected' || !query.trim()) return [];
-    const localHits = this.curatedStations.filter(
-      (s) =>
-        s.title.toLowerCase().includes(query.toLowerCase()) ||
-        s.artist.toLowerCase().includes(query.toLowerCase())
-    );
+    const localHits = searchTracksSmart(this.curatedStations, query, 20);
     try {
       const res = await fetch(
         `https://de1.api.radio-browser.info/json/stations/byname/${encodeURIComponent(query)}?limit=8&hidebroken=true&order=votes&reverse=true`,
-        { signal: AbortSignal.timeout(6000) }
+        { signal: AbortSignal.timeout(4000) }
       );
       if (!res.ok) return localHits;
       const items = (await res.json()) as Array<{
@@ -1184,13 +1166,7 @@ export class JellyfinProvider implements MusicSourceProvider {
   }
 
   async search(query: string): Promise<Track[]> {
-    const q = query.toLowerCase();
-    return this.tracks.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.artist.toLowerCase().includes(q) ||
-        t.album.toLowerCase().includes(q)
-    );
+    return searchTracksSmart(this.tracks, query, 200);
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
@@ -1322,10 +1298,7 @@ export class PodcastRssProvider implements MusicSourceProvider {
   }
 
   async search(query: string): Promise<Track[]> {
-    const q = query.toLowerCase();
-    return this.tracks.filter(
-      (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
-    );
+    return searchTracksSmart(this.tracks, query, 200);
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
@@ -1760,14 +1733,7 @@ export class YouTubeProvider implements MusicSourceProvider {
 
   async search(query: string): Promise<Track[]> {
     if (this.state !== 'connected') return [];
-    const q = query.toLowerCase();
-    return this.tracks.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.artist.toLowerCase().includes(q) ||
-        (t.youtubeVideoId?.toLowerCase().includes(q) ?? false) ||
-        (t.youtubePlaylistId?.toLowerCase().includes(q) ?? false)
-    );
+    return searchTracksSmart(this.tracks, query, 300);
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
@@ -1880,7 +1846,7 @@ export class InternetArchiveProvider implements MusicSourceProvider {
     try {
       const q = encodeURIComponent(`(${query}) AND mediatype:(audio)`);
       const url = `https://archive.org/advancedsearch.php?q=${q}&fl[]=identifier&fl[]=title&fl[]=creator&sort[]=downloads+desc&rows=8&page=1&output=json`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
       if (!res.ok) return [];
       const data = (await res.json()) as {
         response?: { docs?: Array<{ identifier: string; title?: string; creator?: string | string[] }> };
@@ -2002,10 +1968,7 @@ export class GoogleDriveProvider implements MusicSourceProvider {
   }
 
   async search(query: string): Promise<Track[]> {
-    const q = query.toLowerCase();
-    return this.tracks.filter(
-      (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
-    );
+    return searchTracksSmart(this.tracks, query, 200);
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
@@ -2108,10 +2071,7 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
   }
 
   async search(query: string): Promise<Track[]> {
-    const q = query.toLowerCase();
-    return this.tracks.filter(
-      (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
-    );
+    return searchTracksSmart(this.tracks, query, 200);
   }
 
   async getStreamUrl(): Promise<StreamResolution> {

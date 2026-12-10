@@ -32,6 +32,10 @@ export interface AudioStateSnapshot {
   activeDeck: 'A' | 'B';
   eqGains: number[];
   hasVideo: boolean;
+  videoMuted: boolean;
+  bgVideoActive: boolean;
+  bgVideoPlaying: boolean;
+  bgVideoMuted: boolean;
 }
 
 export type AudioEngineEventMap = {
@@ -74,7 +78,12 @@ export interface IAudioEngine {
   resume(): Promise<void>;
   restartCurrent(): Promise<void>;
   togglePlayPause(): Promise<void>;
+  hasLoadedMedia(): boolean;
   stop(): void;
+  stopBackgroundVideo(): void;
+  setVideoMuted(muted: boolean): void;
+  toggleVideoMute(): void;
+  toggleBackgroundVideoPlayPause(): Promise<void>;
   fadeOutAndStop(fadeSeconds: number): void;
   seek(seconds: number): void;
   setVolume(value: number): void;

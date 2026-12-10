@@ -5,10 +5,12 @@ import {
   BellRing,
   Check,
   CheckCircle2,
+  Columns2,
   Disc3,
   Download,
   ExternalLink,
   Eye,
+  EyeOff,
   FilePlus,
   FileText,
   FolderPlus,
@@ -18,10 +20,12 @@ import {
   Heart,
   Image as ImageIcon,
   Layers,
+  LayoutPanelLeft,
   Library,
   ListMusic,
   ListPlus,
   LogIn,
+  Monitor,
   MoreHorizontal,
   Pause,
   Play,
@@ -32,6 +36,7 @@ import {
   Repeat1,
   Send,
   Settings,
+  ShieldCheck,
   SkipBack,
   SkipForward,
   Sparkles,
@@ -48,6 +53,7 @@ import { AudioStateSnapshot, EQ_PRESETS, EqPresetName } from './audio/types';
 import { YouTubeDeckSnapshot } from './audio/youtubeDeck';
 import { AuthModal } from './components/AuthModal';
 import { BrandEmblem } from './components/BrandEmblem';
+import { ChameleonMinimalOverlay } from './components/ChameleonMinimalOverlay';
 import { DesktopRepoView } from './components/DesktopRepoView';
 import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -61,6 +67,13 @@ import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
 import { VisualizerStage } from './components/VisualizerStage';
+import {
+  EyeballSafeguardMode,
+  STREAM_DETECTION_META,
+  StreamDetectionLevel,
+  WindowStreamInvite,
+  WindowStreamStudio,
+} from './components/WindowStreamStudio';
 import { YouTubeDock } from './components/YouTubeDock';
 import { parseAndMatchPlaylist } from './importer/playlistParser';
 import { CloudPlayer, PlayerNotice } from './player';
@@ -118,6 +131,7 @@ import {
   loadLocalFazeShares,
   loadLocalFurniture,
   loadLocalSocialSettings,
+  postJamMessage,
   publishVinePlaylist,
   recordJamParticipant,
   saveLocalFurniture,
@@ -170,6 +184,7 @@ import {
   YouTubeProvider,
 } from './sources/providers';
 import { computeMatchKey } from './sources/match';
+import { searchTracksSmart } from './sources/search';
 import { Track } from './sources/types';
 import {
   FAVORITES_ID,
@@ -277,6 +292,9 @@ export default function App() {
       player.setLoopCount(saved.loopCount);
     }
 
+    // Restore persisted queue state (survives reloads & crashes) AFTER settings & providers register
+    const restoredQueueInfo = player.restoreSavedQueue();
+
     coreRef.current = {
       engine,
       localProvider,
@@ -287,6 +305,7 @@ export default function App() {
       notes,
       player,
     };
+    void restoredQueueInfo;
   }
 
   const { engine, localProvider, youtubeProvider, history, playlists, nativeLikes, notes, player } =
@@ -294,13 +313,75 @@ export default function App() {
 
   const savedInit = useMemo(() => loadSettings(), []);
   const [fazerClosed, setFazerClosed] = useState(false);
+  const [libraryViewLayout, setLibraryViewLayout] = useState<'classic' | 'split'>(() => {
+    try {
+      return localStorage.getItem('fazer_library_layout_v1') === 'split' ? 'split' : 'classic';
+    } catch {
+      return 'classic';
+    }
+  });
+  const [minimalStageOwnsVideo, setMinimalStageOwnsVideo] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [mobilePlayerExpanded, setMobilePlayerExpanded] = useState(false);
+  const [windowStreamPickerOpen, setWindowStreamPickerOpen] = useState(false);
+  const [windowStreamStatus, setWindowStreamStatus] = useState<{
+    active: boolean;
+    recording: boolean;
+    activeWindowTitle: string;
+    detectionLevel: StreamDetectionLevel;
+    videoActive?: boolean;
+    fullSize?: boolean;
+  }>({
+    active: false,
+    recording: false,
+    activeWindowTitle: '',
+    detectionLevel: 'standard',
+    videoActive: false,
+    fullSize: false,
+  });
+  const [mediaVideoDisplay, setMediaVideoDisplay] = useState<{
+    active: boolean;
+    fullSize: boolean;
+  }>({ active: false, fullSize: false });
+  const [ytVideoDisplay, setYtVideoDisplay] = useState<{
+    active: boolean;
+    fullSize: boolean;
+  }>({ active: false, fullSize: false });
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setNativeFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const videoAdMode: 'none' | 'playing' | 'full' =
+    mediaVideoDisplay.fullSize ||
+    ytVideoDisplay.fullSize ||
+    Boolean(windowStreamStatus.fullSize) ||
+    nativeFullscreen
+      ? 'full'
+      : mediaVideoDisplay.active ||
+          ytVideoDisplay.active ||
+          Boolean(windowStreamStatus.videoActive)
+        ? 'playing'
+        : 'none';
+
+  const [activeStreamInvite, setActiveStreamInvite] = useState<WindowStreamInvite | null>(null);
+  const [windowStreamJoinSignal, setWindowStreamJoinSignal] = useState<{
+    nonce: number;
+    safeguardMode: EyeballSafeguardMode;
+    invite?: WindowStreamInvite | null;
+  } | null>(null);
+  const seenStreamMsgIdsRef = useRef<Set<string>>(new Set());
+  const recordedTrackByNameRef = useRef<Map<string, Track>>(new Map());
   const [activeTab, setActiveTab] = useState<AppTab>('library');
   const [audioSnap, setAudioSnap] = useState<AudioStateSnapshot>(() => engine.getSnapshot());
   const [ytSnap, setYtSnap] = useState<YouTubeDeckSnapshot>(() => player.youtube.getSnapshot());
-  const [timePos, setTimePos] = useState({ currentTime: 0, duration: 0 });
+  const [timePos, setTimePos] = useState(() => player.getPendingResumeTime());
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrubValueRef = useRef<number | null>(null);
   const [catalog, setCatalog] = useState<Track[]>([]);
@@ -369,7 +450,13 @@ export default function App() {
     title: string;
     body: string;
     share?: FazeShareDoc;
-    actionKind?: 'open-drawer' | 'stream-send' | 'request-stream' | 'open-jams';
+    streamInvite?: WindowStreamInvite;
+    actionKind?:
+      | 'open-drawer'
+      | 'stream-send'
+      | 'request-stream'
+      | 'open-jams'
+      | 'join-window-stream';
   } | null>(null);
   const [desktopAlertPermission, setDesktopAlertPermission] = useState<
     NotificationPermission | 'unsupported'
@@ -410,7 +497,9 @@ export default function App() {
   const [draggingTrackTitle, setDraggingTrackTitle] = useState<string | null>(null);
 
   // Active playlist bound to queue setting, AI similar-song matching, and hovering friend vibe note
-  const [activeQueuePlaylistId, setActiveQueuePlaylistId] = useState<string | null>(null);
+  const [activeQueuePlaylistId, setActiveQueuePlaylistId] = useState<string | null>(() =>
+    player.getActiveQueuePlaylistId()
+  );
   const [aiMatchingTrackId, setAiMatchingTrackId] = useState<string | null>(null);
   const [queueDragOver, setQueueDragOver] = useState(false);
   const [vibeLoading, setVibeLoading] = useState(false);
@@ -451,17 +540,28 @@ export default function App() {
 
   const wasChameleonAppliedRef = useRef(false);
 
+  // Keep active queue playlist ID synced into persisted queue state
+  useEffect(() => {
+    player.setActiveQueuePlaylistId(activeQueuePlaylistId);
+  }, [player, activeQueuePlaylistId]);
+
   // Subscribe to engine & player events
   useEffect(() => {
     let lastTimeUiUpdate = 0;
     const unsubState = engine.on('state', (snap) => {
       setAudioSnap(snap);
-      if (!player.youtube.getSnapshot().active) {
-        setTimePos({ currentTime: snap.currentTime, duration: snap.duration });
+      const yt = player.youtube.getSnapshot();
+      if (!(yt.active && !yt.backgroundVisualOnly)) {
+        if (engine.hasLoadedMedia()) {
+          setTimePos({ currentTime: snap.currentTime, duration: snap.duration });
+        } else {
+          setTimePos(player.getPendingResumeTime());
+        }
       }
     });
     const unsubTime = engine.on('timeupdate', (t) => {
-      if (player.youtube.getSnapshot().active) return;
+      const yt = player.youtube.getSnapshot();
+      if (yt.active && !yt.backgroundVisualOnly) return;
       const now = performance.now();
       if (now - lastTimeUiUpdate < 240) return;
       lastTimeUiUpdate = now;
@@ -477,19 +577,42 @@ export default function App() {
       setSoloOpenDays((prev) => (prev.includes(todayKey) ? prev : recordSoloOpenDay()));
       const ys = player.youtube.getSnapshot();
       setYtSnap(ys);
-      if (ys.active) {
+      if (ys.active && !ys.backgroundVisualOnly) {
         setTimePos({ currentTime: ys.currentTime, duration: ys.duration });
+      } else if (!engine.hasLoadedMedia()) {
+        setTimePos(player.getPendingResumeTime());
       }
     });
     const unsubNotice = player.onNotice((n) => {
       setNotice(n);
     });
 
+    const flushQueue = () => {
+      player.persistQueueState(true);
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) flushQueue();
+    };
+    window.addEventListener('beforeunload', flushQueue);
+    window.addEventListener('pagehide', flushQueue);
+    window.addEventListener('fazer:flush-queue-state', flushQueue);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     void (async () => {
       try {
         const restored = await localProvider.hydrateFromStorage();
         await player.refreshCatalog();
-        if (restored.trackCount > 0) {
+        const qSnap = player.getQueueSnapshot();
+        const hasRestoredQueue = Boolean(qSnap.current || qSnap.upNext.length > 0);
+        if (hasRestoredQueue && restored.trackCount > 0) {
+          player.emitNotice(
+            `Restored ${restored.trackCount.toLocaleString()} library ${restored.trackCount === 1 ? 'track' : 'tracks'} & your queue (${qSnap.upNext.length} up next) — press Play to resume`
+          );
+        } else if (hasRestoredQueue) {
+          player.emitNotice(
+            `Restored your queue (${qSnap.upNext.length} up next) — press Play to resume`
+          );
+        } else if (restored.trackCount > 0) {
           player.emitNotice(
             `Restored ${restored.trackCount.toLocaleString()} saved local ${restored.trackCount === 1 ? 'track' : 'tracks'} from your library`
           );
@@ -500,6 +623,11 @@ export default function App() {
     })();
 
     return () => {
+      flushQueue();
+      window.removeEventListener('beforeunload', flushQueue);
+      window.removeEventListener('pagehide', flushQueue);
+      window.removeEventListener('fazer:flush-queue-state', flushQueue);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubState();
       unsubTime();
       unsubPlayer();
@@ -1016,6 +1144,180 @@ export default function App() {
   const activeJam = useMemo(
     () => (activeJamId ? jams.find((j) => j.id === activeJamId) ?? null : null),
     [activeJamId, jams]
+  );
+
+  // Listen for incoming Window Stream start notifications from Jam attendees/hosts
+  useEffect(() => {
+    const streamMsgs = jamMessages.filter((m) => m.reasonTag === 'window-stream');
+    if (streamMsgs.length === 0) return;
+
+    const latest = streamMsgs[streamMsgs.length - 1];
+    if (seenStreamMsgIdsRef.current.has(latest.id)) return;
+    seenStreamMsgIdsRef.current.add(latest.id);
+
+    // Only alert on recent messages (last 5 minutes) from other users
+    const isFresh = !latest.createdAtMs || Date.now() - latest.createdAtMs < 300_000;
+    if (!isFresh || (user && latest.authorUid === user.uid)) return;
+
+    const lvlMatch = latest.text.match(/\[(Strict|Standard|Relaxed)\]/i);
+    const parsedLevel: StreamDetectionLevel =
+      lvlMatch?.[1]?.toLowerCase() === 'strict'
+        ? 'strict'
+        : lvlMatch?.[1]?.toLowerCase() === 'relaxed'
+          ? 'relaxed'
+          : 'standard';
+    const titleMatch = latest.text.match(/"([^"]+)"/);
+    const windowTitle = titleMatch?.[1] || 'Live Application Window';
+
+    const invite: WindowStreamInvite = {
+      id: latest.id,
+      hostName: latest.authorName,
+      hostUid: latest.authorUid,
+      windowTitle,
+      appName: windowTitle,
+      category: 'app',
+      detectionLevel: parsedLevel,
+      jamTitle: activeJam?.title,
+      startedAt: latest.createdAtMs || Date.now(),
+      isSelf: false,
+    };
+
+    setActiveStreamInvite(invite);
+    playNotificationChime();
+    sendDesktopAlert(
+      `${invite.hostName} started a Window Stream`,
+      `Click to join "${invite.windowTitle}" · XXX Protection: ${STREAM_DETECTION_META[parsedLevel].shortLabel} (Eyeball Safeguard available)`
+    );
+    setLiveAlertBanner({
+      id: `stream-invite:${latest.id}`,
+      title: `${invite.hostName} started a Window Stream — Click to Join`,
+      body: `"${invite.windowTitle}" · XXX Protection Level: ${STREAM_DETECTION_META[parsedLevel].label}. Choose Safeguard Eyeballs or join directly.`,
+      streamInvite: invite,
+      actionKind: 'join-window-stream',
+    });
+  }, [jamMessages, user, activeJam?.title]);
+
+  const handleJoinWindowStream = useCallback(
+    (safeguardMode: EyeballSafeguardMode, inviteOverride?: WindowStreamInvite | null) => {
+      const targetInvite = inviteOverride ?? activeStreamInvite;
+      setLiveAlertBanner(null);
+      setWindowStreamJoinSignal({
+        nonce: Date.now(),
+        safeguardMode,
+        invite: targetInvite ?? null,
+      });
+      showNotice(
+        safeguardMode === 'blur'
+          ? 'Joined stream with Eyeball Safeguard shield active'
+          : safeguardMode === 'dim'
+            ? 'Joined stream with Eye-Comfort Dim active'
+            : 'Joined live Window Stream'
+      );
+    },
+    [activeStreamInvite, showNotice]
+  );
+
+  const handleWindowStreamStarted = useCallback(
+    ({
+      entry,
+      detectionLevel,
+      notifyAttendees,
+    }: {
+      entry: { id: string; title: string; appName: string; category: 'faze' | 'browser' | 'game' | 'app' };
+      detectionLevel: StreamDetectionLevel;
+      notifyAttendees: boolean;
+    }) => {
+      const hostName =
+        myProfile?.displayName ||
+        user?.displayName ||
+        (myFazeHandle ? `@${myFazeHandle}` : 'Host');
+      const invite: WindowStreamInvite = {
+        id: `ws-${Date.now()}`,
+        hostName,
+        hostUid: user?.uid,
+        windowTitle: entry.title,
+        appName: entry.appName,
+        category: entry.category,
+        detectionLevel,
+        jamTitle: activeJam?.title || 'Local Jam Session',
+        startedAt: Date.now(),
+        isSelf: true,
+      };
+      setActiveStreamInvite(invite);
+
+      if (!notifyAttendees) return;
+
+      const detShort = STREAM_DETECTION_META[detectionLevel].shortLabel;
+      const announceText = `Started Window Stream: "${entry.title}" [${detShort}] — Click to join (XXX Protection & Eyeball Safeguard active)`;
+
+      if (activeJam && user) {
+        void postJamMessage({
+          jamId: activeJam.id,
+          queueItemId: '__window_stream__',
+          authorUid: user.uid,
+          authorName: hostName,
+          authorStatus: myProfile?.status || 'here',
+          text: announceText,
+          reasonTag: 'window-stream',
+          safetyVerified: true,
+        }).catch(() => undefined);
+      } else {
+        setLocalSessionMessages((prev) => [
+          ...prev,
+          {
+            id: `ws-local-${Date.now()}`,
+            authorName: hostName,
+            authorStatus: myProfile?.status || 'here',
+            text: announceText,
+            safetyVerified: true,
+            createdAtMs: Date.now(),
+          },
+        ]);
+      }
+
+      playNotificationChime();
+      sendDesktopAlert(
+        `Attendees Notified: Window Stream Live`,
+        `${hostName} started "${entry.title}" — Attendees can click to join (${detShort} XXX protection)`
+      );
+      setLiveAlertBanner({
+        id: `stream-started:${invite.id}`,
+        title: `Attendees Notified — "${entry.appName}" Stream Live`,
+        body: `Attendees have been alerted to click & join "${entry.title}". XXX Protection Level (${detShort}) lets them safeguard their eyeballs.`,
+        streamInvite: invite,
+        actionKind: 'join-window-stream',
+      });
+    },
+    [activeJam, myFazeHandle, myProfile, user]
+  );
+
+  const handleWindowRecordingCreated = useCallback(
+    async (file: File) => {
+      const { added } = localProvider.addFiles([file]);
+      await player.refreshCatalog();
+      if (added[0]) {
+        recordedTrackByNameRef.current.set(file.name, added[0]);
+      }
+    },
+    [localProvider, player]
+  );
+
+  const handlePlayRecordedFile = useCallback(
+    async (file: File) => {
+      let track = recordedTrackByNameRef.current.get(file.name);
+      if (!track) {
+        const { added } = localProvider.addFiles([file]);
+        await player.refreshCatalog();
+        track =
+          added[0] ||
+          player.getCatalog().find((t) => t.title.toLowerCase() === file.name.replace(/\.[^.]+$/, '').toLowerCase());
+      }
+      if (track) {
+        await player.playTrackList([track], 0);
+        showNotice(`Playing recorded video "${track.title}"`);
+      }
+    },
+    [localProvider, player, showNotice]
   );
 
   const inActiveJam = Boolean(activeJam && activeJam.status !== 'ghost-train');
@@ -1541,6 +1843,20 @@ export default function App() {
         (t) =>
           t.mediaKind === 'image' ||
           /^(JPG|JPEG|PNG|WEBP|GIF|BMP|SVG|AVIF|ICO|TIF|TIFF|HEIC|HEIF|IMAGE)$/i.test(t.format ?? '')
+      ),
+    [catalog]
+  );
+
+  const videoCatalog = useMemo(
+    () =>
+      catalog.filter(
+        (t) =>
+          t.mediaKind !== 'image' &&
+          (t.mediaKind === 'video' ||
+            Boolean(t.youtubeVideoId) ||
+            /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|YOUTUBE|YT VIDEO)$/i.test(
+              t.format ?? ''
+            ))
       ),
     [catalog]
   );
@@ -2161,28 +2477,36 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [player, queueSnap.current, catalog]);
 
-  // Debounced multi-source search
+  // Non-blocking remote source discovery search (local/catalog results update synchronously on every keystroke)
   useEffect(() => {
     const q = searchQuery.trim();
-    if (!q) {
+    if (!q || activeTab === 'images' || activePlaylistId || viewingHistory) {
       setSearchResults(null);
       setSearching(false);
       return;
     }
     let cancelled = false;
+    setSearchResults(null);
     setSearching(true);
     const timer = window.setTimeout(async () => {
-      const res = await player.searchAllSources(q);
-      if (!cancelled) {
-        setSearchResults(res);
-        setSearching(false);
+      try {
+        const remote = await player.searchRemoteSources(q, sourceFilterId);
+        if (!cancelled) {
+          setSearchResults(remote);
+          setSearching(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setSearchResults([]);
+          setSearching(false);
+        }
       }
-    }, 260);
+    }, 280);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, player]);
+  }, [searchQuery, player, sourceFilterId, activeTab, activePlaylistId, viewingHistory]);
 
   const handleAddYouTubeLinks = async (mode: 'queue-next' | 'play-now') => {
     const raw = ytLinkInput.trim();
@@ -3040,11 +3364,33 @@ export default function App() {
       : null;
 
   const displayedTracks = useMemo(() => {
-    if (searchResults !== null) return searchResults;
-    if (activePlaylist) return activePlaylist.tracks;
-    if (sourceFilterId) return catalog.filter((t) => t.sourceId === sourceFilterId);
-    return catalog;
-  }, [searchResults, activePlaylist, sourceFilterId, catalog]);
+    const q = searchQuery.trim();
+    if (activeTab === 'images') {
+      const imgs = catalog.filter((t) => t.mediaKind === 'image');
+      return q ? searchTracksSmart(imgs, q, 500) : imgs;
+    }
+    if (activePlaylist) {
+      return q ? searchTracksSmart(activePlaylist.tracks, q, 500) : activePlaylist.tracks;
+    }
+    const basePool = sourceFilterId ? catalog.filter((t) => t.sourceId === sourceFilterId) : catalog;
+    if (!q) return basePool;
+
+    // Instant local/catalog search (0ms) + progressively merged remote discovery results
+    const localHits = searchTracksSmart(basePool, q, 500);
+    if (!searchResults || searchResults.length === 0) {
+      return localHits;
+    }
+    const seen = new Set(localHits.map((t) => t.id));
+    const merged = [...localHits];
+    for (const remoteTrack of searchResults) {
+      if (sourceFilterId && remoteTrack.sourceId !== sourceFilterId) continue;
+      if (!seen.has(remoteTrack.id)) {
+        seen.add(remoteTrack.id);
+        merged.push(remoteTrack);
+      }
+    }
+    return merged;
+  }, [searchQuery, searchResults, activeTab, activePlaylist, sourceFilterId, catalog]);
 
   const sourceFilterLabel = sourceFilterId
     ? player.getProvider(sourceFilterId)?.descriptor.name ?? null
@@ -3100,15 +3446,51 @@ export default function App() {
   }, [liveAlertBanner]);
 
   const currentIsFav = currentTrack ? playlists.isFavorite(currentTrack.id) : false;
-  const effectivePlaying = ytSnap.active ? ytSnap.playing : audioSnap.playing;
+  const ytIsPrimary = ytSnap.active && !ytSnap.backgroundVisualOnly;
+  const effectivePlaying = ytIsPrimary ? ytSnap.playing : audioSnap.playing;
   const progressValue =
     timePos.duration > 0 ? Math.min(1000, Math.round((timePos.currentTime / timePos.duration) * 1000)) : 0;
 
   const compactChameleon = socialSettings.chameleonEnabled && socialSettings.chameleonCompact;
 
+  // Sources, Dossier, and Repo are accessible only from Full UI (never Reduced Chameleon)
+  useEffect(() => {
+    if (
+      compactChameleon &&
+      (activeTab === 'sources' || activeTab === 'dossier' || activeTab === 'repo')
+    ) {
+      setActiveTab('library');
+    }
+  }, [compactChameleon, activeTab]);
+
+  const handleToggleLibraryLayout = () => {
+    setLibraryViewLayout((prev) => {
+      const next = prev === 'classic' ? 'split' : 'classic';
+      try {
+        localStorage.setItem('fazer_library_layout_v1', next);
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleEnterReducedChameleon = () => {
+    if (activeTab === 'sources' || activeTab === 'dossier' || activeTab === 'repo') {
+      setActiveTab('library');
+    }
+    handleUpdateSocialSettings({ chameleonEnabled: true, chameleonCompact: true });
+  };
+
+  const handleExitChameleonToFullUi = useCallback(() => {
+    handleUpdateSocialSettings({ chameleonEnabled: false, chameleonCompact: false });
+  }, [handleUpdateSocialSettings]);
+
   const handleCloseFazer = () => {
     try {
+      player.persistQueueState(true);
       engine.pause();
+      engine.getBackgroundVideoElement().pause();
       player.youtube.pause();
     } catch {
       // Ignore pause errors during shutdown
@@ -3368,18 +3750,55 @@ export default function App() {
 
           <button
             type="button"
+            onClick={handleToggleLibraryLayout}
+            className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              libraryViewLayout === 'split'
+                ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+            }`}
+            title={
+              libraryViewLayout === 'classic'
+                ? 'Switch to Split-Apart Area List viewtype (keeps adaptive video-to-ad behavior)'
+                : 'Return to Classic viewtype (keeps adaptive video-to-ad behavior)'
+            }
+          >
+            <LayoutPanelLeft className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">
+              {libraryViewLayout === 'classic' ? 'Classic' : 'Split'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() =>
-              handleUpdateSocialSettings({ chameleonEnabled: !socialSettings.chameleonEnabled })
+              handleUpdateSocialSettings({
+                chameleonEnabled: !socialSettings.chameleonEnabled,
+                chameleonCompact: false,
+              })
             }
             className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               socialSettings.chameleonEnabled
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                 : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
             }`}
-            title="Toggle Chameleon translucent desktop overlay strip"
+            title="Toggle Chameleon translucent desktop mode"
           >
             <Eye className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Chameleon</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleEnterReducedChameleon}
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              compactChameleon
+                ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+            }`}
+            title="Reduced Chameleon Mode: two movable opposite-side panels (Queue/Jam + Users/Ad) or single movable Visualizer/Images/Video stage. Double-click to return to Full UI."
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Dual HUD</span>
           </button>
 
           <button
@@ -3415,9 +3834,13 @@ export default function App() {
       </header>
       )}
 
-      {/* Main Workspace: Sidebar (permanent on desktop, slide-over drawer on phones) + Content Viewport */}
+      {/* Main Workspace: Classic (default) or Split-Apart Sidebar + Content Stage */}
       {!compactChameleon && (
-      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+      <div
+        className={`flex-1 min-h-0 flex overflow-hidden relative ${
+          libraryViewLayout === 'split' ? 'lg:gap-2 lg:p-2 bg-[#07080B]' : ''
+        }`}
+      >
         {/* Mobile Drawer Backdrop */}
         {mobileDrawerOpen && (
           <div
@@ -3427,13 +3850,17 @@ export default function App() {
           />
         )}
 
-        {/* Left Navigation & Expanded Queue Sidebar */}
+        {/* Left Queue & Sources Panel */}
         <aside
           className={`${
             mobileDrawerOpen
-              ? 'fixed inset-y-0 left-0 z-50 w-[min(340px,88vw)] flex shadow-2xl pt-safe pb-safe'
+              ? 'fixed inset-y-0 left-0 z-50 w-[min(320px,86vw)] flex shadow-2xl pt-safe pb-safe border-r border-white/[0.08]'
               : 'hidden'
-          } lg:static lg:z-auto lg:flex lg:w-80 xl:w-[340px] shrink-0 border-r border-white/[0.07] fazer-rail flex-col overflow-hidden px-4 py-4 gap-4`}
+          } lg:static lg:z-auto lg:flex shrink-0 fazer-rail flex-col overflow-hidden ${
+            libraryViewLayout === 'split'
+              ? 'lg:w-52 xl:w-[244px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
+              : 'lg:w-80 xl:w-[340px] border-r border-white/[0.07] px-4 py-4 gap-4'
+          }`}
         >
           {/* Mobile Drawer Close Header */}
           <div className="flex lg:hidden items-center justify-between pb-2 border-b border-white/[0.07] shrink-0">
@@ -3624,9 +4051,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      player.queue.clearQueue();
+                      player.clearQueue();
                       setActiveQueuePlaylistId(null);
-                      setQueueSnap(player.getQueueSnapshot());
                     }}
                     className="text-[11px] text-[#6B7280] hover:text-[#D1D5DB]"
                     title="Remove queued tracks to start a fresh queue"
@@ -3778,10 +4204,15 @@ export default function App() {
             )}
           </section>
 
-          {/* Play Mode Segmented Selector — Anchored at Bottom */}
-          <section className="shrink-0 pt-3 border-t border-white/[0.07] space-y-2">
-            <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">Play Mode</h2>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.06]">
+          {/* Play Mode Segmented Selector — High-Contrast in Chameleon Mode */}
+          <section className="shrink-0 pt-3 border-t border-white/[0.07] space-y-2 fazer-playmode-box">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-display font-semibold text-[#D1D5DB]">Play Mode</h2>
+              <span className="font-mono text-[10px] text-[#E08E45] font-semibold">
+                {MODE_LABELS[queueSnap.mode]}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
               {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
                 <button
                   key={mode}
@@ -3792,8 +4223,8 @@ export default function App() {
                   }}
                   className={`py-1.5 px-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
                     queueSnap.mode === mode
-                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                      : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
+                      : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
                   }`}
                   title={MODE_HINTS[mode]}
                 >
@@ -3801,14 +4232,22 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <p className="text-[11px] text-[#6B7280] leading-relaxed">
+            <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
               {MODE_HINTS[queueSnap.mode]}
             </p>
           </section>
         </aside>
 
         {/* Primary View Stage */}
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden fazer-stage">
+        <main
+          className={`flex-1 min-w-0 flex flex-col overflow-hidden ${
+            activeTab === 'library' || activeTab === 'images'
+              ? ''
+              : libraryViewLayout === 'split'
+                ? 'lg:rounded-xl lg:border lg:border-white/[0.08] fazer-stage'
+                : 'fazer-stage'
+          }`}
+        >
           {(activeTab === 'library' || activeTab === 'images') && (
             <LibraryView
               key={activeTab === 'images' ? 'images-tab' : 'library-tab'}
@@ -3820,7 +4259,7 @@ export default function App() {
               inActiveJam={inActiveJam}
               onSetRepeatMode={handleSetRepeatMode}
               onSetLoopCount={handleSetLoopCount}
-              tracks={activeTab === 'images' ? catalog : displayedTracks}
+              tracks={displayedTracks}
               fullCatalog={catalog}
               currentTrack={currentTrack}
               isPlaying={effectivePlaying}
@@ -3899,7 +4338,12 @@ export default function App() {
               auditionSeconds={socialSettings.auditionSeconds}
               publicProfiles={publicProfiles}
               myUid={user?.uid ?? null}
+              isUserOnline={Boolean(user)}
+              videoAdMode={videoAdMode}
+              adPlaying={ytSnap.commercialDetected}
+              onSignInRequest={() => setAuthModalOpen(true)}
               onOpenProxyRoom={handleOpenProxyRoom}
+              layoutMode={libraryViewLayout}
               onNotify={(msg) => showNotice(msg)}
             />
           )}
@@ -4021,6 +4465,9 @@ export default function App() {
                 onLoopSelectionInfinitely={handleLoopSelectionInfinitely}
                 onOpenSettings={() => setSettingsOpen(true)}
                 onOpenProxyRoom={handleOpenProxyRoom}
+                onOpenWindowStream={() => setWindowStreamPickerOpen(true)}
+                windowStreamActive={windowStreamStatus.active}
+                windowStreamRecording={windowStreamStatus.recording}
                 onNotify={(msg, tone) => showNotice(msg, tone)}
               />
             </ErrorBoundary>
@@ -4061,18 +4508,20 @@ export default function App() {
       <YouTubeDock
         controller={player.youtube}
         snapshot={ytSnap}
-        currentTrack={currentTrack}
+        currentTrack={ytSnap.backgroundVisualOnly ? player.getActiveYouTubeTrack() : currentTrack}
         onStop={() => player.youtube.hardStop()}
         onVideoEnded={() => setActiveTab('visualizer')}
         onSendTrackToFaze={handleSendTrackToFaze}
+        onVideoDisplayChange={setYtVideoDisplay}
       />
 
-      {/* Unified Floating Media Viewer Dock (Local & Direct Videos + Special Images Viewer) */}
+      {/* Unified Floating Media Viewer Dock (suppressed only when Reduced Chameleon Single Stage directly hosts the <video> element) */}
+      {!(compactChameleon && minimalStageOwnsVideo) && (
       <MediaViewerDock
         engine={engine}
         audioSnap={audioSnap}
-        currentVideoTrack={currentTrack}
-        youtubeActive={ytSnap.active}
+        currentVideoTrack={audioSnap.bgVideoActive ? player.getActiveDirectVideoTrack() : currentTrack}
+        youtubeActive={ytIsPrimary}
         activeImage={activeImage}
         activeImageUrl={activeImageUrl}
         imageIndex={activeImageIndex}
@@ -4083,7 +4532,13 @@ export default function App() {
           setActiveImage(null);
           setActiveImageUrl(null);
         }}
-        onStopVideo={() => engine.stop()}
+        onStopVideo={() => {
+          if (engine.getSnapshot().bgVideoActive) {
+            engine.stopBackgroundVideo();
+          } else {
+            engine.stop();
+          }
+        }}
         onVideoEnded={() => setActiveTab('visualizer')}
         onSendTrackToFaze={handleSendTrackToFaze}
         repeatMode={queueSnap.repeatMode}
@@ -4091,6 +4546,38 @@ export default function App() {
         inActiveJam={inActiveJam}
         onCycleRepeatMode={handleCycleRepeatMode}
         onSetLoopCount={handleSetLoopCount}
+        onVideoDisplayChange={setMediaVideoDisplay}
+      />
+      )}
+
+      {/* Window Stream Studio: Single-App Picker, Video-like Transparent Guest Overlay & Eyeball Safeguard */}
+      <WindowStreamStudio
+        pickerOpen={windowStreamPickerOpen}
+        onClosePicker={() => setWindowStreamPickerOpen(false)}
+        onOpenPicker={() => setWindowStreamPickerOpen(true)}
+        activeTab={activeTab}
+        onSwitchAppTab={(tab) => setActiveTab(tab)}
+        activeJam={activeJam}
+        musicTrackActive={
+          audioSnap.playing &&
+          Boolean(currentTrack) &&
+          currentTrack?.mediaKind !== 'video' &&
+          !ytIsPrimary
+        }
+        defaultDetectionLevel={
+          socialSettings.safetyStrictness === 'family'
+            ? 'strict'
+            : socialSettings.safetyStrictness === 'relaxed'
+              ? 'relaxed'
+              : 'standard'
+        }
+        joinSignal={windowStreamJoinSignal}
+        onStreamStarted={handleWindowStreamStarted}
+        onStreamEnded={() => setActiveStreamInvite(null)}
+        onRecordingCreated={(file) => void handleWindowRecordingCreated(file)}
+        onPlayRecordedFile={(file) => void handlePlayRecordedFile(file)}
+        onStatusChange={setWindowStreamStatus}
+        onNotify={(msg, tone) => showNotice(msg, tone)}
       />
 
       {/* Active Audition Snippet Preview Banner */}
@@ -4129,20 +4616,127 @@ export default function App() {
         </div>
       )}
 
-      {/* Chameleon Transparent Rim-Gleam Desktop Fixture HUD (On-Top / Behind / Normal choice) */}
-      {socialSettings.chameleonEnabled && (
+      {/* Reduced Chameleon Mode: Movable Dual Panels (Library / Jams) OR Single Movable Stage Window (Visualizer/Games, Images, Video) */}
+      {compactChameleon && (
+        <ChameleonMinimalOverlay
+          brandName={socialSettings.brandName}
+          activeTab={
+            activeTab === 'jams' || activeTab === 'visualizer' || activeTab === 'images'
+              ? activeTab
+              : 'library'
+          }
+          onSwitchTab={(tab) => setActiveTab(tab)}
+          onExitToFullUi={handleExitChameleonToFullUi}
+          onCloseApp={handleCloseFazer}
+          socialSettings={socialSettings}
+          onUpdateSocialSettings={handleUpdateSocialSettings}
+          engine={engine}
+          audioSnap={audioSnap}
+          ytSnap={ytSnap}
+          queueSnap={queueSnap}
+          currentTrack={currentTrack}
+          currentTrackAttachedMessage={currentTrackAttachedMessage}
+          showBlinkedMsg={showBlinkedMsg}
+          effectivePlaying={effectivePlaying}
+          timePos={timePos}
+          inActiveJam={inActiveJam}
+          onTogglePlayPause={() => void player.togglePlayPause()}
+          onPrev={() => void player.prev()}
+          onNext={() => void player.next()}
+          onSeek={(sec) => player.seek(sec)}
+          onVolumeChange={(v) => {
+            player.setVolume(v);
+            saveSettings({ volume: v });
+          }}
+          onToggleMute={() => player.setMuted(!audioSnap.muted)}
+          onSetPlayMode={(mode) => {
+            player.setMode(mode);
+            saveSettings({ playMode: mode });
+          }}
+          onSetRepeatMode={handleSetRepeatMode}
+          onSetLoopCount={handleSetLoopCount}
+          onPlayTrack={(t, list) =>
+            void (list && list.length > 0 ? player.playTrackInList(t, list) : player.playTrack(t))
+          }
+          savedPlaylists={savedPlaylists}
+          activeQueuePlaylistId={activeQueuePlaylistId}
+          activeJam={activeJam}
+          jamMessages={jamMessages}
+          onUsePlaylistAsQueue={handleUsePlaylistAsQueue}
+          publicProfiles={publicProfiles}
+          myUid={user?.uid ?? null}
+          isUserOnline={Boolean(user)}
+          adPlaying={ytSnap.commercialDetected}
+          videoAdMode={videoAdMode}
+          onSignInRequest={() => setAuthModalOpen(true)}
+          onOpenProxyRoom={handleOpenProxyRoom}
+          visualizerId={visualizerId}
+          visualizerQuality={visualizerQuality}
+          furniture={furniture}
+          avatarStyle={avatarStyle}
+          avatarColor={avatarColor}
+          peekingProfile={peekingProfile}
+          onSelectVisualizer={(id) => {
+            setVisualizerId(id);
+            saveSettings({ visualizerId: id });
+          }}
+          onSelectQuality={(q) => {
+            setVisualizerQuality(q);
+            saveSettings({ visualizerQuality: q });
+          }}
+          onEqBandChange={(idx, db) => {
+            engine.setEqBand(idx, db);
+            saveSettings({ eqGains: engine.getSnapshot().eqGains });
+          }}
+          onPresetSelect={(preset) => {
+            engine.setEqGains(EQ_PRESETS[preset].gains);
+            saveSettings({ eqGains: EQ_PRESETS[preset].gains });
+          }}
+          onCrossfadeToggle={(enabled) => {
+            player.setCrossfadeEnabled(enabled);
+            saveSettings({ crossfadeEnabled: enabled });
+          }}
+          onCrossfadeSecondsChange={(sec) => {
+            player.setCrossfadeSeconds(sec);
+            saveSettings({ crossfadeSeconds: sec });
+          }}
+          onOpenAddToMenu={handleOpenAddToMenu}
+          onUpdateFurniture={handleUpdateFurniture}
+          onUpdateAvatar={handleUpdateAvatar}
+          onExitPeek={() => setPeekingProfile(null)}
+          onPlayVisitorSong={handlePlayVisitorSong}
+          imageCatalog={imageCatalog}
+          activeImage={activeImage}
+          activeImageUrl={activeImageUrl}
+          onOpenImage={handleOpenImage}
+          onPrevImage={handlePrevImage}
+          onNextImage={handleNextImage}
+          onResolveImageUrl={handleResolveImageUrl}
+          videoCatalog={videoCatalog}
+          activeDirectVideoTrack={
+            audioSnap.bgVideoActive ? player.getActiveDirectVideoTrack() : currentTrack
+          }
+          onStageVideoModeChange={setMinimalStageOwnsVideo}
+        />
+      )}
+
+      {/* Chameleon Transparent Rim-Gleam Desktop Fixture HUD (Full Chameleon mode — high-contrast Play Mode + Dual Panels button) */}
+      {socialSettings.chameleonEnabled && !compactChameleon && (
         <div
           style={{
-            backgroundColor: `rgba(var(--theme-rail-rgb), ${Math.max(0.28, socialSettings.chameleonOpacity)})`,
-            borderColor: 'rgba(var(--theme-accent-rgb), 0.55)',
+            backgroundColor: `rgba(var(--theme-rail-rgb), ${Math.max(0.55, socialSettings.chameleonOpacity)})`,
+            borderColor: 'rgba(var(--theme-accent-rgb), 0.6)',
           }}
-          className={`${
-            compactChameleon
-              ? 'fixed inset-x-4 top-4 z-40'
-              : 'fixed bottom-24 left-6 z-30 w-[min(520px,calc(100%-48px))]'
-          } rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.22)] px-3.5 py-2.5 text-xs space-y-2`}
+          className="fixed bottom-24 left-6 z-30 w-[min(560px,calc(100%-48px))] rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.25)] px-3.5 py-2.5 text-xs space-y-2"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div
+            onDoubleClick={(e) => {
+              if ((e.target as HTMLElement).closest('button, input')) return;
+              handleExitChameleonToFullUi();
+            }}
+            className="flex items-center justify-between gap-2"
+            title="Double-click bar to exit Chameleon back to normal Full UI"
+          >
             <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
@@ -4157,7 +4751,7 @@ export default function App() {
                 className="flex items-center gap-2 min-w-0 cursor-move select-none"
                 title="Drag window (Tauri Desktop)"
               >
-                <GripHorizontal className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+                <GripHorizontal className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
                 <span className="font-mono text-[10px] uppercase tracking-wider text-[#E08E45] shrink-0">
                   Chameleon
                 </span>
@@ -4178,7 +4772,7 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              <div className="inline-flex items-center rounded bg-black/40 border border-white/10 p-0.5 text-[10px]">
+              <div className="inline-flex items-center rounded bg-black/60 border border-white/15 p-0.5 text-[10px]">
                 {(
                   [
                     ['top', 'On Top'],
@@ -4193,15 +4787,8 @@ export default function App() {
                     className={`px-1.5 py-0.5 rounded transition-colors whitespace-nowrap ${
                       socialSettings.chameleonLayer === layer
                         ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                        : 'text-[#9CA3AF] hover:text-white'
+                        : 'text-[#D1D5DB] hover:text-white'
                     }`}
-                    title={
-                      layer === 'top'
-                        ? 'Float transparently on top of other desktop windows'
-                        : layer === 'bottom'
-                          ? 'Pin transparently behind other desktop windows'
-                          : 'Standard window Z-order'
-                    }
                   >
                     {label}
                   </button>
@@ -4209,21 +4796,17 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() =>
-                  handleUpdateSocialSettings({ chameleonCompact: !socialSettings.chameleonCompact })
-                }
-                className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[10px] text-[#D1D5DB] hover:text-white inline-flex items-center gap-1 whitespace-nowrap"
-                title={compactChameleon ? 'Restore full translucent studio' : 'Collapse to slim transparent HUD fixture'}
+                onClick={handleEnterReducedChameleon}
+                className="px-2 py-0.5 rounded bg-[#E08E45]/20 border border-[#E08E45]/55 text-[10px] font-semibold text-[#F5CFA0] hover:bg-[#E08E45] hover:text-[#0B0C0E] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                title="Reduce UI into movable opposite-side Dual Panels or single Stage window"
               >
-                <Layers className="w-3 h-3" />
-                <span>{compactChameleon ? 'Full' : 'Compact'}</span>
+                <Columns2 className="w-3 h-3" />
+                <span>Dual HUD</span>
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  handleUpdateSocialSettings({ chameleonEnabled: false, chameleonCompact: false })
-                }
-                className="text-[#9CA3AF] hover:text-white p-0.5"
+                onClick={handleExitChameleonToFullUi}
+                className="text-[#D1D5DB] hover:text-white p-0.5"
                 title="Exit Chameleon mode"
               >
                 <X className="w-3.5 h-3.5" />
@@ -4232,42 +4815,41 @@ export default function App() {
           </div>
 
           {jamMessages.length > 0 && (
-            <div className="font-mono text-[11px] text-[#D1D5DB] truncate border-t border-white/[0.08] pt-1.5">
+            <div className="font-mono text-[11px] text-[#E5E7EB] truncate border-t border-white/[0.1] pt-1.5">
               <span className="text-[#E08E45]">{jamMessages[jamMessages.length - 1].authorName}:</span>{' '}
               {jamMessages[jamMessages.length - 1].text}
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-            <div className="flex items-center gap-2 text-[11px] text-[#9CA3AF] min-w-0">
-              <button
-                type="button"
-                onClick={() => void player.prev()}
-                className="p-1 rounded hover:bg-white/10 text-[#D1D5DB]"
-                aria-label="Previous"
-              >
-                <SkipBack className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => void player.togglePlayPause()}
-                className="p-1 rounded bg-[#E08E45] text-[#0B0C0E]"
-                aria-label={effectivePlaying ? 'Pause' : 'Play'}
-              >
-                {effectivePlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => void player.next()}
-                className="p-1 rounded hover:bg-white/10 text-[#D1D5DB]"
-                aria-label="Next"
-              >
-                <SkipForward className="w-3.5 h-3.5" />
-              </button>
-              <span className="truncate">Next: {queueSnap.upNext[0]?.title || '—'}</span>
+          {/* High-Contrast Play Mode Row directly visible in Chameleon */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.1]">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[10px] font-display font-semibold uppercase tracking-wider text-[#F3F4F6]">
+                Play Mode
+              </span>
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-black/75 border border-white/15">
+                {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => {
+                      player.setMode(mode);
+                      saveSettings({ playMode: mode });
+                    }}
+                    className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors whitespace-nowrap ${
+                      queueSnap.mode === mode
+                        ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                        : 'text-[#D1D5DB] hover:text-white'
+                    }`}
+                  >
+                    {MODE_LABELS[mode]}
+                  </button>
+                ))}
+              </div>
             </div>
+
             <div className="flex items-center gap-3 shrink-0">
-              <label className="inline-flex items-center gap-1.5 text-[10px] text-[#9CA3AF]">
+              <label className="inline-flex items-center gap-1.5 text-[10px] text-[#D1D5DB]">
                 <span>Glass</span>
                 <input
                   type="range"
@@ -4282,7 +4864,7 @@ export default function App() {
                   aria-label="Chameleon transparency"
                 />
               </label>
-              <label className="inline-flex items-center gap-1.5 text-[10px] text-[#9CA3AF]">
+              <label className="inline-flex items-center gap-1.5 text-[10px] text-[#D1D5DB]">
                 <span>Vol</span>
                 <input
                   type="range"
@@ -4299,6 +4881,39 @@ export default function App() {
                 />
               </label>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <div className="flex items-center gap-2 text-[11px] text-[#D1D5DB] min-w-0">
+              <button
+                type="button"
+                onClick={() => void player.prev()}
+                className="p-1 rounded hover:bg-white/10 text-[#F3F4F6]"
+                aria-label="Previous"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void player.togglePlayPause()}
+                className="p-1 rounded bg-[#E08E45] text-[#0B0C0E]"
+                aria-label={effectivePlaying ? 'Pause' : 'Play'}
+              >
+                {effectivePlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void player.next()}
+                className="p-1 rounded hover:bg-white/10 text-[#F3F4F6]"
+                aria-label="Next"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+              </button>
+              <span className="truncate">Next: {queueSnap.upNext[0]?.title || '—'}</span>
+            </div>
+            <span className="text-[10px] text-[#9CA3AF] shrink-0">
+              Double-click header for Full UI
+            </span>
           </div>
         </div>
       )}
@@ -4356,6 +4971,8 @@ export default function App() {
           transferControllersRef.current.delete(id);
           void deleteFazeShare(id).catch(() => {});
         }}
+        activeStreamInvite={activeStreamInvite}
+        onJoinWindowStream={(mode) => handleJoinWindowStream(mode, activeStreamInvite)}
       />
 
       {/* Unified Sign-In & FAZE Accounts Modal */}
@@ -4392,6 +5009,15 @@ export default function App() {
               <div className="text-[11px] text-[#9CA3AF] mt-0.5 leading-relaxed">
                 {liveAlertBanner.body}
               </div>
+              {liveAlertBanner.actionKind === 'join-window-stream' &&
+                liveAlertBanner.streamInvite && (
+                  <div className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>
+                      XXX Protection: {STREAM_DETECTION_META[liveAlertBanner.streamInvite.detectionLevel].label}
+                    </span>
+                  </div>
+                )}
             </div>
             <button
               type="button"
@@ -4402,7 +5028,31 @@ export default function App() {
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {liveAlertBanner.actionKind === 'join-window-stream' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleJoinWindowStream('blur', liveAlertBanner.streamInvite ?? activeStreamInvite)
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Safeguard Eyeballs &amp; Join</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleJoinWindowStream('off', liveAlertBanner.streamInvite ?? activeStreamInvite)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#38BDF8] text-[#0B0C0E] hover:bg-[#7DD3FC]"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>Click to Join</span>
+                </button>
+              </>
+            )}
             {liveAlertBanner.actionKind === 'stream-send' && liveAlertBanner.share && (
               <button
                 type="button"
@@ -4444,7 +5094,7 @@ export default function App() {
               >
                 Open Jams
               </button>
-            ) : (
+            ) : liveAlertBanner.actionKind === 'join-window-stream' ? null : (
               <button
                 type="button"
                 onClick={() => {

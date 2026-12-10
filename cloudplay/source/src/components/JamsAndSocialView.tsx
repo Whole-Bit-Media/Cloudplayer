@@ -103,6 +103,9 @@ interface JamsAndSocialViewProps {
   onLoopSelectionInfinitely: (tracks: Track[]) => void;
   onOpenSettings: () => void;
   onOpenProxyRoom: (profile?: PublicProfileDoc) => void;
+  onOpenWindowStream?: () => void;
+  windowStreamActive?: boolean;
+  windowStreamRecording?: boolean;
   onNotify: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
@@ -170,6 +173,9 @@ export function JamsAndSocialView({
   onLoopSelectionInfinitely,
   onOpenSettings,
   onOpenProxyRoom,
+  onOpenWindowStream,
+  windowStreamActive,
+  windowStreamRecording,
   onNotify,
 }: JamsAndSocialViewProps) {
   const [subtab, setSubtab] = useState<SocialSubtab>('jams');
@@ -645,6 +651,9 @@ export function JamsAndSocialView({
           onAuditionTrack={onAuditionTrack}
           onOpenProxyRoom={onOpenProxyRoom}
           onOpenSettings={onOpenSettings}
+          onOpenWindowStream={onOpenWindowStream}
+          windowStreamActive={windowStreamActive}
+          windowStreamRecording={windowStreamRecording}
           onNotify={onNotify}
         />
       ) : (

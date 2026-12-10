@@ -330,6 +330,202 @@ export function saveSettings(partial: Partial<PersistedSettings>): void {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Persisted Queue State (survives reloads & crashes)                         */
+/* -------------------------------------------------------------------------- */
+
+const QUEUE_STATE_KEY = 'cloudplay_v08_queue_state';
+
+export interface PersistedQueueState {
+  version: 1;
+  savedAt: number;
+  mode: 'playlist' | 'random' | 'sources';
+  repeatMode: 'off' | 'all' | 'one';
+  loopCount: number;
+  loopsCompleted: number;
+  passTracksRemaining: number;
+  current: Track | null;
+  upNext: Track[];
+  past: Track[];
+  manualQueue: Track[];
+  selectionLoopTracks: Track[] | null;
+  currentTimeSec: number;
+  durationSec: number;
+  activeQueuePlaylistId: string | null;
+  enabledSourceIds: string[];
+}
+
+function sanitizeTrackForQueueStorage(track: Track): Track {
+  const artworkUrl =
+    track.artworkUrl &&
+    !track.artworkUrl.startsWith('blob:') &&
+    (!track.artworkUrl.startsWith('data:') || track.artworkUrl.length <= 16_384)
+      ? track.artworkUrl
+      : undefined;
+  const streamHint =
+    track.streamHint && !track.streamHint.startsWith('blob:') ? track.streamHint : undefined;
+
+  return {
+    id: track.id,
+    sourceId: track.sourceId,
+    sourceName: track.sourceName,
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    durationSec: track.durationSec,
+    artworkUrl,
+    genre: track.genre,
+    format: track.format,
+    bitrateKbps: track.bitrateKbps,
+    mediaKind: track.mediaKind,
+    isLiveStream: track.isLiveStream,
+    addedAt: track.addedAt,
+    fileModifiedAt: track.fileModifiedAt,
+    streamHint,
+    youtubeVideoId: track.youtubeVideoId,
+    youtubePlaylistId: track.youtubePlaylistId,
+    matchKey: track.matchKey,
+    previewUrl: track.previewUrl && !track.previewUrl.startsWith('blob:') ? track.previewUrl : undefined,
+    sourceOrigin: track.sourceOrigin,
+    sourceUrl: track.sourceUrl,
+    isVariousArtists: track.isVariousArtists,
+    isUntitledOrNumbered: track.isUntitledOrNumbered,
+  };
+}
+
+function isValidStoredTrack(value: unknown): value is Track {
+  if (!value || typeof value !== 'object') return false;
+  const t = value as Partial<Track>;
+  return (
+    typeof t.id === 'string' &&
+    t.id.length > 0 &&
+    typeof t.sourceId === 'string' &&
+    typeof t.title === 'string'
+  );
+}
+
+function sanitizeTrackList(tracks: Track[], maxLen: number): Track[] {
+  return tracks.slice(0, maxLen).map(sanitizeTrackForQueueStorage);
+}
+
+export function saveQueueState(state: PersistedQueueState): void {
+  const buildPayload = (caps: { upNext: number; manual: number; past: number; sel: number }) => ({
+    version: 1 as const,
+    savedAt: state.savedAt || Date.now(),
+    mode: state.mode,
+    repeatMode: state.repeatMode,
+    loopCount: state.loopCount,
+    loopsCompleted: state.loopsCompleted,
+    passTracksRemaining: state.passTracksRemaining,
+    current: state.current ? sanitizeTrackForQueueStorage(state.current) : null,
+    upNext: sanitizeTrackList(state.upNext, caps.upNext),
+    past: state.past.slice(-caps.past).map(sanitizeTrackForQueueStorage),
+    manualQueue: sanitizeTrackList(state.manualQueue, caps.manual),
+    selectionLoopTracks: state.selectionLoopTracks
+      ? sanitizeTrackList(state.selectionLoopTracks, caps.sel)
+      : null,
+    currentTimeSec:
+      Number.isFinite(state.currentTimeSec) && state.currentTimeSec > 0 ? state.currentTimeSec : 0,
+    durationSec:
+      Number.isFinite(state.durationSec) && state.durationSec > 0 ? state.durationSec : 0,
+    activeQueuePlaylistId: state.activeQueuePlaylistId ?? null,
+    enabledSourceIds: Array.isArray(state.enabledSourceIds) ? state.enabledSourceIds : [],
+  });
+
+  try {
+    const primary = buildPayload({ upNext: 300, manual: 500, past: 40, sel: 300 });
+    localStorage.setItem(QUEUE_STATE_KEY, JSON.stringify(primary));
+  } catch {
+    // Retry with smaller caps if browser localStorage quota is tight
+    try {
+      const compact = buildPayload({ upNext: 80, manual: 120, past: 15, sel: 80 });
+      localStorage.setItem(QUEUE_STATE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+}
+
+export function loadQueueState(): PersistedQueueState | null {
+  try {
+    const raw = localStorage.getItem(QUEUE_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedQueueState>;
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const mode =
+      parsed.mode === 'playlist' || parsed.mode === 'random' || parsed.mode === 'sources'
+        ? parsed.mode
+        : 'playlist';
+    const repeatMode =
+      parsed.repeatMode === 'off' || parsed.repeatMode === 'all' || parsed.repeatMode === 'one'
+        ? parsed.repeatMode
+        : 'all';
+
+    const current = isValidStoredTrack(parsed.current) ? parsed.current : null;
+    const upNext = Array.isArray(parsed.upNext) ? parsed.upNext.filter(isValidStoredTrack) : [];
+    const past = Array.isArray(parsed.past) ? parsed.past.filter(isValidStoredTrack) : [];
+    const manualQueue = Array.isArray(parsed.manualQueue)
+      ? parsed.manualQueue.filter(isValidStoredTrack)
+      : [];
+    const selectionLoopTracks = Array.isArray(parsed.selectionLoopTracks)
+      ? parsed.selectionLoopTracks.filter(isValidStoredTrack)
+      : null;
+
+    return {
+      version: 1,
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+      mode,
+      repeatMode,
+      loopCount:
+        typeof parsed.loopCount === 'number' && Number.isFinite(parsed.loopCount)
+          ? Math.max(0, Math.min(999, Math.floor(parsed.loopCount)))
+          : 0,
+      loopsCompleted:
+        typeof parsed.loopsCompleted === 'number' && Number.isFinite(parsed.loopsCompleted)
+          ? Math.max(0, Math.floor(parsed.loopsCompleted))
+          : 0,
+      passTracksRemaining:
+        typeof parsed.passTracksRemaining === 'number' && Number.isFinite(parsed.passTracksRemaining)
+          ? Math.max(0, Math.floor(parsed.passTracksRemaining))
+          : upNext.length,
+      current,
+      upNext,
+      past,
+      manualQueue,
+      selectionLoopTracks:
+        selectionLoopTracks && selectionLoopTracks.length > 0 ? selectionLoopTracks : null,
+      currentTimeSec:
+        typeof parsed.currentTimeSec === 'number' &&
+        Number.isFinite(parsed.currentTimeSec) &&
+        parsed.currentTimeSec > 0
+          ? parsed.currentTimeSec
+          : 0,
+      durationSec:
+        typeof parsed.durationSec === 'number' &&
+        Number.isFinite(parsed.durationSec) &&
+        parsed.durationSec > 0
+          ? parsed.durationSec
+          : 0,
+      activeQueuePlaylistId:
+        typeof parsed.activeQueuePlaylistId === 'string' ? parsed.activeQueuePlaylistId : null,
+      enabledSourceIds: Array.isArray(parsed.enabledSourceIds)
+        ? parsed.enabledSourceIds.filter((s): s is string => typeof s === 'string')
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearQueueState(): void {
+  try {
+    localStorage.removeItem(QUEUE_STATE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Native Source Like Sync Ledger (tracks sync state back to native sources)  */
 /* -------------------------------------------------------------------------- */
 

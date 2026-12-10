@@ -573,6 +573,112 @@ export class PlayQueue {
     };
   }
 
+  hasActiveQueue(): boolean {
+    return Boolean(
+      this.current ||
+        this.upNext.length > 0 ||
+        this.manualQueue.length > 0 ||
+        (this.selectionLoopTracks && this.selectionLoopTracks.length > 0)
+    );
+  }
+
+  exportState(): {
+    mode: PlayMode;
+    repeatMode: RepeatMode;
+    loopCount: number;
+    loopsCompleted: number;
+    passTracksRemaining: number;
+    current: Track | null;
+    upNext: Track[];
+    past: Track[];
+    manualQueue: Track[];
+    selectionLoopTracks: Track[] | null;
+  } {
+    return {
+      mode: this.mode,
+      repeatMode: this.repeatMode,
+      loopCount: this.loopCount,
+      loopsCompleted: this.loopsCompleted,
+      passTracksRemaining: this.passTracksRemaining,
+      current: this.current,
+      upNext: [...this.upNext],
+      past: [...this.past],
+      manualQueue: [...this.manualQueue],
+      selectionLoopTracks: this.selectionLoopTracks ? [...this.selectionLoopTracks] : null,
+    };
+  }
+
+  restoreState(data: {
+    mode: PlayMode;
+    repeatMode: RepeatMode;
+    loopCount: number;
+    loopsCompleted: number;
+    passTracksRemaining: number;
+    current: Track | null;
+    upNext: Track[];
+    past: Track[];
+    manualQueue: Track[];
+    selectionLoopTracks: Track[] | null;
+  }): void {
+    this.mode = data.mode;
+    this.repeatMode = data.repeatMode;
+    this.loopCount = Number.isFinite(data.loopCount)
+      ? Math.max(0, Math.min(999, Math.floor(data.loopCount)))
+      : 0;
+    this.loopsCompleted = Number.isFinite(data.loopsCompleted)
+      ? Math.max(0, Math.floor(data.loopsCompleted))
+      : 0;
+    this.current = data.current;
+    this.upNext = [...data.upNext];
+    this.past = data.past.slice(-100);
+    this.manualQueue = [...data.manualQueue];
+    this.selectionLoopTracks =
+      data.selectionLoopTracks && data.selectionLoopTracks.length > 0
+        ? [...data.selectionLoopTracks]
+        : null;
+    this.passTracksRemaining = Number.isFinite(data.passTracksRemaining)
+      ? Math.max(0, Math.floor(data.passTracksRemaining))
+      : this.upNext.length;
+  }
+
+  /**
+   * Refreshes restored track objects with live catalog entries (artwork, metadata, handles)
+   * without disturbing the saved queue order.
+   */
+  rehydrateTracks(catalog: Track[]): boolean {
+    if (catalog.length === 0) return false;
+    const byId = new Map<string, Track>();
+    for (const t of catalog) {
+      byId.set(t.id, t);
+    }
+    let updated = false;
+    const resolve = (t: Track): Track => {
+      const live = byId.get(t.id);
+      if (live && live !== t) {
+        updated = true;
+        return live;
+      }
+      return t;
+    };
+
+    if (this.current) {
+      this.current = resolve(this.current);
+    }
+    if (this.upNext.length > 0) {
+      this.upNext = this.upNext.map(resolve);
+    }
+    if (this.past.length > 0) {
+      this.past = this.past.map(resolve);
+    }
+    if (this.manualQueue.length > 0) {
+      this.manualQueue = this.manualQueue.map(resolve);
+    }
+    if (this.selectionLoopTracks && this.selectionLoopTracks.length > 0) {
+      this.selectionLoopTracks = this.selectionLoopTracks.map(resolve);
+    }
+    return updated;
+  }
+
   private shuffle<T>(arr: T[]): T[] {
     const copy = [...arr];
     for (let i = copy.length - 1; i > 0; i--) {

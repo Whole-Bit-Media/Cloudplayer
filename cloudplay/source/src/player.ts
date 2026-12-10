@@ -2,8 +2,9 @@ import { IAudioEngine } from './audio/types';
 import { YouTubeDeckController } from './audio/youtubeDeck';
 import { PlayMode, PlayQueue, QueueSnapshot, RepeatMode } from './queue/queue';
 import { findAlternateCopies } from './sources/match';
+import { searchTracksSmart } from './sources/search';
 import { MusicSourceProvider, Track } from './sources/types';
-import { HistoryStore } from './storage/stores';
+import { HistoryStore, loadQueueState, saveQueueState } from './storage/stores';
 
 export interface PlayerNotice {
   id: number;
@@ -36,6 +37,14 @@ export class CloudPlayer {
   private noticeSeq = 0;
   private jamLoopLocked = false;
   private autoAdvanceInFlight = false;
+  private activeYouTubeTrack: Track | null = null;
+  private activeDirectVideoTrack: Track | null = null;
+  private activeQueuePlaylistId: string | null = null;
+  private pendingResumePositionSec = 0;
+  private pendingResumeDurationSec = 0;
+  private queuePersistenceReady = false;
+  private lastQueuePersistAt = 0;
+  private wasAudioPlaying = false;
 
   constructor(
     readonly audio: IAudioEngine,
@@ -51,6 +60,17 @@ export class CloudPlayer {
       if (this.queue.hasNext({ isAutoAdvance: true, suppressLoop: this.jamLoopLocked })) {
         void this.next(false, true);
       }
+    });
+
+    this.audio.on('timeupdate', () => {
+      this.persistQueueState(false);
+    });
+
+    this.audio.on('state', (snap) => {
+      if (this.wasAudioPlaying && !snap.playing) {
+        this.persistQueueState(true);
+      }
+      this.wasAudioPlaying = snap.playing;
     });
 
     this.youtube.setCallbacks({
@@ -76,7 +96,10 @@ export class CloudPlayer {
       onNotice: (msg, tone) => this.emitNotice(msg, tone),
     });
 
-    this.youtube.subscribe(() => this.notify());
+    this.youtube.subscribe(() => {
+      this.persistQueueState(false);
+      this.notifyListenersOnly();
+    });
     this.syncDeckLoopState();
   }
 
@@ -85,7 +108,7 @@ export class CloudPlayer {
     if (provider.authState() === 'connected') {
       this.enabledSourceIds.add(provider.descriptor.id);
     }
-    this.notify();
+    this.notifyListenersOnly();
   }
 
   getProviders(): MusicSourceProvider[] {
@@ -122,9 +145,128 @@ export class CloudPlayer {
       })
     );
     this.allTracks = lists.flat();
-    this.queue.rebuildUpNext(this.getActivePool());
+    if (this.queue.hasActiveQueue()) {
+      // Preserve restored or user-curated queue order while refreshing live metadata/handles
+      this.queue.rehydrateTracks(this.allTracks);
+    } else {
+      this.queue.rebuildUpNext(this.getActivePool());
+    }
+    this.syncDeckLoopState();
     this.notify();
     return this.allTracks;
+  }
+
+  /**
+   * Restores the previously saved queue state (current track, upNext, past, manual queue,
+   * selection loop, play/repeat mode, enabled sources, and playback position) after a reload or crash.
+   */
+  restoreSavedQueue(): {
+    restored: boolean;
+    current: Track | null;
+    upNextCount: number;
+    activeQueuePlaylistId: string | null;
+  } {
+    const saved = loadQueueState();
+    if (saved) {
+      if (saved.enabledSourceIds.length > 0) {
+        this.enabledSourceIds = new Set(saved.enabledSourceIds);
+      }
+      this.queue.restoreState({
+        mode: saved.mode,
+        repeatMode: saved.repeatMode,
+        loopCount: saved.loopCount,
+        loopsCompleted: saved.loopsCompleted,
+        passTracksRemaining: saved.passTracksRemaining,
+        current: saved.current,
+        upNext: saved.upNext,
+        past: saved.past,
+        manualQueue: saved.manualQueue,
+        selectionLoopTracks: saved.selectionLoopTracks,
+      });
+      this.activeQueuePlaylistId = saved.activeQueuePlaylistId;
+      this.pendingResumePositionSec = saved.current?.isLiveStream ? 0 : saved.currentTimeSec;
+      this.pendingResumeDurationSec =
+        saved.durationSec > 0 ? saved.durationSec : (saved.current?.durationSec ?? 0);
+      this.syncDeckLoopState();
+    }
+    this.queuePersistenceReady = true;
+    const snap = this.queue.getSnapshot();
+    const restored = Boolean(
+      saved &&
+        (snap.current ||
+          snap.upNext.length > 0 ||
+          snap.manualQueue.length > 0 ||
+          snap.selectionLoopIds.length > 0)
+    );
+    this.notifyListenersOnly();
+    return {
+      restored,
+      current: snap.current,
+      upNextCount: snap.upNext.length,
+      activeQueuePlaylistId: this.activeQueuePlaylistId,
+    };
+  }
+
+  getActiveQueuePlaylistId(): string | null {
+    return this.activeQueuePlaylistId;
+  }
+
+  setActiveQueuePlaylistId(id: string | null): void {
+    if (this.activeQueuePlaylistId === id) return;
+    this.activeQueuePlaylistId = id;
+    this.persistQueueState(true);
+  }
+
+  getPendingResumeTime(): { currentTime: number; duration: number } {
+    return {
+      currentTime: this.pendingResumePositionSec,
+      duration: this.pendingResumeDurationSec,
+    };
+  }
+
+  clearQueue(): void {
+    this.queue.clearQueue();
+    this.activeQueuePlaylistId = null;
+    this.syncDeckLoopState();
+    this.notify();
+  }
+
+  persistQueueState(force = false): void {
+    if (!this.queuePersistenceReady) return;
+    const now = performance.now();
+    if (!force && now - this.lastQueuePersistAt < 2500) {
+      return;
+    }
+    this.lastQueuePersistAt = now;
+
+    const exported = this.queue.exportState();
+    const ytSnap = this.youtube.getSnapshot();
+    const ytPrimary = ytSnap.active && !ytSnap.backgroundVisualOnly;
+    const audioSnap = this.audio.getSnapshot();
+
+    let currentTimeSec = this.pendingResumePositionSec;
+    let durationSec = this.pendingResumeDurationSec;
+    if (ytPrimary) {
+      currentTimeSec = ytSnap.currentTime;
+      durationSec = ytSnap.duration;
+    } else if (this.audio.hasLoadedMedia()) {
+      currentTimeSec = audioSnap.currentTime;
+      durationSec = audioSnap.duration;
+    }
+
+    if (exported.current?.isLiveStream) {
+      currentTimeSec = 0;
+    }
+
+    saveQueueState({
+      version: 1,
+      savedAt: Date.now(),
+      ...exported,
+      currentTimeSec,
+      durationSec: durationSec > 0 ? durationSec : (exported.current?.durationSec ?? 0),
+      activeQueuePlaylistId: this.activeQueuePlaylistId,
+      enabledSourceIds: Array.from(this.enabledSourceIds),
+    });
   }
 
   getCatalog(): Track[] {
@@ -229,12 +371,37 @@ export class CloudPlayer {
     return inserted;
   }
 
-  async searchAllSources(query: string): Promise<Track[]> {
+  /**
+   * Synchronous, zero-latency ranked search across the loaded catalog
+   * (Local Files, Studio Reference, saved YouTube items, cached cloud tracks).
+   */
+  searchCatalogImmediate(query: string, sourceFilterId?: string | null): Track[] {
     const q = query.trim();
-    if (!q) return this.allTracks;
+    const pool = sourceFilterId
+      ? this.allTracks.filter((t) => t.sourceId === sourceFilterId)
+      : this.allTracks;
+    if (!q) return pool;
+    return searchTracksSmart(pool, q, 500);
+  }
+
+  /**
+   * Searches live remote discovery/server APIs asynchronously without blocking
+   * instant local/catalog search results.
+   */
+  async searchRemoteSources(query: string, sourceFilterId?: string | null): Promise<Track[]> {
+    const q = query.trim();
+    if (!q) return [];
+    const REMOTE_SEARCH_IDS = new Set(['audius', 'radio', 'internet-archive', 'subsonic']);
+    const providers = Array.from(this.providers.values()).filter((p) => {
+      if (p.authState() !== 'connected') return false;
+      if (!REMOTE_SEARCH_IDS.has(p.descriptor.id)) return false;
+      if (sourceFilterId && p.descriptor.id !== sourceFilterId) return false;
+      return true;
+    });
+    if (providers.length === 0) return [];
+
     const results = await Promise.all(
-      Array.from(this.providers.values()).map(async (p) => {
-        if (p.authState() !== 'connected') return [];
+      providers.map(async (p) => {
         try {
           return await p.search(q);
         } catch {
@@ -245,6 +412,22 @@ export class CloudPlayer {
     const seen = new Set<string>();
     const merged: Track[] = [];
     for (const track of results.flat()) {
+      if (!seen.has(track.id)) {
+        seen.add(track.id);
+        merged.push(track);
+      }
+    }
+    return merged;
+  }
+
+  async searchAllSources(query: string): Promise<Track[]> {
+    const q = query.trim();
+    if (!q) return this.allTracks;
+    const local = this.searchCatalogImmediate(q);
+    const remote = await this.searchRemoteSources(q);
+    const seen = new Set<string>(local.map((t) => t.id));
+    const merged = [...local];
+    for (const track of remote) {
       if (!seen.has(track.id)) {
         seen.add(track.id);
         merged.push(track);
@@ -385,20 +568,63 @@ export class CloudPlayer {
     this.youtube.setCrossfadeConfig(this.audio.getSnapshot().crossfadeEnabled, seconds);
   }
 
+  private isDirectVideoTrack(track: Track): boolean {
+    return (
+      track.mediaKind === 'video' ||
+      /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|VOB|ASF|DIVX|RMVB)$/i.test(
+        track.format ?? ''
+      )
+    );
+  }
+
+  private isYouTubePrimary(): boolean {
+    const yt = this.youtube.getSnapshot();
+    return yt.active && !yt.backgroundVisualOnly;
+  }
+
+  getActiveYouTubeTrack(): Track | null {
+    return this.youtube.getSnapshot().active ? this.activeYouTubeTrack : null;
+  }
+
+  getActiveDirectVideoTrack(): Track | null {
+    const snap = this.audio.getSnapshot();
+    return snap.hasVideo || snap.bgVideoActive ? this.activeDirectVideoTrack : null;
+  }
+
   async togglePlayPause(): Promise<void> {
-    if (this.youtube.getSnapshot().active) {
+    if (this.isYouTubePrimary()) {
       this.youtube.togglePlayPause();
+      this.persistQueueState(true);
       return;
     }
-    await this.audio.togglePlayPause();
+    if (this.audio.hasLoadedMedia()) {
+      await this.audio.togglePlayPause();
+      this.persistQueueState(true);
+      return;
+    }
+    const restoredCurrent = this.queue.getSnapshot().current;
+    if (restoredCurrent) {
+      const startAt = restoredCurrent.isLiveStream ? 0 : this.pendingResumePositionSec;
+      this.pendingResumePositionSec = 0;
+      await this.playWithFallback(restoredCurrent, false, startAt);
+    }
   }
 
   seek(seconds: number): void {
-    if (this.youtube.getSnapshot().active) {
+    if (this.isYouTubePrimary()) {
       this.youtube.seek(seconds);
+      this.persistQueueState(true);
       return;
     }
-    this.audio.seek(seconds);
+    if (this.audio.hasLoadedMedia()) {
+      this.audio.seek(seconds);
+      this.persistQueueState(true);
+      return;
+    }
+    if (this.queue.getSnapshot().current) {
+      this.pendingResumePositionSec = Math.max(0, seconds);
+      this.notify();
+    }
   }
 
   async playTrack(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
@@ -454,7 +680,7 @@ export class CloudPlayer {
 
       const isSingleRepeat = isAutoAdvance && nextTrack.id === prevCurrentId;
       if (isSingleRepeat) {
-        if (this.youtube.getSnapshot().active && (nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId)) {
+        if (this.isYouTubePrimary() && (nextTrack.youtubeVideoId || nextTrack.youtubePlaylistId)) {
           this.youtube.restartCurrent();
           this.notify();
           return;
@@ -486,7 +712,7 @@ export class CloudPlayer {
   }
 
   async prev(): Promise<void> {
-    const curTime = this.youtube.getSnapshot().active
+    const curTime = this.isYouTubePrimary()
       ? this.youtube.getSnapshot().currentTime
       : this.audio.getSnapshot().currentTime;
     if (curTime > 4) {
@@ -504,16 +730,20 @@ export class CloudPlayer {
     crossfade?: boolean,
     startAt = 0
   ): Promise<void> {
+    this.pendingResumePositionSec = 0;
+    this.pendingResumeDurationSec = primary.durationSec ?? 0;
     const audioSnap = this.audio.getSnapshot();
     const shouldFade = Boolean(crossfade ?? audioSnap.crossfadeEnabled);
     const fadeSec = shouldFade ? audioSnap.crossfadeSeconds : 0;
 
     // YouTube video or selected YouTube playlist track
     if (primary.youtubeVideoId || primary.youtubePlaylistId) {
+      this.audio.stopBackgroundVideo();
       if (audioSnap.playing) {
         if (fadeSec > 0) this.audio.fadeOutAndStop(fadeSec);
         else this.audio.stop();
       }
+      this.activeYouTubeTrack = primary;
       this.youtube.setCrossfadeConfig(audioSnap.crossfadeEnabled, audioSnap.crossfadeSeconds);
       this.youtube.setVolume(audioSnap.volume);
       this.youtube.setMuted(audioSnap.muted);
@@ -541,10 +771,24 @@ export class CloudPlayer {
       }
     }
 
-    // Switching from YouTube deck to Web Audio track: smoothly fade out YouTube!
+    const primaryIsDirectVideo = this.isDirectVideoTrack(primary);
+    let keptVideoMutedInBackground = false;
+
+    // Switching from YouTube deck to Web Audio track:
+    // - If the newly selected item is a music/audio track, keep the YouTube video playing
+    //   visually while automatically triggering its mute speaker!
+    // - If the newly selected item is another video, stop YouTube cleanly.
     if (this.youtube.getSnapshot().active) {
-      if (fadeSec > 0) this.youtube.fadeOutAndStop(fadeSec);
-      else this.youtube.hardStop();
+      if (primaryIsDirectVideo) {
+        this.youtube.hardStop();
+      } else {
+        this.youtube.enterMutedVisualMode();
+        keptVideoMutedInBackground = true;
+      }
+    }
+
+    if (!primaryIsDirectVideo && audioSnap.hasVideo) {
+      keptVideoMutedInBackground = true;
     }
 
     const alternates = findAlternateCopies(primary, this.allTracks);
@@ -560,11 +804,10 @@ export class CloudPlayer {
 
       try {
         const res = await provider.getStreamUrl(candidate);
-        const expectVideo =
-          candidate.mediaKind === 'video' ||
-          /^(MP4|M4V|MOV|MKV|WEBM|OGV|AVI|WMV|FLV|F4V|MPG|MPEG|M2TS|MTS|TS|3GP|3G2|VOB|ASF|DIVX|RMVB)$/i.test(
-            candidate.format ?? ''
-          );
+        const expectVideo = this.isDirectVideoTrack(candidate);
+        if (expectVideo) {
+          this.activeDirectVideoTrack = candidate;
+        }
         await this.audio.play(res.url, {
           crossfade,
           startAt,
@@ -574,7 +817,12 @@ export class CloudPlayer {
         });
 
         this.history.record(candidate);
-        if (i > 0) {
+        if (keptVideoMutedInBackground) {
+          this.emitNotice(
+            `Video muted & continuing while "${candidate.title}" plays`,
+            'info'
+          );
+        } else if (i > 0) {
           this.emitNotice(
             `Switched seamlessly to fallback copy on ${candidate.sourceName}`,
             'info'
@@ -621,7 +869,12 @@ export class CloudPlayer {
     for (const fn of this.noticeListeners) fn(notice);
   }
 
-  private notify(): void {
+  private notifyListenersOnly(): void {
     for (const fn of this.listeners) fn();
+  }
+
+  private notify(): void {
+    this.persistQueueState(true);
+    this.notifyListenersOnly();
   }
 }

@@ -123,3 +123,105 @@ export async function closeNativeAppWindow(): Promise<boolean> {
   return false;
 }
 
+export type StreamAppCategory = 'faze' | 'browser' | 'game' | 'app';
+
+export interface SystemWindowEntry {
+  id: string;
+  title: string;
+  appName: string;
+  category: StreamAppCategory;
+  executablePath?: string;
+  pid?: number;
+  isOpen?: boolean;
+  fazeTab?: 'library' | 'visualizer' | 'jams' | 'sources' | 'images';
+  launchUrl?: string;
+}
+
+/**
+ * Lists currently open desktop application windows & browser windows when running
+ * inside the Tauri desktop app. Returns an empty array in standard web browsers.
+ */
+export async function listNativeSystemWindows(): Promise<SystemWindowEntry[]> {
+  if (typeof window === 'undefined') return [];
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return [];
+  try {
+    const raw = await internals.invoke('list_system_windows');
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const cat = String(item.category || 'app');
+        const category: StreamAppCategory =
+          cat === 'faze' || cat === 'browser' || cat === 'game' ? cat : 'app';
+        return {
+          id: String(item.id || `native-win-${idx}`),
+          title: String(item.title || item.appName || 'Window'),
+          appName: String(item.appName || item.title || 'Application'),
+          category,
+          executablePath: typeof item.executablePath === 'string' ? item.executablePath : undefined,
+          pid: typeof item.pid === 'number' ? item.pid : undefined,
+          isOpen: item.isOpen !== false,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Scans installed apps / games or opens a native file picker in Tauri desktop
+ * so the user can browse more applications on their system.
+ */
+export async function browseNativeSystemApps(): Promise<SystemWindowEntry[]> {
+  if (typeof window === 'undefined') return [];
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return [];
+  try {
+    const raw = await internals.invoke('browse_system_apps');
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const cat = String(item.category || 'app');
+        const category: StreamAppCategory =
+          cat === 'faze' || cat === 'browser' || cat === 'game' ? cat : 'app';
+        return {
+          id: String(item.id || `native-app-${idx}`),
+          title: String(item.title || item.appName || 'App'),
+          appName: String(item.appName || item.title || 'App'),
+          category,
+          executablePath: typeof item.executablePath === 'string' ? item.executablePath : undefined,
+          isOpen: Boolean(item.isOpen),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Launches or brings an OS application / game / browser window to the foreground
+ * when running inside Tauri desktop.
+ */
+export async function launchOrFocusNativeApp(target: {
+  appName: string;
+  executablePath?: string;
+  pid?: number;
+}): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return false;
+  try {
+    await internals.invoke('launch_or_focus_app', {
+      appName: target.appName,
+      executablePath: target.executablePath ?? null,
+      pid: typeof target.pid === 'number' ? target.pid : null,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+
