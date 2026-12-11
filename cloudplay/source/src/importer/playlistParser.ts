@@ -240,6 +240,52 @@ export function parseAndMatchPlaylist(
   }
 
   const matchedRows: MatchedImportRow[] = entries.map((entry) => {
+    const loc = entry.location?.trim() || '';
+    const ytVidMatch = loc.match(
+      /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?[^\s]*v=|embed\/|shorts\/|live\/|v\/))([a-zA-Z0-9_-]{11})/i
+    );
+    const ytListMatch = loc.match(/[?&]list=([a-zA-Z0-9_-]{10,})/i);
+    if (ytVidMatch?.[1] || ytListMatch?.[1]) {
+      const vid = ytVidMatch?.[1];
+      const pl = ytListMatch?.[1];
+      const existing = catalog.find(
+        (t) =>
+          (vid && t.youtubeVideoId === vid) ||
+          (!vid && pl && t.youtubePlaylistId === pl)
+      );
+      const synthesized: Track =
+        existing ?? {
+          id: vid ? `youtube:${vid}` : `youtube-pl:${pl}`,
+          sourceId: 'youtube',
+          sourceName: 'YouTube',
+          title:
+            entry.rawTitle && !entry.rawTitle.startsWith('watch?') && entry.rawTitle !== vid
+              ? entry.rawTitle
+              : vid
+                ? `YouTube Video (${vid})`
+                : `YouTube Playlist (${pl?.slice(0, 12)})`,
+          artist: entry.rawArtist || 'YouTube',
+          album: pl ? `YouTube Playlist (${pl.slice(0, 10)})` : 'YouTube Video Deck',
+          artworkUrl: vid ? `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` : undefined,
+          format: vid ? 'YT VIDEO' : 'YT PLAYLIST',
+          mediaKind: 'video',
+          youtubeVideoId: vid,
+          youtubePlaylistId: pl,
+          streamHint: vid || pl,
+          sourceUrl: loc,
+        };
+      return {
+        entry: {
+          ...entry,
+          rawTitle: synthesized.title,
+          rawArtist: synthesized.artist,
+        },
+        matchedTrack: synthesized,
+        alternates: [],
+        status: 'matched',
+      };
+    }
+
     const matches = catalog.filter((track) =>
       tracksMatch(
         { title: entry.rawTitle, artist: entry.rawArtist, durationSec: entry.durationSec },

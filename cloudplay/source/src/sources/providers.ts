@@ -1311,8 +1311,17 @@ export class PodcastRssProvider implements MusicSourceProvider {
 /* 7b. YouTube Video Queue Provider (Plays as Tracks + Commercial Fade)       */
 /* -------------------------------------------------------------------------- */
 
+function cleanYouTubeToken(input: string): string {
+  return input
+    .trim()
+    .replace(/^[<(\[{"']+/, '')
+    .replace(/[>)\]}"',.;!?]+$/, '')
+    .replace(/&amp;/g, '&')
+    .trim();
+}
+
 export function extractYouTubeVideoId(input: string): string | null {
-  const trimmed = input.trim();
+  const trimmed = cleanYouTubeToken(input);
   if (!trimmed) return null;
 
   // Bare 11-character video ID
@@ -1322,7 +1331,7 @@ export function extractYouTubeVideoId(input: string): string | null {
 
   try {
     const url = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-    const host = url.hostname.replace(/^www\./, '').toLowerCase();
+    const host = url.hostname.replace(/^(?:www\.|m\.|music\.)/i, '').toLowerCase();
     if (host === 'youtu.be') {
       const seg = url.pathname.split('/').filter(Boolean)[0];
       return seg && /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : null;
@@ -1337,28 +1346,107 @@ export function extractYouTubeVideoId(input: string): string | null {
       }
     }
   } catch {
-    return null;
+    // Fallback regex for pasted strings with odd query characters
+    const m = trimmed.match(
+      /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?[^\s]*v=|embed\/|shorts\/|live\/|v\/))([a-zA-Z0-9_-]{11})/i
+    );
+    if (m?.[1]) return m[1];
   }
   return null;
 }
 
 export function extractYouTubePlaylistId(input: string): string | null {
-  const trimmed = input.trim();
+  const trimmed = cleanYouTubeToken(input);
   if (!trimmed) return null;
-  if (/^(PL|OLAK5uy_|UU|LL|RD)[a-zA-Z0-9_-]{8,}$/.test(trimmed)) {
+  if (/^(PL|OLAK5uy_|UU|LL|RD|FL)[a-zA-Z0-9_-]{8,}$/.test(trimmed)) {
     return trimmed;
   }
   try {
     const url = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-    const host = url.hostname.replace(/^www\./, '').toLowerCase();
-    if (host.endsWith('youtube.com') || host.endsWith('youtu.be') || host.endsWith('youtube-nocookie.com')) {
+    const host = url.hostname.replace(/^(?:www\.|m\.|music\.)/i, '').toLowerCase();
+    if (host.endsWith('youtube.com') || host === 'youtu.be' || host.endsWith('youtube-nocookie.com')) {
       const list = url.searchParams.get('list');
       if (list && /^[a-zA-Z0-9_-]{10,}$/.test(list)) return list;
     }
   } catch {
-    return null;
+    const m = trimmed.match(/[?&]list=([a-zA-Z0-9_-]{10,})/i);
+    if (m?.[1]) return m[1];
   }
   return null;
+}
+
+export interface YouTubeResolvedInput {
+  tracks: Track[];
+  playlistTitle: string | null;
+  playlistId: string | null;
+  startIndex: number;
+}
+
+interface ServerYtResolveResponse {
+  kind: 'playlist' | 'video';
+  playlistId?: string;
+  videoId?: string | null;
+  title?: string;
+  artist?: string;
+  artworkUrl?: string | null;
+  items?: Array<{
+    videoId: string;
+    title: string;
+    artist: string;
+    durationSec?: number;
+    artworkUrl?: string;
+  }>;
+}
+
+async function resolveYouTubeViaServer(params: {
+  videoId?: string | null;
+  playlistId?: string | null;
+}): Promise<ServerYtResolveResponse | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params.playlistId) qs.set('playlistId', params.playlistId);
+    if (params.videoId) qs.set('videoId', params.videoId);
+    if (!qs.toString()) return null;
+    const res = await fetch(`/api/youtube/resolve?${qs.toString()}`, {
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerYtResolveResponse;
+  } catch {
+    return null;
+  }
+}
+
+function extractYouTubeTokensFromRawText(rawInput: string): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const push = (val: string) => {
+    const cleaned = cleanYouTubeToken(val);
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    results.push(cleaned);
+  };
+
+  // 1. Pull full URLs even when embedded inside copied chat messages or share text
+  const urlRegex =
+    /(?:https?:\/\/)?(?:www\.|m\.|music\.)?(?:youtube\.com\/(?:watch\?[^\s"'<>]+|playlist\?[^\s"'<>]+|shorts\/[a-zA-Z0-9_-]{11}[^\s"'<>]*|live\/[a-zA-Z0-9_-]{11}[^\s"'<>]*|embed\/[a-zA-Z0-9_-]{11}[^\s"'<>]*)|youtu\.be\/[a-zA-Z0-9_-]{11}[^\s"'<>]*)/gi;
+  for (const m of rawInput.matchAll(urlRegex)) {
+    if (m[0]) push(m[0]);
+  }
+
+  // 2. Also inspect whitespace/comma-separated tokens for bare 11-char IDs or playlist IDs
+  for (const part of rawInput.split(/[\r\n\s,]+/)) {
+    const cleaned = cleanYouTubeToken(part);
+    if (!cleaned) continue;
+    if (
+      /^[a-zA-Z0-9_-]{11}$/.test(cleaned) ||
+      /^(PL|OLAK5uy_|UU|LL|RD|FL)[a-zA-Z0-9_-]{8,}$/.test(cleaned)
+    ) {
+      push(cleaned);
+    }
+  }
+
+  return results;
 }
 
 const YT_STORAGE_KEY = 'cloudplay_v04_youtube_tracks';
@@ -1416,15 +1504,15 @@ export class YouTubeProvider implements MusicSourceProvider {
     name: 'YouTube',
     category: 'live-cloud',
     description:
-      'Queue YouTube videos, selected playlist links, or imported watch history as upcoming tracks with automatic commercial detection & fade.',
-    protocol: 'YouTube IFrame API + Ad Fade',
-    capabilities: ['Video & Playlist Links', 'Watch History Import', 'Auto Commercial Fade', 'Native Like Sync (OAuth)'],
+      'Paste individual YouTube video links, album playlists (OLAK5uy_/PL), or imported watch history — expands album playlists into playable tracks with automatic commercial fade.',
+    protocol: 'YouTube IFrame API + Album Expander',
+    capabilities: ['Video & Album Playlist Links', 'Full Tracklist Expansion', 'Auto Commercial Fade', 'Native Like Sync (OAuth)'],
     desktopProxyRequired: false,
     configFields: [
       {
         key: 'videoUrl',
-        label: 'YouTube Video or Playlist URL',
-        placeholder: 'https://www.youtube.com/watch?v=... or .../playlist?list=PL...',
+        label: 'YouTube Video or Album / Playlist URL(s)',
+        placeholder: 'https://www.youtube.com/watch?v=... or .../playlist?list=OLAK5uy_... / PL...',
       },
       {
         key: 'oauthToken',
@@ -1467,79 +1555,137 @@ export class YouTubeProvider implements MusicSourceProvider {
     }
   }
 
+  private upsertTrack(track: Track): Track {
+    const idx = this.tracks.findIndex((t) => t.id === track.id);
+    if (idx >= 0) {
+      const prev = this.tracks[idx];
+      const merged: Track = {
+        ...prev,
+        ...track,
+        title:
+          track.title && !track.title.startsWith('YouTube Video (')
+            ? track.title
+            : prev.title,
+        artist:
+          track.artist && track.artist !== 'YouTube'
+            ? track.artist
+            : prev.artist,
+        artworkUrl: track.artworkUrl || prev.artworkUrl,
+        durationSec: track.durationSec ?? prev.durationSec,
+      };
+      this.tracks[idx] = merged;
+      return merged;
+    }
+    this.tracks.unshift(track);
+    return track;
+  }
+
   authState(): SourceAuthState {
     return this.state;
+  }
+
+  /**
+   * Expands a YouTube album or playlist link into all of its individual playable tracks
+   * via `/api/youtube/resolve`, falling back to a native YouTube playlist entry only if
+   * the playlist cannot be enumerated.
+   */
+  async addPlaylistTracksFromUrl(
+    input: string,
+    options: { preferredVideoId?: string | null; customTitle?: string } = {}
+  ): Promise<{ tracks: Track[]; playlistTitle: string; playlistId: string; startIndex: number } | null> {
+    const playlistId = extractYouTubePlaylistId(input);
+    if (!playlistId) return null;
+
+    const preferredVideoId = options.preferredVideoId ?? extractYouTubeVideoId(input);
+    const resolved = await resolveYouTubeViaServer({
+      playlistId,
+      videoId: preferredVideoId,
+    });
+
+    if (resolved && resolved.kind === 'playlist' && Array.isArray(resolved.items) && resolved.items.length > 0) {
+      const albumTitle =
+        options.customTitle?.trim() ||
+        resolved.title?.trim() ||
+        `YouTube Album (${playlistId.slice(0, 12)})`;
+      const albumArtist = resolved.artist?.trim() || 'YouTube';
+      const now = Date.now();
+      const builtTracks: Track[] = [];
+
+      // Insert in reverse so unshift preserves original track 1..N ordering at the top of the catalog
+      for (let i = resolved.items.length - 1; i >= 0; i--) {
+        const item = resolved.items[i];
+        const t: Track = {
+          id: `youtube:${item.videoId}`,
+          sourceId: this.descriptor.id,
+          sourceName: this.descriptor.name,
+          title: item.title || `Track ${i + 1}`,
+          artist: item.artist || albumArtist,
+          album: albumTitle,
+          durationSec: item.durationSec,
+          artworkUrl: item.artworkUrl || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`,
+          format: 'YT VIDEO',
+          mediaKind: 'video',
+          youtubeVideoId: item.videoId,
+          youtubePlaylistId: playlistId,
+          streamHint: item.videoId,
+          sourceOrigin: albumTitle,
+          sourceUrl: `https://www.youtube.com/watch?v=${item.videoId}&list=${playlistId}`,
+          addedAt: now - i,
+        };
+        builtTracks.unshift(this.upsertTrack(t));
+      }
+
+      // Remove any legacy single-entry placeholder for this playlistId now that we have the real tracks
+      this.tracks = this.tracks.filter((t) => t.id !== `youtube-pl:${playlistId}`);
+      this.state = 'connected';
+      this.save();
+
+      const startIndex = preferredVideoId
+        ? Math.max(0, builtTracks.findIndex((t) => t.youtubeVideoId === preferredVideoId))
+        : 0;
+
+      return {
+        tracks: builtTracks,
+        playlistTitle: albumTitle,
+        playlistId,
+        startIndex,
+      };
+    }
+
+    // Fallback: create or reuse a native playlist track (still plays all tracks sequentially in YouTubeDeck)
+    const fallbackTrack = await this.addPlaylistFromUrl(input, options.customTitle);
+    if (!fallbackTrack) return null;
+    return {
+      tracks: [fallbackTrack],
+      playlistTitle: fallbackTrack.title,
+      playlistId,
+      startIndex: 0,
+    };
   }
 
   async addPlaylistFromUrl(input: string, customTitle?: string): Promise<Track | null> {
     const playlistId = extractYouTubePlaylistId(input);
     if (!playlistId) return null;
 
-    const existing = this.tracks.find((t) => t.youtubePlaylistId === playlistId);
+    const existing = this.tracks.find(
+      (t) => t.id === `youtube-pl:${playlistId}` || (t.youtubePlaylistId === playlistId && !t.youtubeVideoId)
+    );
     if (existing) return existing;
 
     let title = customTitle?.trim() || `YouTube Playlist (${playlistId.slice(0, 12)})`;
     let artist = 'YouTube Playlist';
     let artworkUrl: string | undefined;
 
-    try {
-      const res = await fetch(
-        `https://www.youtube.com/oembed?url=${encodeURIComponent(
-          `https://www.youtube.com/playlist?list=${playlistId}`
-        )}&format=json`,
-        { signal: AbortSignal.timeout(5000) }
-      );
-      if (res.ok) {
-        const meta = (await res.json()) as {
-          title?: string;
-          author_name?: string;
-          thumbnail_url?: string;
-        };
-        if (meta.title) title = meta.title;
-        if (meta.author_name) artist = meta.author_name;
-        if (meta.thumbnail_url) artworkUrl = meta.thumbnail_url;
-      }
-    } catch {
-      // Fallback to direct playlist ID metadata
-    }
-
-    const track: Track = {
-      id: `youtube-pl:${playlistId}`,
-      sourceId: this.descriptor.id,
-      sourceName: this.descriptor.name,
-      title,
-      artist,
-      album: `YouTube Playlist · ${title}`,
-      artworkUrl,
-      format: 'YT PLAYLIST',
-      youtubePlaylistId: playlistId,
-      streamHint: playlistId,
-      sourceOrigin: `YT Playlist · ${title}`,
-      sourceUrl: `https://www.youtube.com/playlist?list=${playlistId}`,
-    };
-
-    this.state = 'connected';
-    this.tracks.unshift(track);
-    this.save();
-    return track;
-  }
-
-  async addVideoFromUrl(input: string, customTitle?: string, customArtist?: string): Promise<Track | null> {
-    const videoId = extractYouTubeVideoId(input);
-    if (!videoId) return null;
-
-    const existing = this.tracks.find((t) => t.youtubeVideoId === videoId);
-    if (existing) return existing;
-
-    let title = customTitle?.trim() || `YouTube Video (${videoId})`;
-    let artist = customArtist?.trim() || 'YouTube';
-    let artworkUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-
-    if (!customTitle) {
+    const serverMeta = await resolveYouTubeViaServer({ playlistId });
+    if (serverMeta) {
+      if (serverMeta.title) title = serverMeta.title;
+      if (serverMeta.artist) artist = serverMeta.artist;
+      if (serverMeta.artworkUrl) artworkUrl = serverMeta.artworkUrl;
+    } else {
       try {
         const res = await fetch(
           `https://www.youtube.com/oembed?url=${encodeURIComponent(
-            `https://www.youtube.com/watch?v=${videoId}`
+            `https://www.youtube.com/playlist?list=${playlistId}`
           )}&format=json`,
           { signal: AbortSignal.timeout(5000) }
         );
@@ -1554,7 +1700,71 @@ export class YouTubeProvider implements MusicSourceProvider {
           if (meta.thumbnail_url) artworkUrl = meta.thumbnail_url;
         }
       } catch {
-        // Fallback to direct videoId metadata
+        // Fallback to direct playlist ID metadata
+      }
+    }
+
+    const track: Track = {
+      id: `youtube-pl:${playlistId}`,
+      sourceId: this.descriptor.id,
+      sourceName: this.descriptor.name,
+      title,
+      artist,
+      album: title,
+      artworkUrl,
+      format: 'YT PLAYLIST',
+      mediaKind: 'video',
+      youtubePlaylistId: playlistId,
+      streamHint: playlistId,
+      sourceOrigin: `YT Playlist · ${title}`,
+      sourceUrl: `https://www.youtube.com/playlist?list=${playlistId}`,
+      addedAt: Date.now(),
+    };
+
+    this.state = 'connected';
+    this.tracks.unshift(track);
+    this.save();
+    return track;
+  }
+
+  async addVideoFromUrl(input: string, customTitle?: string, customArtist?: string): Promise<Track | null> {
+    const videoId = extractYouTubeVideoId(input);
+    if (!videoId) return null;
+
+    const existing = this.tracks.find((t) => t.youtubeVideoId === videoId);
+    const hasGenericTitle = !existing || existing.title.startsWith('YouTube Video (');
+
+    let title = customTitle?.trim() || existing?.title || `YouTube Video (${videoId})`;
+    let artist = customArtist?.trim() || existing?.artist || 'YouTube';
+    let artworkUrl = existing?.artworkUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+    if (!customTitle && hasGenericTitle) {
+      const serverMeta = await resolveYouTubeViaServer({ videoId });
+      if (serverMeta && serverMeta.title) {
+        title = serverMeta.title;
+        if (serverMeta.artist) artist = serverMeta.artist;
+        if (serverMeta.artworkUrl) artworkUrl = serverMeta.artworkUrl;
+      } else {
+        try {
+          const res = await fetch(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(
+              `https://www.youtube.com/watch?v=${videoId}`
+            )}&format=json`,
+            { signal: AbortSignal.timeout(5000) }
+          );
+          if (res.ok) {
+            const meta = (await res.json()) as {
+              title?: string;
+              author_name?: string;
+              thumbnail_url?: string;
+            };
+            if (meta.title) title = meta.title;
+            if (meta.author_name) artist = meta.author_name;
+            if (meta.thumbnail_url) artworkUrl = meta.thumbnail_url;
+          }
+        } catch {
+          // Fallback to direct videoId metadata
+        }
       }
     }
 
@@ -1565,52 +1775,100 @@ export class YouTubeProvider implements MusicSourceProvider {
       sourceName: this.descriptor.name,
       title,
       artist,
-      album: plId ? `YouTube Playlist (${plId.slice(0, 10)})` : 'YouTube Video Deck',
+      album: existing?.album || (plId ? `YouTube Playlist (${plId.slice(0, 10)})` : 'YouTube Video Deck'),
       artworkUrl,
       format: 'YT VIDEO',
+      mediaKind: 'video',
       youtubeVideoId: videoId,
-      youtubePlaylistId: plId || undefined,
+      youtubePlaylistId: plId || existing?.youtubePlaylistId || undefined,
       streamHint: videoId,
-      sourceOrigin: plId ? `YT Playlist (${plId.slice(0, 10)})` : 'YouTube Video',
-      sourceUrl: plId
-        ? `https://www.youtube.com/watch?v=${videoId}&list=${plId}`
-        : `https://www.youtube.com/watch?v=${videoId}`,
+      sourceOrigin: existing?.sourceOrigin || 'YouTube Video',
+      sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      addedAt: existing?.addedAt ?? Date.now(),
     };
 
     this.state = 'connected';
-    this.tracks.unshift(track);
+    const saved = this.upsertTrack(track);
     this.save();
-    return track;
+    return saved;
   }
 
   /**
-   * Accepts one or many pasted YouTube video links or selected YouTube playlist links.
+   * Accepts one or many pasted YouTube individual video links OR album/playlist links.
+   * Expands album/playlist links (OLAK5uy_, PL, etc.) into their full tracklist so every song plays!
    */
-  async addFromInput(rawInput: string): Promise<Track[]> {
-    const tokens = rawInput
-      .split(/[\r\n\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
+  async addFromInputDetailed(rawInput: string): Promise<YouTubeResolvedInput> {
+    const tokens = extractYouTubeTokensFromRawText(rawInput);
     const added: Track[] = [];
+    const seenIds = new Set<string>();
+    let playlistTitle: string | null = null;
+    let resolvedPlaylistId: string | null = null;
+    let startIndex = 0;
+
+    const pushUnique = (t: Track) => {
+      if (seenIds.has(t.id)) return;
+      seenIds.add(t.id);
+      added.push(t);
+    };
+
     for (const token of tokens) {
       const playlistId = extractYouTubePlaylistId(token);
       const videoId = extractYouTubeVideoId(token);
-      // If it's a pure playlist link (no videoId) OR explicitly `/playlist?list=...`, add playlist
-      if (playlistId && (!videoId || token.includes('/playlist'))) {
-        const pl = await this.addPlaylistFromUrl(token);
-        if (pl) added.push(pl);
-      } else if (videoId) {
+
+      // Expand album & playlist links (PL..., OLAK5uy_..., UU..., LL..., /playlist?list=...)
+      const isExpandablePlaylist =
+        Boolean(playlistId) &&
+        (!videoId ||
+          token.includes('/playlist') ||
+          playlistId!.startsWith('OLAK5uy_') ||
+          playlistId!.startsWith('PL') ||
+          playlistId!.startsWith('UU') ||
+          playlistId!.startsWith('LL'));
+
+      if (playlistId && isExpandablePlaylist) {
+        const expanded = await this.addPlaylistTracksFromUrl(token, {
+          preferredVideoId: videoId,
+        });
+        if (expanded && expanded.tracks.length > 0) {
+          if (added.length === 0) {
+            playlistTitle = expanded.playlistTitle;
+            resolvedPlaylistId = expanded.playlistId;
+            startIndex = expanded.startIndex;
+          }
+          for (const t of expanded.tracks) pushUnique(t);
+          continue;
+        }
+      }
+
+      if (videoId) {
         const vid = await this.addVideoFromUrl(token);
-        if (vid) added.push(vid);
-        // Also save the associated playlist link if `&list=PL...` was included
-        if (playlistId && playlistId.startsWith('PL')) {
-          const pl = await this.addPlaylistFromUrl(token);
-          if (pl) added.push(pl);
+        if (vid) pushUnique(vid);
+      } else if (playlistId) {
+        const pl = await this.addPlaylistFromUrl(token);
+        if (pl) {
+          if (added.length === 0) {
+            playlistTitle = pl.title;
+            resolvedPlaylistId = playlistId;
+          }
+          pushUnique(pl);
         }
       }
     }
-    return added;
+
+    return {
+      tracks: added,
+      playlistTitle,
+      playlistId: resolvedPlaylistId,
+      startIndex,
+    };
+  }
+
+  /**
+   * Backwards-compatible wrapper returning all added/resolved tracks.
+   */
+  async addFromInput(rawInput: string): Promise<Track[]> {
+    const res = await this.addFromInputDetailed(rawInput);
+    return res.tracks;
   }
 
   /**

@@ -2508,36 +2508,88 @@ export default function App() {
     };
   }, [searchQuery, player, sourceFilterId, activeTab, activePlaylistId, viewingHistory]);
 
-  const handleAddYouTubeLinks = async (mode: 'queue-next' | 'play-now') => {
-    const raw = ytLinkInput.trim();
-    if (!raw) return;
+  const handleAddYouTubeLinks = async (
+    mode: 'queue-next' | 'play-now' | 'library-only',
+    overrideRaw?: string
+  ): Promise<boolean> => {
+    const raw = (overrideRaw ?? ytLinkInput).trim();
+    if (!raw) return false;
     setYtAdding(true);
     try {
-      const added = await youtubeProvider.addFromInput(raw);
+      const resolved = await youtubeProvider.addFromInputDetailed(raw);
+      const added = resolved.tracks;
       if (added.length === 0) {
-        showNotice('No valid YouTube video or playlist link found', 'warning');
-        return;
+        showNotice('No valid YouTube video or album/playlist link found', 'warning');
+        return false;
       }
+
       await player.refreshCatalog();
-      if (mode === 'play-now') {
-        await player.playTrack(added[0]);
-        for (let i = 1; i < added.length; i++) {
-          player.queue.enqueue(added[i]);
+
+      // If an album/playlist expanded into multiple individual tracks, save/update it as a Playlist automatically
+      let savedAlbumPlaylist: SavedPlaylist | null = null;
+      if (resolved.playlistTitle && added.length > 1) {
+        const existingPl = playlists
+          .list()
+          .find(
+            (p) =>
+              !p.builtIn &&
+              p.name.trim().toLowerCase() === resolved.playlistTitle!.trim().toLowerCase()
+          );
+        if (existingPl) {
+          for (const t of added) {
+            playlists.addTrack(existingPl.id, t);
+          }
+          savedAlbumPlaylist = playlists.list().find((p) => p.id === existingPl.id) ?? existingPl;
+        } else {
+          savedAlbumPlaylist = playlists.create(resolved.playlistTitle, added);
         }
-        setQueueSnap(player.getQueueSnapshot());
-        showNotice(`Playing "${added[0].title}" from YouTube`);
-      } else {
+        setSavedPlaylists(playlists.list());
+      }
+
+      if (mode === 'play-now') {
+        if (added.length > 1) {
+          await player.playTrackList(added, resolved.startIndex);
+          if (savedAlbumPlaylist) {
+            setActiveQueuePlaylistId(savedAlbumPlaylist.id);
+          }
+          setQueueSnap(player.getQueueSnapshot());
+          showNotice(
+            resolved.playlistTitle
+              ? `Playing "${resolved.playlistTitle}" (${added.length} tracks queued in order)`
+              : `Playing ${added.length} YouTube tracks in order`
+          );
+        } else {
+          await player.playTrack(added[0]);
+          setQueueSnap(player.getQueueSnapshot());
+          showNotice(`Playing "${added[0].title}" from YouTube`);
+        }
+      } else if (mode === 'queue-next') {
         for (let i = added.length - 1; i >= 0; i--) {
           player.queueUpNext(added[i]);
         }
+        setQueueSnap(player.getQueueSnapshot());
         showNotice(
           added.length === 1
             ? `Queued "${added[0].title}" up next`
-            : `Queued ${added.length} YouTube links up next`
+            : resolved.playlistTitle
+              ? `Queued "${resolved.playlistTitle}" (${added.length} tracks) up next`
+              : `Queued ${added.length} YouTube tracks up next`
+        );
+      } else {
+        showNotice(
+          added.length === 1
+            ? `Added "${added[0].title}" to YouTube Library`
+            : resolved.playlistTitle
+              ? `Added "${resolved.playlistTitle}" (${added.length} tracks) to Library & Playlists`
+              : `Added ${added.length} YouTube tracks to Library`
         );
       }
-      setYtLinkInput('');
-      setShowYtDrawer(false);
+
+      if (overrideRaw === undefined) {
+        setYtLinkInput('');
+        setShowYtDrawer(false);
+      }
+      return true;
     } finally {
       setYtAdding(false);
     }
@@ -3983,17 +4035,49 @@ export default function App() {
                   rows={2}
                   value={ytLinkInput}
                   onChange={(e) => setYtLinkInput(e.target.value)}
-                  placeholder="Paste YouTube video or playlist link(s)…"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleAddYouTubeLinks('play-now');
+                    }
+                  }}
+                  placeholder="Paste individual YouTube link(s) or album/playlist URL…"
                   className="w-full rounded bg-[#14171E] border border-white/10 px-2.5 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45] resize-none"
                 />
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={ytAdding}
+                    onClick={() => {
+                      if (navigator.clipboard?.readText) {
+                        void navigator.clipboard
+                          .readText()
+                          .then((text) => {
+                            if (text.trim()) {
+                              setYtLinkInput((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+                            } else {
+                              showNotice('Clipboard is empty — paste link with Ctrl+V / Cmd+V', 'warning');
+                            }
+                          })
+                          .catch(() => {
+                            showNotice('Paste link directly into the box with Ctrl+V / Cmd+V', 'info');
+                          });
+                      } else {
+                        showNotice('Paste link directly into the box with Ctrl+V / Cmd+V', 'info');
+                      }
+                    }}
+                    className="py-1.5 rounded text-[11px] font-medium bg-[#14171E] border border-white/10 text-[#D1D5DB] hover:text-white disabled:opacity-40"
+                    title="Paste YouTube URL from clipboard"
+                  >
+                    Paste
+                  </button>
                   <button
                     type="button"
                     disabled={ytAdding || !ytLinkInput.trim()}
                     onClick={() => void handleAddYouTubeLinks('queue-next')}
                     className="py-1.5 rounded text-[11px] font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40"
                   >
-                    Queue Next
+                    {ytAdding ? 'Loading…' : 'Queue'}
                   </button>
                   <button
                     type="button"
@@ -4001,7 +4085,7 @@ export default function App() {
                     onClick={() => void handleAddYouTubeLinks('play-now')}
                     className="py-1.5 rounded text-[11px] font-medium bg-[#1B1F27] text-[#F3F4F6] hover:bg-[#252A35] disabled:opacity-40"
                   >
-                    Play Now
+                    {ytAdding ? '…' : 'Play Now'}
                   </button>
                 </div>
                 <button
@@ -4344,6 +4428,7 @@ export default function App() {
               onSignInRequest={() => setAuthModalOpen(true)}
               onOpenProxyRoom={handleOpenProxyRoom}
               layoutMode={libraryViewLayout}
+              onAddYouTubeLinks={(raw, mode) => handleAddYouTubeLinks(mode, raw)}
               onNotify={(msg) => showNotice(msg)}
             />
           )}
@@ -4487,6 +4572,7 @@ export default function App() {
               onConnectProvider={handleConnectProvider}
               onDisconnectProvider={handleDisconnectProvider}
               onAddFiles={(files) => void handleAddFiles(files)}
+              onAddYouTubeLinks={(raw, mode) => handleAddYouTubeLinks(mode, raw)}
               onSaveImportedPlaylist={(name, tracks) => {
                 const created = playlists.create(name, tracks);
                 setSavedPlaylists(playlists.list());

@@ -669,6 +669,12 @@ export class CloudPlayer {
       this.autoAdvanceInFlight = true;
     }
     try {
+      // If manually pressing Next while playing a native YouTube playlist with more songs, step to the next song in that playlist
+      if (!isAutoAdvance && this.isYouTubePrimary() && this.youtube.hasNextInPlaylist()) {
+        this.youtube.nextPlaylistVideo();
+        this.notify();
+        return;
+      }
       const prevCurrentId = this.queue.getSnapshot().current?.id;
       const nextTrack = this.queue.advance(this.getActivePool(), {
         isAutoAdvance,
@@ -719,6 +725,11 @@ export class CloudPlayer {
       this.seek(0);
       return;
     }
+    if (this.isYouTubePrimary() && this.youtube.hasPrevInPlaylist()) {
+      this.youtube.prevPlaylistVideo();
+      this.notify();
+      return;
+    }
     const prevTrack = this.queue.back();
     this.notify();
     if (!prevTrack) return;
@@ -749,15 +760,17 @@ export class CloudPlayer {
       this.youtube.setMuted(audioSnap.muted);
 
       try {
-        if (primary.youtubePlaylistId) {
-          await this.youtube.playPlaylist(primary.youtubePlaylistId, {
-            title: primary.title,
-            fadeInSec: fadeSec,
-          });
-        } else if (primary.youtubeVideoId) {
+        // Play the exact videoId when present (individual video or expanded album track);
+        // only fall back to native playlist player when there is no individual videoId.
+        if (primary.youtubeVideoId) {
           await this.youtube.playVideo(primary.youtubeVideoId, {
             title: primary.title,
             startAt,
+            fadeInSec: fadeSec,
+          });
+        } else if (primary.youtubePlaylistId) {
+          await this.youtube.playPlaylist(primary.youtubePlaylistId, {
+            title: primary.title,
             fadeInSec: fadeSec,
           });
         }

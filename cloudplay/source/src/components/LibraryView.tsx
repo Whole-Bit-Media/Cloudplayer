@@ -156,6 +156,7 @@ interface LibraryViewProps {
   onSignInRequest?: () => void;
   onOpenProxyRoom?: (profile?: PublicProfileDoc) => void;
   layoutMode?: 'classic' | 'split';
+  onAddYouTubeLinks?: (rawInput: string, mode: 'play-now' | 'queue-next' | 'library-only') => Promise<boolean>;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -320,6 +321,7 @@ export function LibraryView({
   onSignInRequest,
   onOpenProxyRoom,
   layoutMode = 'classic',
+  onAddYouTubeLinks,
 }: LibraryViewProps) {
   const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
   const [selectedPlaylistTabId, setSelectedPlaylistTabId] = useState<string>(
@@ -339,6 +341,7 @@ export function LibraryView({
   const [fetchingWebPhotos, setFetchingWebPhotos] = useState(false);
   const [showItunesTip, setShowItunesTip] = useState(false);
   const [visibleCount, setVisibleCount] = useState(200);
+  const [ytSearchAdding, setYtSearchAdding] = useState(false);
 
   // Shift Multi-Select + Marquee Drag Rectangle + Right-Click Selection Context Menu
   const [shiftHeld, setShiftHeld] = useState(false);
@@ -1364,6 +1367,20 @@ export function LibraryView({
                 if (e.key === 'Escape' && searchQuery) {
                   e.preventDefault();
                   onSearchChange('');
+                } else if (
+                  e.key === 'Enter' &&
+                  onAddYouTubeLinks &&
+                  /(?:youtu\.be\/|youtube\.com\/(?:watch|playlist|shorts|live)|music\.youtube\.com\/)/i.test(
+                    searchQuery
+                  )
+                ) {
+                  e.preventDefault();
+                  setYtSearchAdding(true);
+                  void onAddYouTubeLinks(searchQuery, 'play-now')
+                    .then((ok) => {
+                      if (ok) onSearchChange('');
+                    })
+                    .finally(() => setYtSearchAdding(false));
                 }
               }}
               placeholder={
@@ -1373,7 +1390,7 @@ export function LibraryView({
                     ? `Search ${activePlaylist.name}…`
                     : selectedArtist
                       ? `Search ${selectedArtist}…`
-                      : 'Search tracks, artists, albums, genres…'
+                      : 'Search tracks, artists, albums, or paste YouTube link…'
               }
               className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-8 py-2 sm:py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
             />
@@ -1438,6 +1455,68 @@ export function LibraryView({
           )}
         </div>
       </div>
+
+      {/* Instant Pasted YouTube Link Action Bar (appears when a user pastes an individual video or album/playlist URL into the search box) */}
+      {onAddYouTubeLinks &&
+        /(?:youtu\.be\/|youtube\.com\/(?:watch|playlist|shorts|live|embed)|music\.youtube\.com\/)/i.test(
+          searchQuery
+        ) && (
+          <div className="px-3 sm:px-5 py-2 border-b border-[#E08E45]/35 bg-[#1B140C] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <span className="text-[#F5CFA0] inline-flex items-center gap-2 min-w-0 truncate">
+              <Film className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span className="truncate">
+                YouTube link detected — add this video or expand album/playlist directly:
+              </span>
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={ytSearchAdding}
+                onClick={() => {
+                  setYtSearchAdding(true);
+                  void onAddYouTubeLinks(searchQuery, 'library-only')
+                    .then((ok) => {
+                      if (ok) onSearchChange('');
+                    })
+                    .finally(() => setYtSearchAdding(false));
+                }}
+                className="px-2.5 py-1 rounded bg-[#181B22] border border-white/15 text-[#E5E7EB] hover:text-white disabled:opacity-50"
+              >
+                {ytSearchAdding ? 'Resolving…' : 'Add'}
+              </button>
+              <button
+                type="button"
+                disabled={ytSearchAdding}
+                onClick={() => {
+                  setYtSearchAdding(true);
+                  void onAddYouTubeLinks(searchQuery, 'queue-next')
+                    .then((ok) => {
+                      if (ok) onSearchChange('');
+                    })
+                    .finally(() => setYtSearchAdding(false));
+                }}
+                className="px-2.5 py-1 rounded bg-[#1E222B] border border-white/15 text-[#F3F4F6] hover:border-[#E08E45] disabled:opacity-50"
+              >
+                Queue Next
+              </button>
+              <button
+                type="button"
+                disabled={ytSearchAdding}
+                onClick={() => {
+                  setYtSearchAdding(true);
+                  void onAddYouTubeLinks(searchQuery, 'play-now')
+                    .then((ok) => {
+                      if (ok) onSearchChange('');
+                    })
+                    .finally(() => setYtSearchAdding(false));
+                }}
+                className="px-3 py-1 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59] disabled:opacity-50"
+              >
+                {ytSearchAdding ? 'Loading…' : 'Play Now'}
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Mobile Area Strip (<lg) + Desktop Contextual Loop / View Controls Row */}
       {!activePlaylist && (

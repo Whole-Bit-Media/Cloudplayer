@@ -10,6 +10,11 @@ export interface YouTubeDeckSnapshot {
   playing: boolean;
   loading: boolean;
   videoId: string | null;
+  playlistId: string | null;
+  playlistIndex: number;
+  playlistLength: number;
+  currentVideoTitle: string | null;
+  currentVideoAuthor: string | null;
   currentTime: number;
   duration: number;
   commercialDetected: boolean;
@@ -25,6 +30,9 @@ interface YTPlayerInstance {
   loadPlaylist(args: { list: string; listType?: 'playlist'; index?: number }): void;
   nextVideo?(): void;
   previousVideo?(): void;
+  playVideoAt?(index: number): void;
+  getPlaylist?(): string[] | null;
+  getPlaylistIndex?(): number;
   playVideo(): void;
   pauseVideo(): void;
   stopVideo(): void;
@@ -117,7 +125,7 @@ export class YouTubeDeckController {
   private playerReady = false;
   private pendingPlay:
     | { kind: 'video'; videoId: string; startAt: number; fadeSec: number }
-    | { kind: 'playlist'; playlistId: string; fadeSec: number }
+    | { kind: 'playlist'; playlistId: string; startIndex: number; fadeSec: number }
     | null = null;
 
   private active = false;
@@ -125,6 +133,10 @@ export class YouTubeDeckController {
   private loading = false;
   private videoId: string | null = null;
   private playlistId: string | null = null;
+  private playlistIndex = 0;
+  private playlistLength = 0;
+  private currentVideoTitle: string | null = null;
+  private currentVideoAuthor: string | null = null;
   private expectedTitle: string | null = null;
   private knownMainDuration = 0;
   private currentTime = 0;
@@ -177,7 +189,7 @@ export class YouTubeDeckController {
           const p = this.pendingPlay;
           this.pendingPlay = null;
           if (p.kind === 'playlist') {
-            this.startLoadedPlaylist(p.playlistId, p.fadeSec);
+            this.startLoadedPlaylist(p.playlistId, p.startIndex, p.fadeSec);
           } else {
             this.startLoadedVideo(p.videoId, p.startAt, p.fadeSec);
           }
@@ -223,6 +235,14 @@ export class YouTubeDeckController {
           onError: (e) => {
             this.loading = false;
             this.playing = false;
+            if (this.playlistId && this.hasNextInPlaylist()) {
+              this.onNoticeCb?.(
+                `Skipping unavailable playlist video (code ${e.data}) — playing next track in playlist…`,
+                'warning'
+              );
+              this.nextPlaylistVideo();
+              return;
+            }
             if (!this.backgroundVisualOnly) {
               this.onNoticeCb?.(
                 `YouTube video unavailable for embedded playback (code ${e.data}) — advancing…`,
@@ -239,6 +259,107 @@ export class YouTubeDeckController {
     });
   }
 
+  private syncPlaylistMetadata(): void {
+    if (!this.player || !this.playerReady) return;
+    try {
+      const data = this.player.getVideoData?.();
+      const activeId = data?.video_id?.trim() || null;
+      if (data?.title?.trim()) {
+        this.currentVideoTitle = data.title.trim();
+      }
+      if (data?.author?.trim()) {
+        this.currentVideoAuthor = data.author.trim();
+      }
+      if (this.playlistId) {
+        const list = this.player.getPlaylist?.();
+        const idx = this.player.getPlaylistIndex?.();
+        if (Array.isArray(list) && list.length > 0) {
+          this.playlistLength = list.length;
+        }
+        if (typeof idx === 'number' && idx >= 0) {
+          if (idx !== this.playlistIndex) {
+            // Advanced to a new song inside the YouTube playlist — reset per-track state
+            this.playlistIndex = idx;
+            this.knownMainDuration = 0;
+            this.crossfadeTriggered = false;
+            this.commercialDetected = false;
+            this.commercialReason = null;
+          }
+        }
+        // Keep videoId synced with the active playlist track so song #2+ is never mistaken for an ad
+        if (activeId) {
+          const inList = !Array.isArray(list) || list.length === 0 || list.includes(activeId);
+          if (inList) {
+            if (this.videoId !== activeId) {
+              this.knownMainDuration = 0;
+              this.crossfadeTriggered = false;
+            }
+            this.videoId = activeId;
+          }
+        }
+      }
+    } catch {
+      // Ignore transient iframe errors
+    }
+  }
+
+  hasNextInPlaylist(): boolean {
+    if (!this.active || !this.playlistId || !this.player || !this.playerReady) return false;
+    try {
+      const list = this.player.getPlaylist?.();
+      const idx = this.player.getPlaylistIndex?.();
+      if (Array.isArray(list) && list.length > 1 && typeof idx === 'number' && idx >= 0) {
+        return idx < list.length - 1;
+      }
+    } catch {
+      // Ignore
+    }
+    return this.playlistLength > 1 && this.playlistIndex < this.playlistLength - 1;
+  }
+
+  hasPrevInPlaylist(): boolean {
+    if (!this.active || !this.playlistId || !this.player || !this.playerReady) return false;
+    try {
+      const idx = this.player.getPlaylistIndex?.();
+      if (typeof idx === 'number' && idx > 0) return true;
+    } catch {
+      // Ignore
+    }
+    return this.playlistIndex > 0;
+  }
+
+  nextPlaylistVideo(): boolean {
+    if (!this.active || !this.playlistId || !this.player || !this.playerReady) return false;
+    try {
+      this.knownMainDuration = 0;
+      this.crossfadeTriggered = false;
+      this.commercialDetected = false;
+      this.commercialReason = null;
+      this.loading = true;
+      this.player.nextVideo?.();
+      this.notify();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  prevPlaylistVideo(): boolean {
+    if (!this.active || !this.playlistId || !this.player || !this.playerReady) return false;
+    try {
+      this.knownMainDuration = 0;
+      this.crossfadeTriggered = false;
+      this.commercialDetected = false;
+      this.commercialReason = null;
+      this.loading = true;
+      this.player.previousVideo?.();
+      this.notify();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private handleStateChange(state: number): void {
     // 0=ENDED, 1=PLAYING, 2=PAUSED, 3=BUFFERING
     if (!this.active) return;
@@ -246,11 +367,7 @@ export class YouTubeDeckController {
     if (state === 1) {
       this.loading = false;
       this.playing = true;
-      // When playing a YouTube playlist, track the currently active video ID once stable
-      if (this.playlistId && !this.videoId) {
-        const curId = this.player?.getVideoData?.()?.video_id;
-        if (curId) this.videoId = curId;
-      }
+      this.syncPlaylistMetadata();
       if (!this.backgroundVisualOnly) {
         this.inspectForCommercials();
       }
@@ -258,9 +375,31 @@ export class YouTubeDeckController {
       this.playing = false;
     } else if (state === 3) {
       this.loading = true;
+      this.syncPlaylistMetadata();
     } else if (state === 0) {
       this.playing = false;
       this.loading = false;
+      this.syncPlaylistMetadata();
+
+      // Inside a multi-track YouTube playlist, do NOT abandon the playlist when track 1..N-1 ends!
+      if (this.playlistId && this.hasNextInPlaylist()) {
+        const endedIdx = this.playlistIndex;
+        window.setTimeout(() => {
+          if (!this.active || !this.playlistId || !this.player || !this.playerReady) return;
+          try {
+            const st = this.player.getPlayerState();
+            const curIdx = this.player.getPlaylistIndex?.() ?? endedIdx;
+            if ((st === 0 || st === 5 || st === -1) && curIdx === endedIdx) {
+              this.nextPlaylistVideo();
+            }
+          } catch {
+            // Ignore
+          }
+        }, 450);
+        this.notify();
+        return;
+      }
+
       const alreadyAdvanced = this.crossfadeTriggered;
       this.crossfadeTriggered = false;
       if (!alreadyAdvanced && !this.backgroundVisualOnly) {
@@ -274,6 +413,10 @@ export class YouTubeDeckController {
     if (!this.player) return;
     this.videoId = videoId;
     this.playlistId = null;
+    this.playlistIndex = 0;
+    this.playlistLength = 0;
+    this.currentVideoTitle = this.expectedTitle;
+    this.currentVideoAuthor = null;
     this.knownMainDuration = 0;
     this.commercialDetected = false;
     this.commercialReason = null;
@@ -299,10 +442,14 @@ export class YouTubeDeckController {
     this.notify();
   }
 
-  private startLoadedPlaylist(playlistId: string, fadeInSec: number): void {
+  private startLoadedPlaylist(playlistId: string, startIndex: number, fadeInSec: number): void {
     if (!this.player) return;
     this.playlistId = playlistId;
+    this.playlistIndex = Math.max(0, startIndex);
+    this.playlistLength = 0;
     this.videoId = null;
+    this.currentVideoTitle = this.expectedTitle;
+    this.currentVideoAuthor = null;
     this.knownMainDuration = 0;
     this.commercialDetected = false;
     this.commercialReason = null;
@@ -319,7 +466,7 @@ export class YouTubeDeckController {
     if (this.muted) this.player.mute();
     else this.player.unMute();
 
-    this.player.loadPlaylist({ list: playlistId, listType: 'playlist', index: 0 });
+    this.player.loadPlaylist({ list: playlistId, listType: 'playlist', index: Math.max(0, startIndex) });
     try {
       this.player.setLoop?.(this.loopAll);
     } catch {
@@ -341,6 +488,9 @@ export class YouTubeDeckController {
     this.active = true;
     this.videoId = videoId;
     this.playlistId = null;
+    this.playlistIndex = 0;
+    this.playlistLength = 0;
+    this.currentVideoTitle = options.title ?? null;
     this.loading = true;
     this.notify();
 
@@ -360,12 +510,15 @@ export class YouTubeDeckController {
 
   async playPlaylist(
     playlistId: string,
-    options: { title?: string; fadeInSec?: number } = {}
+    options: { title?: string; startIndex?: number; fadeInSec?: number } = {}
   ): Promise<void> {
     this.expectedTitle = options.title ?? null;
     this.active = true;
     this.playlistId = playlistId;
+    this.playlistIndex = Math.max(0, options.startIndex ?? 0);
+    this.playlistLength = 0;
     this.videoId = null;
+    this.currentVideoTitle = options.title ?? null;
     this.loading = true;
     this.notify();
 
@@ -373,13 +526,14 @@ export class YouTubeDeckController {
       this.pendingPlay = {
         kind: 'playlist',
         playlistId,
+        startIndex: Math.max(0, options.startIndex ?? 0),
         fadeSec: options.fadeInSec ?? 0,
       };
       return;
     }
 
     await this.ensurePlayer();
-    this.startLoadedPlaylist(playlistId, options.fadeInSec ?? 0);
+    this.startLoadedPlaylist(playlistId, options.startIndex ?? 0, options.fadeInSec ?? 0);
   }
 
   pause(): void {
@@ -611,6 +765,8 @@ export class YouTubeDeckController {
         this.currentTime = cur;
         this.duration = dur;
 
+        this.syncPlaylistMetadata();
+
         if (!this.commercialDetected && dur > 35 && this.knownMainDuration === 0) {
           this.knownMainDuration = dur;
         }
@@ -619,10 +775,13 @@ export class YouTubeDeckController {
           this.inspectForCommercials();
         }
 
-        // End-of-track crossfade trigger into next upcoming track (skipped in background visual mode, Loop One, or right after seek)
+        // End-of-track crossfade trigger into next upcoming track
+        // NEVER exit a multi-track YouTube playlist before its remaining tracks play!
         const withinSeekGrace = performance.now() < this.seekGraceUntil;
+        const moreTracksInPlaylist = Boolean(this.playlistId && this.hasNextInPlaylist());
         if (
           !this.backgroundVisualOnly &&
+          !moreTracksInPlaylist &&
           !this.commercialDetected &&
           !this.singleLoop &&
           !this.suppressCrossfade &&
@@ -679,7 +838,18 @@ export class YouTubeDeckController {
 
     let reason: string | null = null;
 
-    if (activeId && activeId !== this.videoId) {
+    if (this.playlistId) {
+      // In playlist mode, tracks change naturally from song 1 -> song 2 -> song 3.
+      // Only flag an ad if the active video is genuinely unlisted or absent from a loaded playlist.
+      const list = this.player.getPlaylist?.();
+      const confirmedOutsidePlaylist =
+        Array.isArray(list) && list.length > 0 && Boolean(activeId) && !list.includes(activeId!);
+      if (confirmedOutsidePlaylist) {
+        reason = 'Ad creative ID mismatch detected';
+      } else if (data?.title === '' && dur > 0 && dur <= 35 && state === 1) {
+        reason = 'Unlisted commercial interstitial detected';
+      }
+    } else if (activeId && activeId !== this.videoId) {
       reason = 'Ad creative ID mismatch detected';
     } else if (activeUrl && activeUrl.includes('v=') && !activeUrl.includes(this.videoId)) {
       reason = 'Commercial stream redirection detected';
@@ -783,6 +953,11 @@ export class YouTubeDeckController {
       playing: this.playing,
       loading: this.loading,
       videoId: this.videoId,
+      playlistId: this.playlistId,
+      playlistIndex: this.playlistIndex,
+      playlistLength: this.playlistLength,
+      currentVideoTitle: this.currentVideoTitle,
+      currentVideoAuthor: this.currentVideoAuthor,
       currentTime: this.currentTime,
       duration: this.duration,
       commercialDetected: this.commercialDetected,

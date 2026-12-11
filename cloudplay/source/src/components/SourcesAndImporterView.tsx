@@ -27,6 +27,7 @@ interface SourcesAndImporterViewProps {
   onConnectProvider: (providerId: string, config?: Record<string, string>) => Promise<boolean>;
   onDisconnectProvider: (providerId: string) => void;
   onAddFiles: (files: FileList) => void;
+  onAddYouTubeLinks?: (rawInput: string, mode: 'play-now' | 'queue-next' | 'library-only') => Promise<boolean>;
   onSaveImportedPlaylist: (name: string, tracks: Track[]) => void;
   onOpenRepoTab?: () => void;
 }
@@ -49,6 +50,7 @@ export function SourcesAndImporterView({
   onConnectProvider,
   onDisconnectProvider,
   onAddFiles,
+  onAddYouTubeLinks,
   onSaveImportedPlaylist,
   onOpenRepoTab,
 }: SourcesAndImporterViewProps) {
@@ -58,6 +60,8 @@ export function SourcesAndImporterView({
   const [connectError, setConnectError] = useState<string | null>(null);
   const [showAdvancedApis, setShowAdvancedApis] = useState(false);
   const [showItunesTip, setShowItunesTip] = useState(false);
+  const [ytQuickInput, setYtQuickInput] = useState('');
+  const [ytQuickBusy, setYtQuickBusy] = useState(false);
 
   // Playlist Importer state
   const [importResult, setImportResult] = useState<PlaylistImportResult | null>(null);
@@ -65,6 +69,18 @@ export function SourcesAndImporterView({
   const [pasteName, setPasteName] = useState('Imported Mix.m3u8');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioFilesRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSubmitYtQuick = async (mode: 'play-now' | 'queue-next' | 'library-only') => {
+    const raw = ytQuickInput.trim();
+    if (!raw || !onAddYouTubeLinks) return;
+    setYtQuickBusy(true);
+    try {
+      const ok = await onAddYouTubeLinks(raw, mode);
+      if (ok) setYtQuickInput('');
+    } finally {
+      setYtQuickBusy(false);
+    }
+  };
 
   const handleFieldChange = (providerId: string, key: string, value: string) => {
     setFormValues((prev) => ({
@@ -154,13 +170,24 @@ export function SourcesAndImporterView({
             {descriptor.id === 'local' || descriptor.id === 'studio' ? (
               <span className="text-xs font-mono text-emerald-400 shrink-0">Active</span>
             ) : isConnected ? (
-              <button
-                type="button"
-                onClick={() => onDisconnectProvider(descriptor.id)}
-                className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1B1F27] text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                Disconnect
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {descriptor.configFields && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedConfigId(isExpanded ? null : descriptor.id)}
+                    className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap"
+                  >
+                    {descriptor.id === 'youtube' ? 'OAuth / Settings' : 'Configure'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onDisconnectProvider(descriptor.id)}
+                  className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1B1F27] text-[#D1D5DB] hover:text-white transition-colors whitespace-nowrap"
+                >
+                  Disconnect
+                </button>
+              </div>
             ) : descriptor.configFields ? (
               <button
                 type="button"
@@ -188,6 +215,54 @@ export function SourcesAndImporterView({
             {descriptor.capabilities.join(' · ')}
           </div>
         </div>
+
+        {/* Always-accessible inline YouTube individual link & album/playlist paste bar */}
+        {descriptor.id === 'youtube' && onAddYouTubeLinks && (
+          <div className="pt-3 border-t border-white/[0.07] space-y-2">
+            <label className="block text-[11px] font-medium text-[#D1D5DB]">
+              Paste individual YouTube link(s) or album/playlist URL
+            </label>
+            <textarea
+              rows={2}
+              value={ytQuickInput}
+              onChange={(e) => setYtQuickInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSubmitYtQuick('play-now');
+                }
+              }}
+              placeholder="https://www.youtube.com/watch?v=...  or  https://youtu.be/...  or  https://www.youtube.com/playlist?list=OLAK5uy_..."
+              className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 px-3 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45] resize-none"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={ytQuickBusy || !ytQuickInput.trim()}
+                onClick={() => void handleSubmitYtQuick('library-only')}
+                className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white disabled:opacity-40"
+              >
+                {ytQuickBusy ? 'Resolving…' : 'Add to Library'}
+              </button>
+              <button
+                type="button"
+                disabled={ytQuickBusy || !ytQuickInput.trim()}
+                onClick={() => void handleSubmitYtQuick('queue-next')}
+                className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#1C2029] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/60 disabled:opacity-40"
+              >
+                Queue Next
+              </button>
+              <button
+                type="button"
+                disabled={ytQuickBusy || !ytQuickInput.trim()}
+                onClick={() => void handleSubmitYtQuick('play-now')}
+                className="px-3.5 py-1.5 rounded-md text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40"
+              >
+                {ytQuickBusy ? 'Loading…' : 'Play Now'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {isExpanded && descriptor.configFields && (
           <div className="pt-3 border-t border-white/[0.07] space-y-3">
@@ -450,7 +525,7 @@ export function SourcesAndImporterView({
             <div className="rounded-xl bg-[#111318] border border-white/[0.08] p-5 space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs font-medium text-[#D1D5DB]">
-                  Paste M3U / XML / WPL / JSON
+                  Paste M3U / XML / WPL / JSON / YouTube Links
                 </span>
                 <input
                   type="text"
@@ -464,7 +539,7 @@ export function SourcesAndImporterView({
                 rows={7}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder="#EXTM3U&#10;#EXTINF:210,Artist - Song Title (2024 Remaster)&#10;/path/to/song.flac"
+                placeholder="Paste M3U/XML/JSON or one YouTube link per line:&#10;https://www.youtube.com/watch?v=...&#10;https://youtu.be/..."
                 className="w-full rounded-lg bg-[#0B0C0E] border border-white/10 p-3 font-mono text-xs text-[#D1D5DB] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45] resize-none"
               />
               <div className="flex justify-end">

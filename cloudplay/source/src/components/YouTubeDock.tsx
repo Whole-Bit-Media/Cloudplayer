@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ChevronLeft,
+  ChevronRight,
   Maximize2,
   Minimize2,
   Pause,
@@ -112,10 +114,39 @@ export function YouTubeDock({
           >
             <Tv2 className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
             <span className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
-              {currentTrack?.title || 'YouTube Video Deck'}
+              {snapshot.playlistId && snapshot.currentVideoTitle
+                ? snapshot.currentVideoTitle
+                : currentTrack?.title || 'YouTube Video Deck'}
             </span>
           </button>
           <div className="flex items-center gap-1 shrink-0">
+            {snapshot.playlistId && snapshot.playlistLength > 1 && (
+              <div className="inline-flex items-center gap-0.5 bg-[#0B0C0E] border border-white/10 rounded px-1 py-0.5 text-[10px] font-mono text-[#D1D5DB]">
+                <button
+                  type="button"
+                  onClick={() => controller.prevPlaylistVideo()}
+                  disabled={snapshot.playlistIndex <= 0}
+                  className="p-0.5 hover:text-white disabled:opacity-35"
+                  title="Previous track in YouTube playlist"
+                  aria-label="Previous track in YouTube playlist"
+                >
+                  <ChevronLeft className="w-3 h-3" />
+                </button>
+                <span className="tabular-nums px-0.5">
+                  {snapshot.playlistIndex + 1}/{snapshot.playlistLength}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => controller.nextPlaylistVideo()}
+                  disabled={snapshot.playlistIndex >= snapshot.playlistLength - 1}
+                  className="p-0.5 hover:text-white disabled:opacity-35"
+                  title="Next track in YouTube playlist"
+                  aria-label="Next track in YouTube playlist"
+                >
+                  <ChevronRight className="w-3 h-3" />
+                </button>
+              </div>
+            )}
             {currentTrack && onSendTrackToFaze && (
               <button
                 type="button"
