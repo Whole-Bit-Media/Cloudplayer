@@ -6,6 +6,8 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -13,7 +15,7 @@ const CHUNK_SIZE = 16 * 1024; // 16 KB safe across all WebRTC DataChannel implem
 const MAX_BUFFERED = 256 * 1024;
 const MAX_STREAM_FILE_BYTES = 180 * 1024 * 1024; // 180 MB safety cap
 
-function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 2200): Promise<void> {
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 3500): Promise<void> {
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
@@ -59,6 +61,7 @@ export function startSenderLiveStream(params: {
   let unsubDoc: (() => void) | null = null;
   let pc: RTCPeerConnection | null = null;
   let connectTimer: number | null = null;
+  let disconnectGraceTimer: number | null = null;
 
   const cleanup = () => {
     if (closed) return;
@@ -66,6 +69,10 @@ export function startSenderLiveStream(params: {
     if (connectTimer !== null) {
       window.clearTimeout(connectTimer);
       connectTimer = null;
+    }
+    if (disconnectGraceTimer !== null) {
+      window.clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = null;
     }
     if (unsubDoc) {
       unsubDoc();
@@ -106,10 +113,26 @@ export function startSenderLiveStream(params: {
 
       pc.oniceconnectionstatechange = () => {
         if (!pc || closed) return;
-        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+        const state = pc.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          if (disconnectGraceTimer !== null) {
+            window.clearTimeout(disconnectGraceTimer);
+            disconnectGraceTimer = null;
+          }
+          return;
+        }
+        if (state === 'failed') {
           if (channel.readyState !== 'closed') {
             handleFail('Peer connection dropped during live stream.');
           }
+        } else if (state === 'disconnected' && disconnectGraceTimer === null) {
+          // Allow 5s for transient Wi-Fi/NAT recovery before aborting
+          disconnectGraceTimer = window.setTimeout(() => {
+            disconnectGraceTimer = null;
+            if (pc && !closed && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+              handleFail('Peer connection dropped during live stream.');
+            }
+          }, 5000);
         }
       };
 

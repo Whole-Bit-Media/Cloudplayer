@@ -808,7 +808,7 @@ export default function App() {
   }, [user, myFazeHandle]);
 
   // Keep live online presence heartbeat fresh so other FAZE users know when you're online & ready to stream
-  // Throttled to max once every 20s on window focus so rapid Alt+Tab never hammers Firestore or UI state
+  // Throttled on window focus, with immediate recovery when network comes back online
   useEffect(() => {
     if (!user) return;
     lastHeartbeatAtRef.current = Date.now();
@@ -820,11 +820,19 @@ export default function App() {
       lastHeartbeatAtRef.current = now;
       void heartbeatPresence(user.uid, 'here');
     };
+    const handleOnline = () => {
+      lastHeartbeatAtRef.current = Date.now();
+      void heartbeatPresence(user.uid, 'here');
+    };
     const intervalId = window.setInterval(tick, 50_000);
     window.addEventListener('focus', tick);
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       window.clearInterval(intervalId);
       window.removeEventListener('focus', tick);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', tick);
     };
   }, [user?.uid]);
 

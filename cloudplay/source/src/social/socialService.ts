@@ -8,7 +8,9 @@ import {
   limit,
   onSnapshot,
   orderBy,
+  Query,
   query,
+  QuerySnapshot,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -51,6 +53,108 @@ function makeSafeId(prefix: string): string {
 
 function clampStr(v: string | undefined | null, max: number): string {
   return (v ?? '').trim().slice(0, max);
+}
+
+/**
+ * Wraps a Firestore `onSnapshot` query with automatic exponential-backoff reconnection
+ * and browser `online` / wake recovery so flaky Wi-Fi, sleep/wake, or WebView pauses
+ * never permanently kill live presence, jams, queue, or share subscriptions.
+ */
+function createResilientSnapshot(
+  q: Query<DocumentData>,
+  onData: (snap: QuerySnapshot<DocumentData>) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  let disposed = false;
+  let activeUnsub: (() => void) | null = null;
+  let retryTimer: number | null = null;
+  let retryDelayMs = 2000;
+  let needsReconnect = false;
+
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const attach = () => {
+    if (disposed) return;
+    clearRetry();
+    if (activeUnsub) {
+      try {
+        activeUnsub();
+      } catch {
+        // Ignore teardown errors
+      }
+      activeUnsub = null;
+    }
+    needsReconnect = false;
+    activeUnsub = onSnapshot(
+      q,
+      (snap) => {
+        retryDelayMs = 2000;
+        needsReconnect = false;
+        onData(snap);
+      },
+      (err) => {
+        if (disposed) return;
+        needsReconnect = true;
+        onError?.(err);
+        // Do not aggressively retry hard permission failures
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code ?? '')
+            : '';
+        if (code === 'permission-denied') return;
+        clearRetry();
+        const delay = retryDelayMs;
+        retryDelayMs = Math.min(30_000, Math.round(retryDelayMs * 1.8));
+        retryTimer = window.setTimeout(() => {
+          if (!disposed) attach();
+        }, delay);
+      }
+    );
+  };
+
+  const handleOnline = () => {
+    if (disposed) return;
+    retryDelayMs = 2000;
+    if (needsReconnect || !activeUnsub) {
+      attach();
+    }
+  };
+
+  const handleVisibility = () => {
+    if (disposed || document.visibilityState !== 'visible') return;
+    if (needsReconnect || !activeUnsub) {
+      retryDelayMs = 2000;
+      attach();
+    }
+  };
+
+  attach();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+  }
+
+  return () => {
+    disposed = true;
+    clearRetry();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    }
+    if (activeUnsub) {
+      try {
+        activeUnsub();
+      } catch {
+        // Ignore teardown errors
+      }
+      activeUnsub = null;
+    }
+  };
 }
 
 // ─── Local Persistence for Offline Solo Rehearsal & Loose Branding ───
@@ -224,7 +328,7 @@ export function subscribePublicProfiles(
 ): () => void {
   const path = 'publicProfiles';
   const q = query(collection(db, path), where('isPublic', '==', true), limit(24));
-  return onSnapshot(
+  return createResilientSnapshot(
     q,
     (snap) => {
       const list: PublicProfileDoc[] = snap.docs.map((d) => {
@@ -297,7 +401,7 @@ export function subscribePublicJams(
 ): () => void {
   const path = 'jams';
   const q = query(collection(db, path), where('visibility', '==', 'public'), limit(40));
-  return onSnapshot(
+  return createResilientSnapshot(
     q,
     (snap) => {
       const list = snap.docs
@@ -540,7 +644,7 @@ export function subscribeJamQueue(
     orderBy('createdAt', 'asc'),
     limit(40)
   );
-  return onSnapshot(
+  return createResilientSnapshot(
     q,
     (snap) => {
       const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<JamQueueItemDoc, 'id'>) }));
@@ -674,7 +778,7 @@ export function subscribeJamMessages(
     orderBy('createdAt', 'desc'),
     limit(60)
   );
-  return onSnapshot(
+  return createResilientSnapshot(
     q,
     (snap) => {
       const list: JamMessageDoc[] = snap.docs
@@ -758,7 +862,7 @@ export function subscribeWormsPool(
     where('stage', 'in', ['worm', 'virus-station']),
     limit(40)
   );
-  return onSnapshot(
+  return createResilientSnapshot(
     q,
     (snap) => {
       const list = snap.docs
@@ -998,7 +1102,7 @@ export function subscribeFazeShares(
 
   const unsubs: Array<() => void> = [];
   unsubs.push(
-    onSnapshot(
+    createResilientSnapshot(
       qUid,
       (snap) => {
         inboxByUid = snap.docs.map((d) => toDoc(d.id, d.data()));
@@ -1008,7 +1112,7 @@ export function subscribeFazeShares(
     )
   );
   unsubs.push(
-    onSnapshot(
+    createResilientSnapshot(
       qSent,
       (snap) => {
         sentDocs = snap.docs.map((d) => toDoc(d.id, d.data()));
@@ -1026,7 +1130,7 @@ export function subscribeFazeShares(
       limit(30)
     );
     unsubs.push(
-      onSnapshot(
+      createResilientSnapshot(
         qHandle,
         (snap) => {
           inboxByHandle = snap.docs.map((d) => toDoc(d.id, d.data()));
@@ -1122,7 +1226,7 @@ export function subscribeVinePlaylists(
 ): () => void {
   const path = 'vinePlaylists';
   const q = query(collection(db, path), limit(40));
-  return onSnapshot(
+  return createResilientSnapshot(
     q,
     (snap) => {
       const lists: VinePlaylistDoc[] = snap.docs

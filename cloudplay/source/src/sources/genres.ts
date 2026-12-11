@@ -24,7 +24,8 @@ export const CANONICAL_GENRES = [
   'Metal',
   'Pop',
   'Electronic & Dance',
-  'Ambient & Lo-Fi',
+  'Ambient',
+  'Lo-Fi & Chill',
   'Funk & Disco',
   'Folk & Country',
   'Reggae & Dub',
@@ -53,7 +54,7 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   7: 'Hip-Hop & Rap', // Hip-Hop
   8: 'Jazz & Blues', // Jazz
   9: 'Metal', // Metal
-  10: 'Ambient & Lo-Fi', // New Age
+  10: 'Ambient', // New Age
   11: 'Pop', // Oldies
   12: null, // Other
   13: 'Pop', // Pop
@@ -69,8 +70,8 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   23: null, // Pranks
   24: 'Soundtrack & Score', // Soundtrack
   25: 'Electronic & Dance', // Euro-Techno
-  26: 'Ambient & Lo-Fi', // Ambient
-  27: 'Ambient & Lo-Fi', // Trip-Hop
+  26: 'Ambient', // Ambient
+  27: 'Lo-Fi & Chill', // Trip-Hop
   28: 'Pop', // Vocal
   29: 'Jazz & Blues', // Jazz+Funk
   30: 'Jazz & Blues', // Fusion
@@ -87,8 +88,8 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   41: 'Electronic & Dance', // Bass
   42: 'R&B & Soul', // Soul
   43: 'Rock', // Punk
-  44: 'Ambient & Lo-Fi', // Space
-  45: 'Ambient & Lo-Fi', // Meditative
+  44: 'Ambient', // Space
+  45: 'Ambient', // Meditative
   46: 'Pop', // Instrumental Pop
   47: 'Rock', // Instrumental Rock
   48: 'Latin & World', // Ethnic
@@ -98,7 +99,7 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   52: 'Electronic & Dance', // Electronic
   53: 'Folk & Country', // Pop-Folk
   54: 'Electronic & Dance', // Eurodance
-  55: 'Ambient & Lo-Fi', // Dream
+  55: 'Ambient', // Dream
   56: 'Rock', // Southern Rock
   57: 'Spoken & Podcast', // Comedy
   58: null, // Cult
@@ -114,7 +115,7 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   68: 'Electronic & Dance', // Rave
   69: 'Soundtrack & Score', // Showtunes
   70: null, // Trailer
-  71: 'Ambient & Lo-Fi', // Lo-Fi
+  71: 'Lo-Fi & Chill', // Lo-Fi
   72: 'Latin & World', // Tribal
   73: 'Rock', // Acid Punk
   74: 'Jazz & Blues', // Acid Jazz
@@ -141,7 +142,7 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   95: 'Rock', // Slow Rock
   96: 'Jazz & Blues', // Big Band
   97: 'Classical', // Chorus
-  98: 'Ambient & Lo-Fi', // Easy Listening
+  98: 'Lo-Fi & Chill', // Easy Listening
   99: 'Folk & Country', // Acoustic
   100: 'Spoken & Podcast', // Humour
   101: 'Spoken & Podcast', // Speech
@@ -190,14 +191,14 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   145: 'Soundtrack & Score', // Anime
   146: 'Pop', // JPop
   147: 'Pop', // Synthpop
-  148: 'Ambient & Lo-Fi', // Abstract
+  148: 'Ambient', // Abstract
   149: 'Rock', // Art Rock
   150: 'Classical', // Baroque
   151: 'Latin & World', // Bhangra
   152: 'Electronic & Dance', // Big Beat
   153: 'Electronic & Dance', // Breakbeat
-  154: 'Ambient & Lo-Fi', // Chillout
-  155: 'Ambient & Lo-Fi', // Downtempo
+  154: 'Lo-Fi & Chill', // Chillout
+  155: 'Lo-Fi & Chill', // Downtempo
   156: 'Reggae & Dub', // Dub
   157: 'Electronic & Dance', // EBM
   158: null, // Eclectic
@@ -208,12 +209,12 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   163: 'Rock', // Garage
   164: 'Latin & World', // Global
   165: 'Electronic & Dance', // IDM
-  166: 'Ambient & Lo-Fi', // Illbient
+  166: 'Ambient', // Illbient
   167: 'Metal', // Industro-Goth
   168: 'Rock', // Jam Band
   169: 'Rock', // Krautrock
   170: 'Electronic & Dance', // Leftfield
-  171: 'Ambient & Lo-Fi', // Lounge
+  171: 'Lo-Fi & Chill', // Lounge
   172: 'Rock', // Math Rock
   173: 'Alternative & Indie', // New Romantic
   174: 'Electronic & Dance', // Nu-Breakz
@@ -233,7 +234,7 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   188: 'Hip-Hop & Rap', // G-Funk
   189: 'Electronic & Dance', // Dubstep
   190: 'Electronic & Dance', // Garage Rock / UK Garage
-  191: 'Electronic & Dance', // Psymbient
+  191: 'Ambient', // Psymbient
 };
 
 export function decodeId3v1GenreCode(code: number): CanonicalGenre | null {
@@ -342,10 +343,15 @@ const CANONICAL_GENRE_EXACT_RULES: Array<[RegExp, CanonicalGenre]> = [
     /^(?:electronic(?:\s+music)?|electronic\s*&\s*dance|electronica|edm|dance(?:\s+music)?|dance[\s/&]+electronic|house(?:\s+music)?|deep\s+house|tech\s+house|progressive\s+house|afro\s+house|electro\s+house|tropical\s+house|future\s+house|acid\s+house|techno|minimal\s+techno|detroit\s+techno|trance|psytrance|dubstep|drum\s*(?:&|and|n)\s*bass|dnb|jungle|idm|electro|synthwave|retrowave|vaporwave|chillstep|future\s+bass|breakbeat|breaks|uk\s+garage|2[\s-]?step|club(?:\s+music)?|rave|hardstyle|industrial|big\s+beat|glitch|bass\s+music|jersey\s+club|eurodance)$/i,
     'Electronic & Dance',
   ],
-  // Ambient & Lo-Fi
+  // Ambient (standalone category)
   [
-    /^(?:ambient(?:\s+music)?|ambient\s*&\s*lo[\s-]?fi|lo[\s-]?fi(?:\s+beats|\s+hip[\s-]?hop|\s+chill)?|lofi(?:\s+beats)?|downtempo|chillout|chill[\s-]?out|chillwave|chill\s+beats|drone(?:\s+music)?|new\s+age|meditation|meditative|trip[\s-]?hop|lounge|easy\s+listening|study\s+beats|atmospheric|dark\s+ambient|space\s+music|minimalism)$/i,
-    'Ambient & Lo-Fi',
+    /^(?:ambient(?:\s+music|\s+electronic|\s+dub|\s+techno)?|dark\s+ambient|drone(?:\s+music)?|space(?:\s+music|\s+ambient)?|new\s+age|meditation|meditative|atmospheric|minimalism|soundscape|soundscapes|illbient|psymbient|abstract|sleep(?:\s+music)?|ambient\s*&\s*drone)$/i,
+    'Ambient',
+  ],
+  // Lo-Fi & Chill
+  [
+    /^(?:lo[\s-]?fi(?:\s+beats|\s+hip[\s-]?hop|\s+chill)?|lofi(?:\s+beats)?|lo[\s-]?fi\s*&\s*chill|ambient\s*&\s*lo[\s-]?fi|downtempo|chillout|chill[\s-]?out|chillwave|chill(?:\s+beats|\s+music)?|trip[\s-]?hop|lounge|easy\s+listening|study\s+beats)$/i,
+    'Lo-Fi & Chill',
   ],
   // Funk & Disco
   [
