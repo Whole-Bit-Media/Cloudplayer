@@ -1,7 +1,7 @@
 import { IAudioEngine } from './audio/types';
 import { YouTubeDeckController } from './audio/youtubeDeck';
 import { PlayMode, PlayQueue, QueueSnapshot, RepeatMode } from './queue/queue';
-import { findAlternateCopies } from './sources/match';
+import { deduplicateTracks, findAlternateCopies, getTrackDedupeKey } from './sources/match';
 import { searchTracksSmart } from './sources/search';
 import { MusicSourceProvider, Track } from './sources/types';
 import { HistoryStore, loadQueueState, saveQueueState } from './storage/stores';
@@ -29,6 +29,7 @@ export class CloudPlayer {
     'jellyfin',
     'podcasts',
   ]);
+  private rawTracks: Track[] = [];
   private allTracks: Track[] = [];
   readonly queue = new PlayQueue();
   readonly youtube = new YouTubeDeckController();
@@ -144,7 +145,8 @@ export class CloudPlayer {
         }
       })
     );
-    this.allTracks = lists.flat();
+    this.rawTracks = lists.flat();
+    this.allTracks = deduplicateTracks(this.rawTracks);
     if (this.queue.hasActiveQueue()) {
       // Preserve restored or user-curated queue order while refreshing live metadata/handles
       this.queue.rehydrateTracks(this.allTracks);
@@ -273,6 +275,14 @@ export class CloudPlayer {
     return this.allTracks;
   }
 
+  getTracksForSource(sourceId: string): Track[] {
+    return deduplicateTracks(this.rawTracks.filter((t) => t.sourceId === sourceId));
+  }
+
+  getDuplicateCount(): number {
+    return Math.max(0, this.rawTracks.length - this.allTracks.length);
+  }
+
   getActivePool(): Track[] {
     const playable = this.allTracks.filter((t) => t.mediaKind !== 'image');
     if (this.queue.getMode() === 'sources') {
@@ -292,7 +302,9 @@ export class CloudPlayer {
       if (seen.has(entry.trackId)) continue;
       seen.add(entry.trackId);
 
-      const inCatalog = this.allTracks.find((t) => t.id === entry.trackId);
+      const inCatalog =
+        this.allTracks.find((t) => t.id === entry.trackId) ??
+        this.rawTracks.find((t) => t.id === entry.trackId);
       if (inCatalog) {
         out.push(inCatalog);
         continue;
@@ -377,9 +389,7 @@ export class CloudPlayer {
    */
   searchCatalogImmediate(query: string, sourceFilterId?: string | null): Track[] {
     const q = query.trim();
-    const pool = sourceFilterId
-      ? this.allTracks.filter((t) => t.sourceId === sourceFilterId)
-      : this.allTracks;
+    const pool = sourceFilterId ? this.getTracksForSource(sourceFilterId) : this.allTracks;
     if (!q) return pool;
     return searchTracksSmart(pool, q, 500);
   }
@@ -409,15 +419,7 @@ export class CloudPlayer {
         }
       })
     );
-    const seen = new Set<string>();
-    const merged: Track[] = [];
-    for (const track of results.flat()) {
-      if (!seen.has(track.id)) {
-        seen.add(track.id);
-        merged.push(track);
-      }
-    }
-    return merged;
+    return deduplicateTracks(results.flat());
   }
 
   async searchAllSources(query: string): Promise<Track[]> {
@@ -425,15 +427,7 @@ export class CloudPlayer {
     if (!q) return this.allTracks;
     const local = this.searchCatalogImmediate(q);
     const remote = await this.searchRemoteSources(q);
-    const seen = new Set<string>(local.map((t) => t.id));
-    const merged = [...local];
-    for (const track of remote) {
-      if (!seen.has(track.id)) {
-        seen.add(track.id);
-        merged.push(track);
-      }
-    }
-    return merged;
+    return deduplicateTracks([...local, ...remote]);
   }
 
   setMode(mode: PlayMode): void {
@@ -650,11 +644,17 @@ export class CloudPlayer {
   }
 
   async playTrackList(tracks: Track[], startIndex = 0): Promise<void> {
-    const playable = tracks.filter((t) => t.mediaKind !== 'image');
-    if (playable.length === 0) return;
+    const rawPlayable = tracks.filter((t) => t.mediaKind !== 'image');
+    if (rawPlayable.length === 0) return;
+    const requested = rawPlayable[Math.max(0, Math.min(startIndex, rawPlayable.length - 1))];
+    const requestedKey = getTrackDedupeKey(requested);
+    const playable = deduplicateTracks(rawPlayable);
+    const target =
+      playable.find((t) => t.id === requested.id) ??
+      playable.find((t) => getTrackDedupeKey(t) === requestedKey) ??
+      playable[0];
     this.queue.setManualQueue(playable);
     this.queue.setMode('playlist', playable);
-    const target = playable[Math.max(0, Math.min(startIndex, playable.length - 1))];
     this.queue.playNow(target, playable);
     this.syncDeckLoopState();
     this.notify();
@@ -804,7 +804,10 @@ export class CloudPlayer {
       keptVideoMutedInBackground = true;
     }
 
-    const alternates = findAlternateCopies(primary, this.allTracks);
+    const alternates = findAlternateCopies(
+      primary,
+      this.rawTracks.length > 0 ? this.rawTracks : this.allTracks
+    );
     const candidates = [primary, ...alternates];
     let lastErrMsg = '';
 

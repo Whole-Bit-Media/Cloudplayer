@@ -1,4 +1,4 @@
-import { deduplicateTracks } from '../sources/match';
+import { deduplicateTracks, getTrackDedupeKey } from '../sources/match';
 import { Track } from '../sources/types';
 
 export type PlayMode = 'playlist' | 'random' | 'sources';
@@ -88,7 +88,7 @@ export class PlayQueue {
   }
 
   setManualQueue(tracks: Track[]): void {
-    this.manualQueue = [...tracks];
+    this.manualQueue = deduplicateTracks(tracks);
   }
 
   /**
@@ -98,20 +98,12 @@ export class PlayQueue {
    */
   private seedManualQueueIfEmpty(fallbackPool?: Track[]): void {
     if (this.manualQueue.length > 0) return;
-    const seen = new Set<string>();
-    const seeded: Track[] = [];
     const base = [
       ...(this.current ? [this.current] : []),
       ...this.upNext,
       ...(fallbackPool ?? []),
     ];
-    for (const t of base) {
-      if (!seen.has(t.id)) {
-        seen.add(t.id);
-        seeded.push(t);
-      }
-    }
-    this.manualQueue = seeded;
+    this.manualQueue = deduplicateTracks(base);
   }
 
   /**
@@ -119,10 +111,11 @@ export class PlayQueue {
    * without stopping the currently playing track.
    */
   syncPlaylistQueue(tracks: Track[]): void {
-    this.manualQueue = [...tracks];
+    const clean = deduplicateTracks(tracks);
+    this.manualQueue = clean;
     this.mode = 'playlist';
     this.loopsCompleted = 0;
-    this.rebuildUpNext(tracks, true);
+    this.rebuildUpNext(clean, true);
   }
 
   /**
@@ -131,18 +124,21 @@ export class PlayQueue {
    */
   insertRandomly(tracks: Track[], fallbackPool?: Track[]): Track[] {
     this.seedManualQueueIfEmpty(fallbackPool);
-    const existingIds = new Set<string>([
-      ...(this.current ? [this.current.id] : []),
-      ...this.upNext.map((t) => t.id),
+    const existingKeys = new Set<string>([
+      ...(this.current ? [getTrackDedupeKey(this.current)] : []),
+      ...this.upNext.map((t) => getTrackDedupeKey(t)),
     ]);
+    const manualKeys = new Set<string>(this.manualQueue.map((t) => getTrackDedupeKey(t)));
     const inserted: Track[] = [];
-    for (const track of tracks) {
-      if (existingIds.has(track.id)) continue;
-      existingIds.add(track.id);
+    for (const track of deduplicateTracks(tracks)) {
+      const k = getTrackDedupeKey(track);
+      if (existingKeys.has(k)) continue;
+      existingKeys.add(k);
       const pos = Math.floor(Math.random() * (this.upNext.length + 1));
       this.upNext.splice(pos, 0, track);
       this.passTracksRemaining += 1;
-      if (!this.manualQueue.some((t) => t.id === track.id)) {
+      if (!manualKeys.has(k)) {
+        manualKeys.add(k);
         const manualPos = Math.floor(Math.random() * (this.manualQueue.length + 1));
         this.manualQueue.splice(manualPos, 0, track);
       }
@@ -153,10 +149,12 @@ export class PlayQueue {
 
   enqueue(track: Track, fallbackPool?: Track[]): void {
     this.seedManualQueueIfEmpty(fallbackPool);
-    if (!this.manualQueue.some((t) => t.id === track.id)) {
+    const k = getTrackDedupeKey(track);
+    if (!this.manualQueue.some((t) => t.id === track.id || getTrackDedupeKey(t) === k)) {
       this.manualQueue.push(track);
     }
-    if (this.current?.id !== track.id && !this.upNext.some((t) => t.id === track.id)) {
+    const isCurrent = this.current && (this.current.id === track.id || getTrackDedupeKey(this.current) === k);
+    if (!isCurrent && !this.upNext.some((t) => t.id === track.id || getTrackDedupeKey(t) === k)) {
       this.upNext.push(track);
       this.passTracksRemaining += 1;
     }
@@ -164,7 +162,8 @@ export class PlayQueue {
 
   enqueueNext(track: Track, fallbackPool?: Track[]): void {
     this.seedManualQueueIfEmpty(fallbackPool);
-    if (!this.manualQueue.some((t) => t.id === track.id)) {
+    const k = getTrackDedupeKey(track);
+    if (!this.manualQueue.some((t) => t.id === track.id || getTrackDedupeKey(t) === k)) {
       const curIdx = this.current
         ? this.manualQueue.findIndex((t) => t.id === this.current!.id)
         : -1;
@@ -174,23 +173,19 @@ export class PlayQueue {
         this.manualQueue.unshift(track);
       }
     }
-    if (this.current?.id === track.id) return;
-    const alreadyInUpNext = this.upNext.some((t) => t.id === track.id);
-    this.upNext = [track, ...this.upNext.filter((t) => t.id !== track.id)];
+    if (this.current && (this.current.id === track.id || getTrackDedupeKey(this.current) === k)) return;
+    const alreadyInUpNext = this.upNext.some((t) => t.id === track.id || getTrackDedupeKey(t) === k);
+    this.upNext = [
+      track,
+      ...this.upNext.filter((t) => t.id !== track.id && getTrackDedupeKey(t) !== k),
+    ];
     if (!alreadyInUpNext) {
       this.passTracksRemaining += 1;
     }
   }
 
   setSelectionLoop(tracks: Track[]): Track | null {
-    const seen = new Set<string>();
-    const clean: Track[] = [];
-    for (const t of tracks) {
-      if (!seen.has(t.id)) {
-        seen.add(t.id);
-        clean.push(t);
-      }
-    }
+    const clean = deduplicateTracks(tracks);
     if (clean.length === 0) return null;
 
     this.selectionLoopTracks = clean;
@@ -212,14 +207,7 @@ export class PlayQueue {
   }
 
   addToSelectionLoop(tracks: Track[]): { addedCount: number; startedTrack: Track | null; totalCount: number } {
-    const incoming: Track[] = [];
-    const seenIncoming = new Set<string>();
-    for (const t of tracks) {
-      if (!seenIncoming.has(t.id)) {
-        seenIncoming.add(t.id);
-        incoming.push(t);
-      }
-    }
+    const incoming = deduplicateTracks(tracks);
     if (incoming.length === 0) {
       return {
         addedCount: 0,
@@ -230,18 +218,7 @@ export class PlayQueue {
 
     if (!this.selectionLoopTracks || this.selectionLoopTracks.length === 0) {
       // Start a new infinite selection loop; keep current track playing if one is already active
-      const base: Track[] = [];
-      const seen = new Set<string>();
-      if (this.current) {
-        base.push(this.current);
-        seen.add(this.current.id);
-      }
-      for (const t of incoming) {
-        if (!seen.has(t.id)) {
-          seen.add(t.id);
-          base.push(t);
-        }
-      }
+      const base = deduplicateTracks([...(this.current ? [this.current] : []), ...incoming]);
       this.selectionLoopTracks = base;
       this.manualQueue = [...base];
       this.mode = 'playlist';
@@ -258,14 +235,16 @@ export class PlayQueue {
       return { addedCount: incoming.length, startedTrack: null, totalCount: base.length };
     }
 
-    const existingIds = new Set(this.selectionLoopTracks.map((t) => t.id));
+    const existingKeys = new Set(this.selectionLoopTracks.map((t) => getTrackDedupeKey(t)));
     let addedCount = 0;
     for (const t of incoming) {
-      if (!existingIds.has(t.id)) {
-        existingIds.add(t.id);
+      const k = getTrackDedupeKey(t);
+      if (!existingKeys.has(k)) {
+        existingKeys.add(k);
         this.selectionLoopTracks.push(t);
         this.manualQueue.push(t);
-        if (this.current?.id !== t.id && !this.upNext.some((u) => u.id === t.id)) {
+        const isCurrent = this.current && (this.current.id === t.id || getTrackDedupeKey(this.current) === k);
+        if (!isCurrent && !this.upNext.some((u) => u.id === t.id || getTrackDedupeKey(u) === k)) {
           this.upNext.push(t);
           this.passTracksRemaining += 1;
         }
@@ -325,10 +304,10 @@ export class PlayQueue {
 
   private resolveSourcePool(pool: Track[]): Track[] {
     if (this.selectionLoopTracks && this.selectionLoopTracks.length > 0) {
-      return this.selectionLoopTracks;
+      return deduplicateTracks(this.selectionLoopTracks);
     }
     if (this.mode === 'playlist') {
-      return this.manualQueue.length > 0 ? this.manualQueue : pool;
+      return deduplicateTracks(this.manualQueue.length > 0 ? this.manualQueue : pool);
     }
     return deduplicateTracks(pool);
   }
@@ -629,15 +608,18 @@ export class PlayQueue {
       ? Math.max(0, Math.floor(data.loopsCompleted))
       : 0;
     this.current = data.current;
-    this.upNext = [...data.upNext];
+    const curKey = this.current ? getTrackDedupeKey(this.current) : null;
+    this.upNext = deduplicateTracks(data.upNext).filter(
+      (t) => !curKey || (t.id !== this.current?.id && getTrackDedupeKey(t) !== curKey)
+    );
     this.past = data.past.slice(-100);
-    this.manualQueue = [...data.manualQueue];
+    this.manualQueue = deduplicateTracks(data.manualQueue);
     this.selectionLoopTracks =
       data.selectionLoopTracks && data.selectionLoopTracks.length > 0
-        ? [...data.selectionLoopTracks]
+        ? deduplicateTracks(data.selectionLoopTracks)
         : null;
     this.passTracksRemaining = Number.isFinite(data.passTracksRemaining)
-      ? Math.max(0, Math.floor(data.passTracksRemaining))
+      ? Math.min(this.upNext.length, Math.max(0, Math.floor(data.passTracksRemaining)))
       : this.upNext.length;
   }
 

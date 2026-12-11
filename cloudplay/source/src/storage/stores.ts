@@ -374,6 +374,7 @@ function sanitizeTrackForQueueStorage(track: Track): Track {
     durationSec: track.durationSec,
     artworkUrl,
     genre: track.genre,
+    genreSource: track.genreSource,
     format: track.format,
     bitrateKbps: track.bitrateKbps,
     mediaKind: track.mediaKind,

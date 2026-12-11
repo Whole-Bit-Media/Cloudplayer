@@ -10,6 +10,8 @@ export interface Track {
   artist: string;
   album: string;
   genre?: string;
+  /** Origin of genre classification so verified tags/folders are trusted over legacy guesses */
+  genreSource?: 'tag' | 'folder' | 'provider';
   mediaKind?: 'music' | 'video' | 'image';
   durationSec?: number;
   artworkUrl?: string;

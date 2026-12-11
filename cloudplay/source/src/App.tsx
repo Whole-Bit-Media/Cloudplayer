@@ -183,7 +183,7 @@ import {
   SubsonicProvider,
   YouTubeProvider,
 } from './sources/providers';
-import { computeMatchKey } from './sources/match';
+import { computeMatchKey, deduplicateTracks } from './sources/match';
 import { searchTracksSmart } from './sources/search';
 import { Track } from './sources/types';
 import {
@@ -597,6 +597,10 @@ export default function App() {
     window.addEventListener('pagehide', flushQueue);
     window.addEventListener('fazer:flush-queue-state', flushQueue);
     document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    localProvider.setOnMetadataUpdated(() => {
+      void player.refreshCatalog();
+    });
 
     void (async () => {
       try {
@@ -3422,27 +3426,22 @@ export default function App() {
       return q ? searchTracksSmart(imgs, q, 500) : imgs;
     }
     if (activePlaylist) {
-      return q ? searchTracksSmart(activePlaylist.tracks, q, 500) : activePlaylist.tracks;
+      const uniquePlaylistTracks = deduplicateTracks(activePlaylist.tracks);
+      return q ? searchTracksSmart(uniquePlaylistTracks, q, 500) : uniquePlaylistTracks;
     }
-    const basePool = sourceFilterId ? catalog.filter((t) => t.sourceId === sourceFilterId) : catalog;
+    const basePool = sourceFilterId ? player.getTracksForSource(sourceFilterId) : catalog;
     if (!q) return basePool;
 
-    // Instant local/catalog search (0ms) + progressively merged remote discovery results
+    // Instant local/catalog search (0ms) + progressively merged remote discovery results (deduplicated)
     const localHits = searchTracksSmart(basePool, q, 500);
     if (!searchResults || searchResults.length === 0) {
       return localHits;
     }
-    const seen = new Set(localHits.map((t) => t.id));
-    const merged = [...localHits];
-    for (const remoteTrack of searchResults) {
-      if (sourceFilterId && remoteTrack.sourceId !== sourceFilterId) continue;
-      if (!seen.has(remoteTrack.id)) {
-        seen.add(remoteTrack.id);
-        merged.push(remoteTrack);
-      }
-    }
-    return merged;
-  }, [searchQuery, searchResults, activeTab, activePlaylist, sourceFilterId, catalog]);
+    const filteredRemote = sourceFilterId
+      ? searchResults.filter((remoteTrack) => remoteTrack.sourceId === sourceFilterId)
+      : searchResults;
+    return deduplicateTracks([...localHits, ...filteredRemote]);
+  }, [searchQuery, searchResults, activeTab, activePlaylist, sourceFilterId, catalog, player]);
 
   const sourceFilterLabel = sourceFilterId
     ? player.getProvider(sourceFilterId)?.descriptor.name ?? null
@@ -3950,7 +3949,7 @@ export default function App() {
                 .filter((p) => p.authState() === 'connected')
                 .map((p) => {
                   const id = p.descriptor.id;
-                  const count = catalog.filter((t) => t.sourceId === id).length;
+                  const count = player.getTracksForSource(id).length;
                   const enabled = player.isSourceEnabled(id);
                   const isFiltered =
                     sourceFilterId === id &&

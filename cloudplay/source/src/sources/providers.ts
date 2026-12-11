@@ -8,6 +8,14 @@ import {
   savePersistedFolder,
   savePersistedTracks,
 } from '../storage/localLibraryDb';
+import { readEmbeddedAudioTags } from './audioMetadata';
+import {
+  extractLocalRelPathFromTrackId,
+  inferGenreFromFolderPath,
+  isUntitledOrNumberedTrack,
+  normalizeGenreTag,
+} from './genres';
+import { deduplicateTracks } from './match';
 import { searchTracksSmart } from './search';
 import {
   MusicSourceProvider,
@@ -35,34 +43,14 @@ const GENERIC_ROOT_FOLDERS =
 const VARIOUS_FOLDER_RE =
   /^(various artists?|compilations?|soundtracks?|ost|va|mixed|mixes|collections?|sampler|greatest hits)$/i;
 const UNTITLED_OR_NUMBERED_RE =
-  /^(?:(?:track|audio\s*track|untitled|song|recording|voice|memo|clip|video|img|vid|mov|dsc|cd\s*track|disc\s*\d+\s*track)[\s._#-]*\d*|\d{1,5}(?:[\s._-]+\d{1,4})*)$/i;
-
-const KNOWN_GENRE_HINTS: Array<[RegExp, string]> = [
-  [/\b(ambient|drone|chill|downtempo|lofi|lo-fi)\b/i, 'Ambient'],
-  [/\b(electronic|techno|house|trance|edm|synth|idm|dnb|drum\s*&\s*bass|dubstep)\b/i, 'Electronic'],
-  [/\b(rock|metal|punk|grunge|indie|alt|alternative)\b/i, 'Rock'],
-  [/\b(jazz|blues|swing|bop|soul|funk)\b/i, 'Jazz & Soul'],
-  [/\b(classical|symphon|orchestra|piano|baroque|chamber|concerto)\b/i, 'Classical'],
-  [/\b(hip[\s-]?hop|rap|trap|beats)\b/i, 'Hip-Hop'],
-  [/\b(soundtrack|ost|score|film|cinema|game)\b/i, 'Soundtrack'],
-  [/\b(folk|acoustic|country|bluegrass|americana)\b/i, 'Folk & Acoustic'],
-  [/\b(pop|dance|disco|r&b|rnb)\b/i, 'Pop & R&B'],
-  [/\b(podcast|talk|audiobook|lecture|spoken)\b/i, 'Spoken & Podcast'],
-];
-
-function inferGenreFromText(text: string, mediaKind: 'music' | 'video' | 'image'): string {
-  for (const [re, label] of KNOWN_GENRE_HINTS) {
-    if (re.test(text)) return label;
-  }
-  if (mediaKind === 'image') return 'Images';
-  return mediaKind === 'video' ? 'Video' : 'Uncategorized';
-}
+  /^(?:(?:track|audio\s*track|untitled|unknown(?:\s+track)?|no\s*title|song|recording|voice(?:\s*memo)?|memo|clip|video|audio|sample|sound|img|vid|mov|dsc|pxl|mvi|aud|ptt|rec|whatsapp\s+audio|cd\s*track|disc\s*\d+\s*track)[\s._#-]*\d*|\d{1,6}(?:[\s._-]+\d{1,5})*)$/i;
 
 function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): {
   title: string;
   artist: string;
   album: string;
-  genre: string;
+  genre?: string;
+  genreSource?: 'tag' | 'folder';
   format: string;
   mediaKind: 'music' | 'video' | 'image';
   isUntitledOrNumbered: boolean;
@@ -79,7 +67,10 @@ function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): 
   const isImage = LOCAL_IMAGE_EXTS.test(leaf) || mimeType.startsWith('image/');
   const isVideo = !isImage && (LOCAL_VIDEO_EXTS.test(leaf) || mimeType.startsWith('video/'));
   const mediaKind: 'music' | 'video' | 'image' = isImage ? 'image' : isVideo ? 'video' : 'music';
-  const stem = leaf.replace(/\.[^.]+$/, '').trim();
+  const rawStem = leaf.replace(/\.[^.]+$/, '').trim();
+  // Strip OS duplicate copy suffixes like " (1)" or " - Copy" when real words precede them
+  const copyStrippedStem = rawStem.replace(/\s*(?:\(\d{1,2}\)|\[\d{1,2}\]|-\s*copy(?:\s*\d+)?)\s*$/i, '').trim();
+  const stem = copyStrippedStem.length >= 2 ? copyStrippedStem : rawStem;
   const format = (
     leaf.match(/\.([^.]+)$/)?.[1] || (isImage ? 'IMAGE' : isVideo ? 'VIDEO' : 'AUDIO')
   ).toUpperCase();
@@ -88,7 +79,9 @@ function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): 
   const strippedLeadingNum = stem.replace(/^(?:\d+-)?\d{1,3}[\s._-]+(?=\S)/, '').trim();
   const isPureNumberOrUntitled =
     UNTITLED_OR_NUMBERED_RE.test(stem) ||
-    (!strippedLeadingNum || UNTITLED_OR_NUMBERED_RE.test(strippedLeadingNum));
+    !strippedLeadingNum ||
+    UNTITLED_OR_NUMBERED_RE.test(strippedLeadingNum) ||
+    /^(?:img|vid|mov|dsc|pxl|mvi|aud|ptt|rec|whatsapp\s+audio)[\s_-]?\d{3,}/i.test(stem);
 
   let isVarious = Boolean(
     (rawParentArtist && VARIOUS_FOLDER_RE.test(rawParentArtist)) ||
@@ -138,13 +131,15 @@ function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): 
     }
   }
 
-  const genre = inferGenreFromText(`${relPath} ${artist} ${rawFolderAlbum}`, mediaKind);
+  // Strict folder-only genre detection — NEVER bleed keywords from song titles or artist names
+  const folderGenre = mediaKind === 'music' ? inferGenreFromFolderPath(relPath) : null;
 
   return {
     title,
     artist,
     album: rawFolderAlbum,
-    genre,
+    genre: folderGenre ?? undefined,
+    genreSource: folderGenre ? 'folder' : undefined,
     format,
     mediaKind,
     isUntitledOrNumbered: isPureNumberOrUntitled,
@@ -179,6 +174,106 @@ export class LocalFileProvider implements MusicSourceProvider {
   /** Content/path fingerprints to prevent duplicate copies when re-adding files or folders */
   private fileFingerprints = new Set<string>();
   private hydrated = false;
+  private onMetadataUpdatedCb: (() => void) | null = null;
+  private enrichmentGen = 0;
+
+  setOnMetadataUpdated(cb: (() => void) | null): void {
+    this.onMetadataUpdatedCb = cb;
+  }
+
+  /**
+   * Non-blocking background pass that reads embedded ID3/MP4/FLAC tags from
+   * local audio files/handles (never prompting for permissions) so libraries
+   * structured as Artist/Album/Song.mp3 get accurate canonical genres and
+   * clean titles/artists without keyword bleeding.
+   */
+  private enrichTracksInBackground(targets: Track[]): void {
+    const musicTargets = targets.filter(
+      (t) => t.mediaKind === 'music' && t.genreSource !== 'tag'
+    );
+    if (musicTargets.length === 0) return;
+
+    const gen = ++this.enrichmentGen;
+    void (async () => {
+      const BATCH_PERSIST_SIZE = 40;
+      const dirtyRecords: PersistedLocalTrackRecord[] = [];
+      let totalChanged = 0;
+
+      for (let i = 0; i < musicTargets.length; i++) {
+        if (this.enrichmentGen !== gen) return;
+        if (i > 0 && i % 20 === 0) {
+          if (dirtyRecords.length >= BATCH_PERSIST_SIZE) {
+            void savePersistedTracks(dirtyRecords.splice(0, dirtyRecords.length));
+            this.onMetadataUpdatedCb?.();
+          }
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+
+        const track = musicTargets[i];
+        let fileObj = this.files.get(track.id) ?? null;
+        const handle = this.handles.get(track.id);
+        if (!fileObj && handle) {
+          try {
+            // Only read when permission is already granted; never trigger a browser prompt
+            if (handle.queryPermission) {
+              const perm = await handle.queryPermission({ mode: 'read' });
+              if (perm !== 'granted') continue;
+            }
+            fileObj = await handle.getFile();
+          } catch {
+            continue;
+          }
+        }
+        if (!fileObj) continue;
+
+        const tags = await readEmbeddedAudioTags(fileObj);
+        let changed = false;
+        if (tags.title && (track.isUntitledOrNumbered || /^track\s+\d+/i.test(track.title))) {
+          track.title = tags.title;
+          track.isUntitledOrNumbered = isUntitledOrNumberedTrack(track);
+          changed = true;
+        }
+        if (
+          tags.artist &&
+          (track.artist === 'Unknown Artist' ||
+            track.artist === 'Untitled / Numbered' ||
+            track.artist === 'Local Imports')
+        ) {
+          track.artist = tags.artist;
+          changed = true;
+        }
+        if (tags.album && (track.album === 'Local Imports' || !track.album)) {
+          track.album = tags.album;
+          changed = true;
+        }
+        if (tags.genre) {
+          track.genre = tags.genre;
+          track.genreSource = 'tag';
+          changed = true;
+        }
+
+        if (changed) {
+          totalChanged += 1;
+          const folderKey = this.trackFolderKeys.get(track.id);
+          dirtyRecords.push({
+            id: track.id,
+            track: { ...track, artworkUrl: undefined },
+            handle,
+            file: this.files.get(track.id),
+            folderKey,
+          });
+        }
+      }
+
+      if (this.enrichmentGen !== gen) return;
+      if (dirtyRecords.length > 0) {
+        void savePersistedTracks(dirtyRecords);
+      }
+      if (totalChanged > 0) {
+        this.onMetadataUpdatedCb?.();
+      }
+    })();
+  }
 
   private makeFingerprint(name: string, size?: number, lastModified?: number): string {
     const normName = name.trim().toLowerCase();
@@ -245,15 +340,34 @@ export class LocalFileProvider implements MusicSourceProvider {
         this.imageObjectUrls.set(rec.id, cached);
         artworkUrl = cached;
       }
+      // Re-verify genre cleanly on hydration so legacy keyword-bled genres are purified
+      let cleanGenre: string | undefined;
+      let cleanGenreSource: 'tag' | 'folder' | 'provider' | undefined = rec.track.genreSource;
+      if (inferredKind === 'music') {
+        if (rec.track.genreSource === 'tag') {
+          cleanGenre = normalizeGenreTag(rec.track.genre) ?? undefined;
+        } else {
+          const relPath = extractLocalRelPathFromTrackId(rec.id);
+          const folderGenre = relPath ? inferGenreFromFolderPath(relPath) : null;
+          cleanGenre = folderGenre ?? undefined;
+          cleanGenreSource = folderGenre ? 'folder' : undefined;
+        }
+      }
+
       const track: Track = {
         ...rec.track,
         mediaKind: inferredKind,
         artworkUrl,
-        genre: rec.track.genre ?? inferGenreFromText(`${rec.track.artist} ${rec.track.album}`, inferredKind),
+        genre: cleanGenre,
+        genreSource: cleanGenreSource,
         isVariousArtists: rec.track.isVariousArtists ?? VARIOUS_FOLDER_RE.test(rec.track.artist),
         isUntitledOrNumbered:
           rec.track.isUntitledOrNumbered ??
-          (UNTITLED_OR_NUMBERED_RE.test(rec.track.title) || rec.track.artist === 'Untitled / Numbered'),
+          isUntitledOrNumberedTrack({
+            title: rec.track.title,
+            artist: rec.track.artist,
+            isUntitledOrNumbered: rec.track.isUntitledOrNumbered,
+          }),
       };
 
       this.trackIds.add(rec.id);
@@ -267,6 +381,10 @@ export class LocalFileProvider implements MusicSourceProvider {
       if (rec.file) this.files.set(rec.id, rec.file);
       if (rec.folderKey) this.trackFolderKeys.set(rec.id, rec.folderKey);
       restored += 1;
+    }
+
+    if (this.tracks.length > 0) {
+      this.enrichTracksInBackground([...this.tracks]);
     }
 
     return { trackCount: restored, folderCount: folders.length };
@@ -315,6 +433,7 @@ export class LocalFileProvider implements MusicSourceProvider {
         artist: meta.artist,
         album: meta.album,
         genre: meta.genre,
+        genreSource: meta.genreSource,
         format: meta.format,
         mediaKind: meta.mediaKind,
         artworkUrl,
@@ -326,6 +445,34 @@ export class LocalFileProvider implements MusicSourceProvider {
       this.tracks.push(track);
       added.push(track);
       toPersist.push({ id, track: { ...track, artworkUrl: undefined }, file });
+
+      // Enrich embedded ID3 / MP4 / FLAC tags asynchronously without blocking drag/drop UX
+      if (meta.mediaKind === 'music') {
+        void readEmbeddedAudioTags(file).then((tags) => {
+          let changed = false;
+          if (tags.title && (track.isUntitledOrNumbered || track.title === meta.title)) {
+            track.title = tags.title;
+            track.isUntitledOrNumbered = isUntitledOrNumberedTrack(track);
+            changed = true;
+          }
+          if (tags.artist && (track.artist === 'Unknown Artist' || track.artist === 'Untitled / Numbered')) {
+            track.artist = tags.artist;
+            changed = true;
+          }
+          if (tags.album && track.album === 'Local Imports') {
+            track.album = tags.album;
+            changed = true;
+          }
+          if (tags.genre) {
+            track.genre = tags.genre;
+            track.genreSource = 'tag';
+            changed = true;
+          }
+          if (changed) {
+            void savePersistedTracks([{ id, track: { ...track, artworkUrl: undefined }, file }]);
+          }
+        });
+      }
     }
 
     if (toPersist.length > 0) {
@@ -373,6 +520,22 @@ export class LocalFileProvider implements MusicSourceProvider {
       }
 
       const meta = parseLocalAudioPath(handle.name, handle.name, fileObj?.type ?? '');
+      const embedded = fileObj && meta.mediaKind === 'music' ? await readEmbeddedAudioTags(fileObj) : {};
+      const resolvedTitle = embedded.title || meta.title;
+      const resolvedArtist =
+        embedded.artist ||
+        (meta.artist !== 'Unknown Artist' && meta.artist !== 'Untitled / Numbered' ? meta.artist : meta.artist);
+      const resolvedAlbum = embedded.album || meta.album;
+      const resolvedGenre = embedded.genre ?? meta.genre;
+      const resolvedGenreSource: 'tag' | 'folder' | undefined = embedded.genre
+        ? 'tag'
+        : meta.genreSource;
+      const resolvedUntitled = isUntitledOrNumberedTrack({
+        title: resolvedTitle,
+        artist: resolvedArtist,
+        isUntitledOrNumbered: embedded.title ? false : meta.isUntitledOrNumbered,
+      });
+
       this.handles.set(id, handle);
       this.trackIds.add(id);
       this.fileFingerprints.add(fp);
@@ -387,16 +550,17 @@ export class LocalFileProvider implements MusicSourceProvider {
         id,
         sourceId: this.descriptor.id,
         sourceName: this.descriptor.name,
-        title: meta.title,
-        artist: meta.artist,
-        album: meta.album,
-        genre: meta.genre,
+        title: resolvedTitle,
+        artist: resolvedArtist,
+        album: resolvedAlbum,
+        genre: resolvedGenre,
+        genreSource: resolvedGenreSource,
         format: meta.format,
         mediaKind: meta.mediaKind,
         artworkUrl,
         addedAt: now,
         fileModifiedAt: lastModified || now,
-        isUntitledOrNumbered: meta.isUntitledOrNumbered,
+        isUntitledOrNumbered: resolvedUntitled,
         isVariousArtists: meta.isVariousArtists,
       };
       this.tracks.push(track);
@@ -462,6 +626,7 @@ export class LocalFileProvider implements MusicSourceProvider {
             artist: meta.artist,
             album: meta.album,
             genre: meta.genre,
+            genreSource: meta.genreSource,
             format: meta.format,
             mediaKind: meta.mediaKind,
             addedAt: now,
@@ -480,15 +645,18 @@ export class LocalFileProvider implements MusicSourceProvider {
     if (toPersist.length > 0) {
       void savePersistedTracks(toPersist);
     }
-    return added;
+    if (added.length > 0) {
+      this.enrichTracksInBackground(added);
+    }
+    return deduplicateTracks(added);
   }
 
   async listTracks(): Promise<Track[]> {
-    return [...this.tracks];
+    return deduplicateTracks(this.tracks);
   }
 
   async search(query: string): Promise<Track[]> {
-    return searchTracksSmart(this.tracks, query, 500);
+    return searchTracksSmart(deduplicateTracks(this.tracks), query, 500);
   }
 
   private async ensureHandleReadPermission(
@@ -583,6 +751,8 @@ export class StudioDeckProvider implements MusicSourceProvider {
     title: c.title,
     artist: c.artist,
     album: c.album,
+    genre: c.waveform === 'warmPad' || c.waveform === 'deepDub' ? 'Ambient & Lo-Fi' : 'Electronic & Dance',
+    genreSource: 'provider',
     durationSec: c.durationSec,
     artworkUrl: c.artwork,
     format: 'PCM WAV',
@@ -659,20 +829,22 @@ export class AudiusProvider implements MusicSourceProvider {
     duration?: number;
     artwork?: { '150x150'?: string; '480x480'?: string };
   }): Track {
+    const cleanGenre = normalizeGenreTag(item.genre) ?? undefined;
     return {
       id: `audius:${item.id}`,
       sourceId: this.descriptor.id,
       sourceName: this.descriptor.name,
       title: item.title || 'Untitled',
       artist: item.user?.name || 'Audius Artist',
-      album: item.genre ? `Audius · ${item.genre}` : 'Audius Cloud',
-      genre: item.genre || undefined,
+      album: cleanGenre ? `Audius · ${cleanGenre}` : 'Audius Cloud',
+      genre: cleanGenre,
+      genreSource: cleanGenre ? 'provider' : undefined,
       durationSec: typeof item.duration === 'number' ? item.duration : undefined,
       artworkUrl: item.artwork?.['480x480'] || item.artwork?.['150x150'],
       format: 'MP3 320',
       bitrateKbps: 320,
       streamHint: `${this.host}/v1/tracks/${encodeURIComponent(item.id)}/stream?app_name=CloudPlay`,
-      sourceOrigin: item.genre ? `Audius · ${item.genre}` : 'Audius Stream',
+      sourceOrigin: cleanGenre ? `Audius · ${cleanGenre}` : 'Audius Stream',
       sourceUrl: item.permalink ? `https://audius.co${item.permalink}` : 'https://audius.co',
     };
   }
@@ -753,6 +925,8 @@ export class InternetRadioProvider implements MusicSourceProvider {
       title: 'Groove Salad — Ambient & Downtempo',
       artist: 'SomaFM San Francisco',
       album: 'Live Radio Stream',
+      genre: 'Ambient & Lo-Fi',
+      genreSource: 'provider',
       format: 'AAC 128',
       bitrateKbps: 128,
       isLiveStream: true,
@@ -766,6 +940,8 @@ export class InternetRadioProvider implements MusicSourceProvider {
       title: 'Drone Zone — Atmospheric Textures',
       artist: 'SomaFM San Francisco',
       album: 'Live Radio Stream',
+      genre: 'Ambient & Lo-Fi',
+      genreSource: 'provider',
       format: 'MP3 128',
       bitrateKbps: 128,
       isLiveStream: true,
@@ -779,6 +955,8 @@ export class InternetRadioProvider implements MusicSourceProvider {
       title: 'DEF CON Radio — Electronic & Synth',
       artist: 'SomaFM San Francisco',
       album: 'Live Radio Stream',
+      genre: 'Electronic & Dance',
+      genreSource: 'provider',
       format: 'MP3 128',
       bitrateKbps: 128,
       isLiveStream: true,
@@ -792,6 +970,8 @@ export class InternetRadioProvider implements MusicSourceProvider {
       title: 'Lush — Sensuous Vocals & Chill',
       artist: 'SomaFM San Francisco',
       album: 'Live Radio Stream',
+      genre: 'Ambient & Lo-Fi',
+      genreSource: 'provider',
       format: 'MP3 128',
       bitrateKbps: 128,
       isLiveStream: true,
@@ -805,6 +985,8 @@ export class InternetRadioProvider implements MusicSourceProvider {
       title: 'Space Station Soma — Mid-Tempo Electronica',
       artist: 'SomaFM San Francisco',
       album: 'Live Radio Stream',
+      genre: 'Electronic & Dance',
+      genreSource: 'provider',
       format: 'MP3 128',
       bitrateKbps: 128,
       isLiveStream: true,
@@ -2293,21 +2475,25 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
           artwork_url?: string;
         }>;
         this.savedConfig = { ...cfg };
-        this.tracks = (Array.isArray(items) ? items : []).map((t) => ({
-          id: `soundcloud:${t.id}`,
-          sourceId: this.descriptor.id,
-          sourceName: this.descriptor.name,
-          title: t.title || `SoundCloud Track ${t.id}`,
-          artist: t.user?.username || 'SoundCloud Artist',
-          album: t.genre ? `SoundCloud · ${t.genre}` : 'SoundCloud',
-          genre: t.genre || undefined,
-          durationSec: t.duration ? Math.round(t.duration / 1000) : undefined,
-          artworkUrl: t.artwork_url,
-          format: 'STREAM',
-          streamHint: String(t.id),
-          sourceOrigin: 'SoundCloud',
-          sourceUrl: t.permalink_url || 'https://soundcloud.com',
-        }));
+        this.tracks = (Array.isArray(items) ? items : []).map((t) => {
+          const cleanGenre = normalizeGenreTag(t.genre) ?? undefined;
+          return {
+            id: `soundcloud:${t.id}`,
+            sourceId: this.descriptor.id,
+            sourceName: this.descriptor.name,
+            title: t.title || `SoundCloud Track ${t.id}`,
+            artist: t.user?.username || 'SoundCloud Artist',
+            album: cleanGenre ? `SoundCloud · ${cleanGenre}` : 'SoundCloud',
+            genre: cleanGenre,
+            genreSource: cleanGenre ? 'provider' : undefined,
+            durationSec: t.duration ? Math.round(t.duration / 1000) : undefined,
+            artworkUrl: t.artwork_url,
+            format: 'STREAM',
+            streamHint: String(t.id),
+            sourceOrigin: 'SoundCloud',
+            sourceUrl: t.permalink_url || 'https://soundcloud.com',
+          };
+        });
         return true;
       } catch {
         return false;

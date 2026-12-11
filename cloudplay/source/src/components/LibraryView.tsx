@@ -51,6 +51,13 @@ import {
   normalizeFazeHandle,
   PublicProfileDoc,
 } from '../social/types';
+import {
+  getTrackCleanGenre,
+  hasUnknownOrGenericArtist,
+  isGenreDrilldownEligible,
+  isUntitledOrNumberedTrack,
+} from '../sources/genres';
+import { deduplicateTracks } from '../sources/match';
 import { normalizeSearchText, searchTracksSmart } from '../sources/search';
 import { Track } from '../sources/types';
 import {
@@ -195,9 +202,9 @@ function isVideoTrack(t: Track): boolean {
 }
 
 function isUntitledOrVariousTrack(t: Track): boolean {
-  if (t.isUntitledOrNumbered || t.isVariousArtists) return true;
-  if (isGenericArtistName(t.artist)) return true;
-  return /^(?:track|untitled|audio|cd\s*track|\d{1,4})\b/i.test(t.title.trim());
+  if (isUntitledOrNumberedTrack(t) || t.isVariousArtists) return true;
+  if (hasUnknownOrGenericArtist(t.artist) || isGenericArtistName(t.artist)) return true;
+  return false;
 }
 
 function artistInitials(name: string): string {
@@ -241,9 +248,10 @@ export function getTrackOriginLabel(t: Track): { primary: string; secondary: str
       secondary: 'YouTube',
     };
   }
+  const cleanGenre = getTrackCleanGenre(t);
   return {
     primary: (t.album || 'Singles & Loose Tracks').trim(),
-    secondary: t.genre && t.genre !== 'Uncategorized' ? t.genre : t.sourceName,
+    secondary: cleanGenre ?? t.sourceName,
   };
 }
 
@@ -455,8 +463,13 @@ export function LibraryView({
     }
   }, [selectedArtist, subtab]);
 
+  // Defensive deduplication so double recordings never appear in library grids, artist/album pages, or genre drilldowns
+  const uniqueTracks = useMemo(() => deduplicateTracks(tracks), [tracks]);
   // Catalog pool used for artist/album pages (full catalog so visiting an artist from a playlist shows ALL their albums)
-  const catalogPool = fullCatalog.length > 0 ? fullCatalog : tracks;
+  const catalogPool = useMemo(
+    () => deduplicateTracks(fullCatalog.length > 0 ? fullCatalog : uniqueTracks),
+    [fullCatalog, uniqueTracks]
+  );
 
   // Aggregate unique artists with counts, album counts, representative artwork, and exception flags
   const artistEntries = useMemo(() => {
@@ -472,7 +485,7 @@ export function LibraryView({
         isSpecial: boolean;
       }
     >();
-    for (const t of tracks) {
+    for (const t of uniqueTracks) {
       const label = (t.artist || 'Unknown Artist').trim();
       const key = normalizeArtistKey(label);
       let entry = map.get(key);
@@ -484,7 +497,10 @@ export function LibraryView({
           albumNames: new Set<string>(),
           sources: new Set<string>(),
           fallbackArtwork: t.artworkUrl,
-          isSpecial: isGenericArtistName(label) || Boolean(t.isVariousArtists || t.isUntitledOrNumbered),
+          isSpecial:
+            hasUnknownOrGenericArtist(label) ||
+            isGenericArtistName(label) ||
+            Boolean(t.isVariousArtists || isUntitledOrNumberedTrack(t)),
         };
         map.set(key, entry);
       }
@@ -499,7 +515,7 @@ export function LibraryView({
       if (a.isSpecial !== b.isSpecial) return a.isSpecial ? 1 : -1;
       return a.name.localeCompare(b.name);
     });
-  }, [tracks]);
+  }, [uniqueTracks]);
 
   // Aggregate ALL albums across current tracks for the Albums subtab
   const allAlbums = useMemo(() => {
@@ -514,7 +530,7 @@ export function LibraryView({
         artworkUrl?: string;
       }
     >();
-    for (const t of tracks) {
+    for (const t of uniqueTracks) {
       const artist = (t.artist || 'Unknown Artist').trim();
       const albumName = (t.album || 'Singles & Loose Tracks').trim();
       const key = `${normalizeArtistKey(artist)}::${albumName.toLowerCase()}`;
@@ -535,23 +551,36 @@ export function LibraryView({
       if (!entry.artworkUrl && t.artworkUrl) entry.artworkUrl = t.artworkUrl;
     }
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [tracks]);
+  }, [uniqueTracks]);
 
-  // Aggregate genres
+  // Strict genre-eligible pool: excludes numbered/untitled files, unknown artists, images, and "Other"/uncategorized files
+  const genreEligibleTracks = useMemo(
+    () => uniqueTracks.filter((t) => isGenreDrilldownEligible(t)),
+    [uniqueTracks]
+  );
+
+  const excludedFromGenreCount = useMemo(
+    () => uniqueTracks.filter((t) => !isImageTrack(t) && !isGenreDrilldownEligible(t)).length,
+    [uniqueTracks]
+  );
+
+  // Aggregate strict canonical genres ONLY (no "Other", "Uncategorized", "Unknown", or loose keyword bleed)
   const genreEntries = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const t of tracks) {
-      const g =
-        t.genre ||
-        (isVideoTrack(t)
-          ? 'Video'
-          : t.isLiveStream
-            ? 'Live Radio'
-            : 'Uncategorized');
+    for (const t of genreEligibleTracks) {
+      const g = getTrackCleanGenre(t);
+      if (!g) continue;
       counts.set(g, (counts.get(g) ?? 0) + 1);
     }
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [tracks]);
+  }, [genreEligibleTracks]);
+
+  // Reset selectedGenre if that genre bucket is no longer present after refresh/filter changes
+  useEffect(() => {
+    if (selectedGenre && !genreEntries.some(([g]) => g === selectedGenre)) {
+      setSelectedGenre(null);
+    }
+  }, [selectedGenre, genreEntries]);
 
   // Aggregate ALL albums & tracks for the currently selected artist across the full catalog
   const selectedArtistTracks = useMemo(() => {
@@ -602,7 +631,7 @@ export function LibraryView({
       return list;
     }
 
-    let list = tracks;
+    let list = uniqueTracks;
     if (subtab === 'music') {
       list = list.filter((t) => !isVideoTrack(t) && !isImageTrack(t));
     } else if (subtab === 'video') {
@@ -611,19 +640,10 @@ export function LibraryView({
       list = list.filter((t) => isImageTrack(t));
     } else if (subtab === 'untitled') {
       list = list.filter((t) => isUntitledOrVariousTrack(t));
-    } else if (subtab === 'genre' && selectedGenre) {
-      list = list.filter((t) => {
-        const g =
-          t.genre ||
-          (isImageTrack(t)
-            ? 'Images'
-            : isVideoTrack(t)
-              ? 'Video'
-              : t.isLiveStream
-                ? 'Live Radio'
-                : 'Uncategorized');
-        return g === selectedGenre;
-      });
+    } else if (subtab === 'genre') {
+      list = selectedGenre
+        ? genreEligibleTracks.filter((t) => getTrackCleanGenre(t) === selectedGenre)
+        : genreEligibleTracks;
     }
 
     if (subtab === 'date') {
@@ -636,7 +656,18 @@ export function LibraryView({
     }
 
     return list;
-  }, [tracks, selectedArtistTracks, subtab, selectedArtist, selectedAlbum, selectedGenre, dateSort, hasSearchQuery, trimmedSearch]);
+  }, [
+    uniqueTracks,
+    genreEligibleTracks,
+    selectedArtistTracks,
+    subtab,
+    selectedArtist,
+    selectedAlbum,
+    selectedGenre,
+    dateSort,
+    hasSearchQuery,
+    trimmedSearch,
+  ]);
 
   const notesList = useMemo(() => {
     let all = Object.values(notesMap).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -660,11 +691,11 @@ export function LibraryView({
   const remainingCount = Math.max(0, filteredTracks.length - visibleTracks.length);
 
   const untitledVariousCount = useMemo(
-    () => tracks.filter((t) => isUntitledOrVariousTrack(t)).length,
-    [tracks]
+    () => uniqueTracks.filter((t) => isUntitledOrVariousTrack(t)).length,
+    [uniqueTracks]
   );
-  const videoCount = useMemo(() => tracks.filter((t) => isVideoTrack(t)).length, [tracks]);
-  const imageTracks = useMemo(() => tracks.filter((t) => isImageTrack(t)), [tracks]);
+  const videoCount = useMemo(() => uniqueTracks.filter((t) => isVideoTrack(t)).length, [uniqueTracks]);
+  const imageTracks = useMemo(() => uniqueTracks.filter((t) => isImageTrack(t)), [uniqueTracks]);
   const imageCount = imageTracks.length;
   const totalNotesCount = Object.keys(notesMap).length;
 
@@ -747,22 +778,27 @@ export function LibraryView({
     { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
     { id: 'artists', label: 'Artists', count: artistEntries.length },
     { id: 'albums', label: 'Albums', count: allAlbums.length },
-    { id: 'music', label: 'Music', count: Math.max(0, tracks.length - videoCount - imageCount) },
+    { id: 'music', label: 'Music', count: Math.max(0, uniqueTracks.length - videoCount - imageCount) },
     { id: 'video', label: 'Video', count: videoCount },
     { id: 'images', label: 'Images', count: imageCount },
     { id: 'genre', label: 'Genre', count: genreEntries.length },
     { id: 'date', label: 'Date' },
     { id: 'untitled', label: 'Untitled / Various', count: untitledVariousCount },
-    { id: 'all', label: 'All', count: tracks.length },
+    { id: 'all', label: 'All', count: uniqueTracks.length },
     { id: 'notes', label: 'Notes', count: totalNotesCount },
   ];
 
   const activeTabPlaylist =
     allPlaylists.find((p) => p.id === selectedPlaylistTabId) ?? allPlaylists[0] ?? null;
 
+  const activeTabPlaylistTracks = useMemo(
+    () => (activeTabPlaylist ? deduplicateTracks(activeTabPlaylist.tracks) : []),
+    [activeTabPlaylist]
+  );
+
   const playableCatalogTracks = useMemo(
-    () => tracks.filter((t) => !isImageTrack(t)),
-    [tracks]
+    () => uniqueTracks.filter((t) => !isImageTrack(t)),
+    [uniqueTracks]
   );
 
   // Ordered lookup of all selectable tracks currently visible across active view
@@ -1107,7 +1143,7 @@ export function LibraryView({
           <div className="px-3 py-2.5 border-b border-white/[0.07] flex items-center justify-between">
             <span className="text-xs font-display font-semibold text-[#9CA3AF]">Areas</span>
             <span className="font-mono text-[11px] tabular-nums text-[#6B7280]">
-              {tracks.length.toLocaleString()}
+              {uniqueTracks.length.toLocaleString()}
             </span>
           </div>
 
@@ -1740,33 +1776,51 @@ export function LibraryView({
 
       {/* Genre filter row when Genre subtab is selected */}
       {subtab === 'genre' && !activePlaylist && !selectedArtist && (
-        <div className="px-7 py-2.5 border-b border-white/[0.05] bg-[#0D0F13] flex flex-wrap items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setSelectedGenre(null)}
-            className={`px-2.5 py-1 rounded text-xs transition-colors ${
-              selectedGenre === null
-                ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                : 'bg-[#151820] text-[#9CA3AF] hover:text-[#F3F4F6]'
-            }`}
-          >
-            All Genres
-          </button>
-          {genreEntries.map(([g, count]) => (
+        <div className="px-7 py-2.5 border-b border-white/[0.05] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
-              key={g}
               type="button"
-              onClick={() => setSelectedGenre(g === selectedGenre ? null : g)}
+              onClick={() => setSelectedGenre(null)}
               className={`px-2.5 py-1 rounded text-xs transition-colors ${
-                selectedGenre === g
+                selectedGenre === null
                   ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
                   : 'bg-[#151820] text-[#9CA3AF] hover:text-[#F3F4F6]'
               }`}
             >
-              {g}{' '}
-              <span className="font-mono text-[10px] opacity-70 tabular-nums">{count}</span>
+              All Genres{' '}
+              <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                {genreEligibleTracks.length}
+              </span>
             </button>
-          ))}
+            {genreEntries.map(([g, count]) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setSelectedGenre(g === selectedGenre ? null : g)}
+                className={`px-2.5 py-1 rounded text-xs transition-colors ${
+                  selectedGenre === g
+                    ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                    : 'bg-[#151820] text-[#9CA3AF] hover:text-[#F3F4F6]'
+                }`}
+              >
+                {g}{' '}
+                <span className="font-mono text-[10px] opacity-70 tabular-nums">{count}</span>
+              </button>
+            ))}
+          </div>
+          {excludedFromGenreCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedGenre(null);
+                setSubtab(untitledVariousCount > 0 ? 'untitled' : 'all');
+              }}
+              className="text-[11px] text-[#6B7280] hover:text-[#D1D5DB] transition-colors whitespace-nowrap"
+              title="Numbered, unknown, and uncategorized files are excluded from genre drilldowns to keep playback flow clean"
+            >
+              {excludedFromGenreCount.toLocaleString()} numbered / uncategorized kept out →
+            </button>
+          )}
         </div>
       )}
 
@@ -2712,7 +2766,7 @@ export function LibraryView({
                     </div>
                   </div>
 
-                  {activeTabPlaylist.tracks.length === 0 ? (
+                  {activeTabPlaylistTracks.length === 0 ? (
                     <div className="px-6 py-8 text-center space-y-2">
                       {checkedSourcesCount === 0 || playableCatalogTracks.length === 0 ? (
                         <div className="inline-flex flex-col items-center gap-2 max-w-md mx-auto">
@@ -2737,12 +2791,12 @@ export function LibraryView({
                     </div>
                   ) : (
                     <div className="divide-y divide-white/[0.04]">
-                      {activeTabPlaylist.tracks.map((track, idx) => {
+                      {activeTabPlaylistTracks.map((track, idx) => {
                         const isCurrent = currentTrack?.id === track.id;
                         const isSelected = selectedTrackIdSet.has(track.id);
                         const isInLoop = selectionLoopIdSet.has(track.id);
                         const origin = getTrackOriginLabel(track);
-                        const playFromTab = () => onPlayTrack(track, activeTabPlaylist.tracks);
+                        const playFromTab = () => onPlayTrack(track, activeTabPlaylistTracks);
                         return (
                           <div
                             key={`${activeTabPlaylist.id}-${track.id}-${idx}`}
@@ -2757,7 +2811,7 @@ export function LibraryView({
                             }}
                             onDragEnd={handleTrackDragEnd}
                             onClick={(e) =>
-                              handleTrackRowClick(e, track, activeTabPlaylist.tracks, playFromTab)
+                              handleTrackRowClick(e, track, activeTabPlaylistTracks, playFromTab)
                             }
                             onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
                             onDoubleClick={playFromTab}
