@@ -308,6 +308,13 @@ export function VisualizerStage({
       }
     };
 
+    const frameOverrides = {
+      ...DEFAULT_CREATIVE_PARAMS,
+      eqLow: 0,
+      eqMid: 0,
+      eqHigh: 0,
+    };
+
     const tick = () => {
       loopScheduled = false;
       if (!canRun()) return;
@@ -320,14 +327,18 @@ export function VisualizerStage({
       const eqMid = ((gains[3] ?? 0) + (gains[4] ?? 0) + (gains[5] ?? 0) + (gains[6] ?? 0)) / 48;
       const eqHigh = ((gains[7] ?? 0) + (gains[8] ?? 0) + (gains[9] ?? 0)) / 36;
 
+      const cur = creativeRef.current;
+      frameOverrides.palette = cur.palette;
+      frameOverrides.chaosIntensity = cur.chaosIntensity;
+      frameOverrides.flowSpeed = cur.flowSpeed;
+      frameOverrides.reactivity = cur.reactivity;
+      frameOverrides.eqLow = eqLow;
+      frameOverrides.eqMid = eqMid;
+      frameOverrides.eqHigh = eqHigh;
+
       try {
         const sample = audioRef.current.getAnalysis(processor.freq, processor.wave);
-        const frame = processor.process(sample, delta, {
-          ...creativeRef.current,
-          eqLow,
-          eqMid,
-          eqHigh,
-        });
+        const frame = processor.process(sample, delta, frameOverrides);
         plugin.update(frame);
       } catch (err) {
         console.warn('[VisualizerStage] Render frame error, switching to safe 2D mode:', err);
@@ -635,6 +646,21 @@ export function VisualizerStage({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectVisualizer('2d-spectrum');
+                      onSelectQuality('low');
+                    }}
+                    className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                      visualizerId.startsWith('2d-') && quality === 'low'
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                        : 'bg-[#0B0C0E] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] hover:border-white/20'
+                    }`}
+                    title="Safe-2D Low-Memory Mode: disables WebGL/3D GPU contexts for maximum WebView2 stability"
+                  >
+                    Safe 2D
+                  </button>
                   <span className="text-[11px] text-[#6B7280]">Quality</span>
                   <div className="flex items-center gap-0.5 bg-[#0B0C0E] p-0.5 rounded-md border border-white/[0.06]">
                     {(['low', 'med', 'high'] as VisualizerQuality[]).map((q) => (

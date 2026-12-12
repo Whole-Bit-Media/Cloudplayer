@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { detectSoftwareWebGL } from './plugins3d';
-import { AudioFrame, VisualizerContext, VisualizerPaletteId, VisualizerPlugin } from './types';
+import { disposeThreeScene, getSafePixelRatio, getSafePowerPreference } from './threeCleanup';
+import { AudioFrame, VisualizerContext, VisualizerPaletteId, VisualizerPlugin, VisualizerQuality } from './types';
 
 const TAU = Math.PI * 2;
 
@@ -53,18 +54,19 @@ function createJourneyRenderer(
   container: HTMLElement,
   width: number,
   height: number,
-  dpr: number
+  dpr: number,
+  quality: VisualizerQuality
 ): { renderer: THREE.WebGLRenderer; isSoft: boolean } {
   const isSoft = detectSoftwareWebGL();
   const renderer = new THREE.WebGLRenderer({
-    antialias: !isSoft,
-    powerPreference: 'high-performance',
+    antialias: !isSoft && quality !== 'low',
+    powerPreference: getSafePowerPreference(quality),
     alpha: false,
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.16;
-  renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+  renderer.setPixelRatio(getSafePixelRatio(dpr, quality, isSoft));
   renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   renderer.shadowMap.enabled = false;
   renderer.domElement.style.width = '100%';
@@ -78,8 +80,10 @@ function createJourneyRenderer(
 
 function buildRoomEnv(scene: THREE.Scene, renderer: THREE.WebGLRenderer): THREE.Texture {
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  const roomEnv = new RoomEnvironment();
+  const envTex = pmrem.fromScene(roomEnv, 0.04).texture;
   scene.environment = envTex;
+  roomEnv.dispose();
   pmrem.dispose();
   return envTex;
 }
@@ -291,9 +295,11 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
   private ringCache: Float32Array = new Float32Array(0);
   private disposables: Array<{ dispose: () => void }> = [];
   private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -410,7 +416,7 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -602,16 +608,18 @@ export class HyperbolicTunnel3DPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.rig?.dispose();
+    this.rig = null;
     if (this.renderer && this.contextLostHandler) {
       this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
     this.envTex?.dispose();
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
-    }
+    this.envTex = null;
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.lineGeo = null;
+    this.faceGeo = null;
+    this.spineGeo = null;
+    this.cuspNodes = null;
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -697,9 +705,11 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
 
   private disposables: Array<{ dispose: () => void }> = [];
   private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -860,7 +870,7 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -942,15 +952,15 @@ export class ApophysisIFSTunnel3DPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.rig?.dispose();
+    this.rig = null;
     if (this.renderer && this.contextLostHandler) {
       this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
-    }
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.pointsGeo = null;
+    this.pointsMat = null;
+    this.haloRings = [];
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -1003,9 +1013,11 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
   private beatPulse = 0;
   private disposables: Array<{ dispose: () => void }> = [];
   private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -1143,7 +1155,7 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -1295,16 +1307,18 @@ export class OrganicTubeMaze3DPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.rig?.dispose();
+    this.rig = null;
     if (this.renderer && this.contextLostHandler) {
       this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
     this.envTex?.dispose();
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
-    }
+    this.envTex = null;
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.tubeGeo = null;
+    this.branchLines = null;
+    this.junctionRings = null;
+    this.sporesGeo = null;
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -1411,9 +1425,11 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
 
   private disposables: Array<{ dispose: () => void }> = [];
   private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -1643,7 +1659,7 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -1778,16 +1794,20 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.rig?.dispose();
+    this.rig = null;
     if (this.renderer && this.contextLostHandler) {
       this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
     this.envTex?.dispose();
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
-    }
+    this.envTex = null;
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.knotGroup = null;
+    this.knotGeo = null;
+    this.goldOrb = null;
+    this.cyanOrb = null;
+    this.starGeo = null;
+    this.gateRings = [];
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -1799,30 +1819,37 @@ export class KnotStreamers3DPlugin implements VisualizerPlugin {
 /*    Inspired by Spirograph Lab (spirationPoint) + iTunes luminous streamers */
 /* -------------------------------------------------------------------------- */
 
-function evalSpiration2D(theta: number, preset: number, petals: number, winding: number, radial: number, phase: number): [number, number] {
+const _spiroOut: [number, number] = [0, 0];
+
+function evalSpiration2D(
+  theta: number,
+  preset: number,
+  petals: number,
+  winding: number,
+  radial: number,
+  phase: number,
+  out: [number, number] = _spiroOut
+): void {
   if (preset === 0) {
     // Four-petal rose cross
     const a = theta + 0.22 * Math.sin(winding * theta + phase);
     const rr = 0.65 + 0.48 * Math.abs(Math.cos(petals * 0.5 * theta + phase));
-    return [
-      rr * Math.cos(a) + 0.14 * Math.sin((radial + 1) * theta + phase),
-      rr * Math.sin(a) - 0.14 * Math.cos((radial - 1) * theta - phase),
-    ];
+    out[0] = rr * Math.cos(a) + 0.14 * Math.sin((radial + 1) * theta + phase);
+    out[1] = rr * Math.sin(a) - 0.14 * Math.cos((radial - 1) * theta - phase);
   } else if (preset === 1) {
     // Triskelion vortex weave
     const a = theta + 0.34 * Math.sin(2 * theta + phase);
     const rr = 0.55 + 0.55 * (0.5 + 0.5 * Math.sin(petals * theta + phase));
-    return [rr * Math.cos(a), rr * Math.sin(a)];
+    out[0] = rr * Math.cos(a);
+    out[1] = rr * Math.sin(a);
   } else {
     // Saddle-square harmonic rosette
     const a = theta + 0.2 * Math.sin(winding * theta + phase);
     const rr = 0.92 + 0.24 * Math.sin(radial * theta + phase);
     const ca = Math.cos(a);
     const sa = Math.sin(a);
-    return [
-      Math.sign(ca) * Math.pow(Math.abs(ca), 0.62) * rr,
-      Math.sign(sa) * Math.pow(Math.abs(sa), 0.62) * rr,
-    ];
+    out[0] = Math.sign(ca) * Math.pow(Math.abs(ca), 0.62) * rr;
+    out[1] = Math.sign(sa) * Math.pow(Math.abs(sa), 0.62) * rr;
   }
 }
 
@@ -1855,9 +1882,11 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
   private activePreset = 0;
   private disposables: Array<{ dispose: () => void }> = [];
   private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createJourneyRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -1973,7 +2002,7 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -2020,7 +2049,9 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
       for (let k = 0; k < this.portalPts; k++) {
         const u = k / this.portalPts;
         const theta = u * TAU;
-        const [sx, sy] = evalSpiration2D(theta, this.activePreset, petals, winding, radial, t * 0.9 + p * 0.22);
+        evalSpiration2D(theta, this.activePreset, petals, winding, radial, t * 0.9 + p * 0.22, _spiroOut);
+        const sx = _spiroOut[0];
+        const sy = _spiroOut[1];
         const rx = (sx * ct - sy * st) * scale;
         const ry = (sx * st + sy * ct) * scale;
 
@@ -2111,15 +2142,15 @@ export class SpiroFractalVortex3DPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.rig?.dispose();
+    this.rig = null;
     if (this.renderer && this.contextLostHandler) {
       this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      this.renderer.domElement.parentElement?.removeChild(this.renderer.domElement);
-    }
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.portals = [];
+    this.streamers = [];
+    this.sparkGeo = null;
     this.renderer = null;
     this.scene = null;
     this.camera = null;

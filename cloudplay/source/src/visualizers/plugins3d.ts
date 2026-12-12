@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { AudioFrame, VisualizerContext, VisualizerPlugin } from './types';
+import { disposeThreeScene, getSafePixelRatio, getSafePowerPreference } from './threeCleanup';
+import { AudioFrame, VisualizerContext, VisualizerPlugin, VisualizerQuality } from './types';
 
 // Reusable module-scope math objects — zero GC allocation in the render loop
 const _mat4 = new THREE.Matrix4();
@@ -36,19 +37,25 @@ export function detectSoftwareWebGL(): boolean {
   }
 }
 
-function createStudioRenderer(container: HTMLElement, width: number, height: number, dpr: number) {
+function createStudioRenderer(
+  container: HTMLElement,
+  width: number,
+  height: number,
+  dpr: number,
+  quality: VisualizerQuality
+) {
   const isSoft = detectSoftwareWebGL();
   const renderer = new THREE.WebGLRenderer({
-    antialias: !isSoft,
-    powerPreference: 'high-performance',
+    antialias: !isSoft && quality !== 'low',
+    powerPreference: getSafePowerPreference(quality),
     alpha: false,
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.12;
-  renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+  renderer.setPixelRatio(getSafePixelRatio(dpr, quality, isSoft));
   renderer.setSize(width, height, false);
-  renderer.shadowMap.enabled = !isSoft;
+  renderer.shadowMap.enabled = !isSoft && quality !== 'low';
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.domElement.style.width = '100%';
   renderer.domElement.style.height = '100%';
@@ -59,8 +66,10 @@ function createStudioRenderer(container: HTMLElement, width: number, height: num
 
 function buildStudioEnvironment(scene: THREE.Scene, renderer: THREE.WebGLRenderer): THREE.Texture {
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  const roomEnv = new RoomEnvironment();
+  const envTex = pmrem.fromScene(roomEnv, 0.04).texture;
   scene.environment = envTex;
+  roomEnv.dispose();
   pmrem.dispose();
   return envTex;
 }
@@ -106,9 +115,11 @@ export class HarmonicMonolith3DPlugin implements VisualizerPlugin {
   private camAngle = 0;
   private disposables: Array<{ dispose: () => void }> = [];
   private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createStudioRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createStudioRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -286,7 +297,7 @@ export class HarmonicMonolith3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -362,16 +373,15 @@ export class HarmonicMonolith3DPlugin implements VisualizerPlugin {
   dispose(): void {
     if (this.renderer && this.contextLostHandler) {
       this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
     this.envTex?.dispose();
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      if (this.renderer.domElement.parentElement) {
-        this.renderer.domElement.parentElement.removeChild(this.renderer.domElement);
-      }
-    }
+    this.envTex = null;
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.barsMesh = null;
+    this.coreGroup = null;
+    this.outerRing = null;
+    this.innerRing = null;
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -397,9 +407,12 @@ export class OrbitalGyroscope3DPlugin implements VisualizerPlugin {
   private rings: THREE.Mesh[] = [];
   private nodeCount = 96;
   private disposables: Array<{ dispose: () => void }> = [];
+  private contextLostHandler: ((e: Event) => void) | null = null;
+  private quality: VisualizerQuality = 'med';
 
   mount(ctx: VisualizerContext): void {
-    const { renderer, isSoft } = createStudioRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr);
+    this.quality = ctx.quality;
+    const { renderer, isSoft } = createStudioRenderer(ctx.container, ctx.width, ctx.height, ctx.dpr, ctx.quality);
     this.renderer = renderer;
 
     const scene = new THREE.Scene();
@@ -490,6 +503,8 @@ export class OrbitalGyroscope3DPlugin implements VisualizerPlugin {
     if (!isSoft) {
       renderer.compile(scene, camera);
     }
+    this.contextLostHandler = (e: Event) => e.preventDefault();
+    renderer.domElement.addEventListener('webglcontextlost', this.contextLostHandler);
   }
 
   resize(width: number, height: number, dpr: number): void {
@@ -497,7 +512,7 @@ export class OrbitalGyroscope3DPlugin implements VisualizerPlugin {
     const isSoft = detectSoftwareWebGL();
     this.camera.aspect = Math.max(0.1, width / Math.max(1, height));
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(isSoft ? 1 : Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality, isSoft));
     this.renderer.setSize(Math.max(1, width), Math.max(1, height), false);
   }
 
@@ -560,15 +575,16 @@ export class OrbitalGyroscope3DPlugin implements VisualizerPlugin {
   }
 
   dispose(): void {
-    this.envTex?.dispose();
-    for (const d of this.disposables) d.dispose();
-    this.disposables = [];
-    if (this.renderer) {
-      this.renderer.dispose();
-      if (this.renderer.domElement.parentElement) {
-        this.renderer.domElement.parentElement.removeChild(this.renderer.domElement);
-      }
+    if (this.renderer && this.contextLostHandler) {
+      this.renderer.domElement.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
     }
+    this.envTex?.dispose();
+    this.envTex = null;
+    disposeThreeScene(this.scene, this.renderer, this.disposables);
+    this.nodesMesh = null;
+    this.gyroGroup = null;
+    this.rings = [];
     this.renderer = null;
     this.scene = null;
     this.camera = null;

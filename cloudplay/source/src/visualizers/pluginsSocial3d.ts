@@ -5,7 +5,15 @@ import {
   PublicProfileDoc,
   RoomFurnitureItem,
 } from '../social/types';
-import { AudioFrame, VisualizerContext, VisualizerPlugin } from './types';
+import {
+  disposeObject3D,
+  disposeThreeScene,
+  getSafePixelRatio,
+  getSafePowerPreference,
+} from './threeCleanup';
+import { AudioFrame, VisualizerContext, VisualizerPlugin, VisualizerQuality } from './types';
+
+const _ndc = new THREE.Vector2();
 
 export interface ProxyRoomSceneState {
   furniture: RoomFurnitureItem[];
@@ -53,7 +61,10 @@ function getPaletteColors(palette: string): { primary: number; secondary: number
  * If the user's nowPlayingArtwork can be loaded cross-origin, composites it into a tiled
  * collage; otherwise creates a distinctive album-mosaic pattern seeded by their name & song.
  */
-function createSilhouetteCollageTexture(profile: PublicProfileDoc): THREE.CanvasTexture {
+function createSilhouetteCollageTexture(
+  profile: PublicProfileDoc,
+  isStillValid: () => boolean
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 512;
@@ -119,6 +130,7 @@ function createSilhouetteCollageTexture(profile: PublicProfileDoc): THREE.Canvas
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      if (!isStillValid()) return;
       try {
         ctx.drawImage(img, 10, 18, 112, 112);
         ctx.drawImage(img, 132, 140, 114, 112);
@@ -340,6 +352,8 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
   private eqBars: THREE.Mesh[] = [];
   private unsubscribeBridge: (() => void) | null = null;
   private cleanupInput: (() => void) | null = null;
+  private quality: VisualizerQuality = 'med';
+  private rebuildGen = 0;
 
   private yaw = 0.0;
   private pitch = 0.24;
@@ -354,11 +368,13 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
   }
 
   mount(opts: VisualizerContext): void {
+    this.quality = opts.quality;
     const renderer = new THREE.WebGLRenderer({
       antialias: opts.quality !== 'low',
-      powerPreference: 'high-performance',
+      powerPreference: getSafePowerPreference(opts.quality),
+      alpha: false,
     });
-    renderer.setPixelRatio(Math.min(opts.dpr, opts.quality === 'low' ? 1 : 2));
+    renderer.setPixelRatio(getSafePixelRatio(opts.dpr, opts.quality));
     renderer.setSize(opts.width, opts.height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
@@ -459,26 +475,33 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
 
     const rebuildFromState = (st: ProxyRoomSceneState) => {
       if (!this.scene) return;
-      // Rebuild furniture (either own room or peeking into a visitor's proxy room)
+      const gen = ++this.rebuildGen;
+
+      // Properly dispose old furniture meshes before rebuilding to prevent VRAM leaks
       while (this.furnitureGroup.children.length > 0) {
-        this.furnitureGroup.remove(this.furnitureGroup.children[0]);
+        const child = this.furnitureGroup.children[0];
+        this.furnitureGroup.remove(child);
+        disposeObject3D(child);
       }
       const activeItems = st.furniture.length > 0 ? st.furniture : DEFAULT_ROOM_FURNITURE;
       for (const item of activeItems) {
         this.furnitureGroup.add(buildFurnitureMesh(item));
       }
 
-      // Rebuild center listener avatar
+      // Properly dispose previous listener avatar before rebuilding
       if (this.avatarGroup) {
         this.scene.remove(this.avatarGroup);
+        disposeObject3D(this.avatarGroup);
       }
       this.avatarGroup = buildAvatarGroup(st.avatarStyle, st.avatarColor);
       this.avatarGroup.position.set(0, 0, -0.35);
       this.scene.add(this.avatarGroup);
 
-      // Rebuild outside cover-art silhouettes
+      // Properly dispose old outside visitor silhouettes & their CanvasTextures before rebuilding
       while (this.visitorsGroup.children.length > 0) {
-        this.visitorsGroup.remove(this.visitorsGroup.children[0]);
+        const child = this.visitorsGroup.children[0];
+        this.visitorsGroup.remove(child);
+        disposeObject3D(child);
       }
       this.visitorHitMeshes = [];
 
@@ -492,7 +515,7 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
         visitorNode.position.set(vx, 0, vz);
         visitorNode.lookAt(0, 0.9, 0);
 
-        const collageTex = createSilhouetteCollageTexture(profile);
+        const collageTex = createSilhouetteCollageTexture(profile, () => this.rebuildGen === gen && this.scene !== null);
         const silMat = new THREE.MeshStandardMaterial({
           map: collageTex,
           emissiveMap: collageTex,
@@ -570,11 +593,11 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
     const onUp = (e: PointerEvent) => {
       if (dragging && !moved && this.camera && this.visitorHitMeshes.length > 0) {
         const rect = canvas.getBoundingClientRect();
-        const ndc = new THREE.Vector2(
+        _ndc.set(
           ((e.clientX - rect.left) / rect.width) * 2 - 1,
           -((e.clientY - rect.top) / rect.height) * 2 + 1
         );
-        raycaster.setFromCamera(ndc, this.camera);
+        raycaster.setFromCamera(_ndc, this.camera);
         const hits = raycaster.intersectObjects(this.visitorHitMeshes.map((v) => v.mesh), false);
         if (hits.length > 0) {
           const matched = this.visitorHitMeshes.find((v) => v.mesh === hits[0].object);
@@ -619,7 +642,7 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
     if (!this.renderer || !this.camera) return;
     this.camera.aspect = width / Math.max(1, height);
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality));
     this.renderer.setSize(width, height);
   }
 
@@ -672,9 +695,18 @@ export class ProxyRoomVisualizerPlugin implements VisualizerPlugin {
   }
 
   dispose(): void {
+    this.rebuildGen++;
     this.unsubscribeBridge?.();
+    this.unsubscribeBridge = null;
     this.cleanupInput?.();
-    this.renderer?.dispose();
+    this.cleanupInput = null;
+    disposeThreeScene(this.scene, this.renderer);
+    this.furnitureGroup = new THREE.Group();
+    this.visitorsGroup = new THREE.Group();
+    this.visitorHitMeshes = [];
+    this.beatLights = [];
+    this.eqBars = [];
+    this.avatarGroup = null;
     this.renderer = null;
     this.scene = null;
     this.camera = null;
@@ -704,6 +736,9 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
     isCenter: boolean;
   }> = [];
   private cleanupInput: (() => void) | null = null;
+  private centerBlockMat: THREE.MeshStandardMaterial | null = null;
+  private sideBlockMat: THREE.MeshStandardMaterial | null = null;
+  private quality: VisualizerQuality = 'med';
 
   private yaw = 0;
   private pitch = 0.28;
@@ -715,11 +750,13 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
   }
 
   mount(opts: VisualizerContext): void {
+    this.quality = opts.quality;
     const renderer = new THREE.WebGLRenderer({
       antialias: opts.quality !== 'low',
-      powerPreference: 'high-performance',
+      powerPreference: getSafePowerPreference(opts.quality),
+      alpha: false,
     });
-    renderer.setPixelRatio(Math.min(opts.dpr, opts.quality === 'low' ? 1 : 2));
+    renderer.setPixelRatio(getSafePixelRatio(opts.dpr, opts.quality));
     renderer.setSize(opts.width, opts.height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     opts.container.innerHTML = '';
@@ -747,8 +784,25 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
     this.avatar.position.set(0, 0.5, 0);
     scene.add(this.avatar);
 
-    // Shifting Minecraft/Tetris block landscape
+    // Shifting Minecraft/Tetris block landscape (2 shared materials instead of 216 duplicates)
     const blockGeo = new THREE.BoxGeometry(1.15, 1.15, 1.15);
+    const centerMat = new THREE.MeshStandardMaterial({
+      color: 0x1a202c,
+      emissive: new THREE.Color(0xe08e45),
+      emissiveIntensity: 0.16,
+      roughness: 0.42,
+      metalness: 0.3,
+    });
+    const sideMat = new THREE.MeshStandardMaterial({
+      color: 0x131823,
+      emissive: new THREE.Color(0x38bdf8),
+      emissiveIntensity: 0.22,
+      roughness: 0.42,
+      metalness: 0.3,
+    });
+    this.centerBlockMat = centerMat;
+    this.sideBlockMat = sideMat;
+
     const rows = opts.quality === 'low' ? 16 : 24;
     const lanes = [-5, -3.7, -2.4, -1.2, 0, 1.2, 2.4, 3.7, 5];
     this.blocks = [];
@@ -760,14 +814,7 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
         // Tetromino cluster offset pattern
         const tetroStep = ((r + Math.round(laneX + 6)) % 4 === 0) ? 1.15 : 0;
         const baseY = isCenter ? -0.6 : -0.4 + tetroStep + (Math.abs(laneX) > 3 ? 0.9 : 0);
-        const mat = new THREE.MeshStandardMaterial({
-          color: isCenter ? 0x1a202c : 0x131823,
-          emissive: new THREE.Color(isCenter ? 0xe08e45 : 0x38bdf8),
-          emissiveIntensity: isCenter ? 0.16 : 0.22,
-          roughness: 0.42,
-          metalness: 0.3,
-        });
-        const mesh = new THREE.Mesh(blockGeo, mat);
+        const mesh = new THREE.Mesh(blockGeo, isCenter ? centerMat : sideMat);
         mesh.position.set(laneX, baseY, z);
         scene.add(mesh);
         this.blocks.push({
@@ -831,7 +878,7 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
     if (!this.renderer || !this.camera) return;
     this.camera.aspect = width / Math.max(1, height);
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(dpr, 2));
+    this.renderer.setPixelRatio(getSafePixelRatio(dpr, this.quality));
     this.renderer.setSize(width, height);
   }
 
@@ -844,6 +891,15 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
 
     const pal = getPaletteColors(frame.creative?.palette ?? 'harmonic');
 
+    if (this.centerBlockMat) {
+      this.centerBlockMat.emissive.setHex(pal.secondary);
+      this.centerBlockMat.emissiveIntensity = 0.14 + frame.mid * 0.35;
+    }
+    if (this.sideBlockMat) {
+      this.sideBlockMat.emissive.setHex(pal.primary);
+      this.sideBlockMat.emissiveIntensity = 0.18 + frame.bass * 0.55;
+    }
+
     // Scroll blocks forward endlessly and pulse tetromino side towers to the beat
     const loopDepth = 34.8;
     for (const b of this.blocks) {
@@ -854,9 +910,6 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
       const wave = Math.sin(this.t * 2.2 + b.phase) * (b.isCenter ? 0.12 : 0.75 * chaos);
       const beatLift = b.isCenter ? frame.bass * 0.25 : frame.bass * 1.45 + frame.beat * 0.9;
       b.mesh.position.y = b.baseY + wave + beatLift;
-      const mat = b.mesh.material as THREE.MeshStandardMaterial;
-      mat.emissive.setHex(b.isCenter ? pal.secondary : pal.primary);
-      mat.emissiveIntensity = b.isCenter ? 0.14 + frame.mid * 0.35 : 0.18 + frame.bass * 0.55;
     }
 
     // Smooth avatar stride & rhythmic hop
@@ -879,7 +932,12 @@ export class VoxelRunnerVisualizerPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.cleanupInput?.();
-    this.renderer?.dispose();
+    this.cleanupInput = null;
+    disposeThreeScene(this.scene, this.renderer);
+    this.blocks = [];
+    this.avatar = null;
+    this.centerBlockMat = null;
+    this.sideBlockMat = null;
     this.renderer = null;
     this.scene = null;
     this.camera = null;

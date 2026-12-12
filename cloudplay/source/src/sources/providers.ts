@@ -164,6 +164,8 @@ export class LocalFileProvider implements MusicSourceProvider {
     desktopProxyRequired: false,
   };
 
+  private static readonly MAX_IMAGE_OBJECT_URLS = 48;
+
   private files = new Map<string, File>();
   private handles = new Map<string, ReadOnlyFileHandle>();
   private imageObjectUrls = new Map<string, string>();
@@ -177,6 +179,27 @@ export class LocalFileProvider implements MusicSourceProvider {
   private onMetadataUpdatedCb: (() => void) | null = null;
   private enrichmentGen = 0;
 
+  private cacheImageObjectUrl(id: string, url: string): string {
+    const existing = this.imageObjectUrls.get(id);
+    if (existing && existing !== url) {
+      URL.revokeObjectURL(existing);
+      this.imageObjectUrls.delete(id);
+    } else if (existing) {
+      this.imageObjectUrls.delete(id);
+    }
+    this.imageObjectUrls.set(id, url);
+    while (this.imageObjectUrls.size > LocalFileProvider.MAX_IMAGE_OBJECT_URLS) {
+      const oldestKey = this.imageObjectUrls.keys().next().value;
+      if (!oldestKey) break;
+      const oldestUrl = this.imageObjectUrls.get(oldestKey);
+      this.imageObjectUrls.delete(oldestKey);
+      if (oldestUrl) {
+        URL.revokeObjectURL(oldestUrl);
+      }
+    }
+    return url;
+  }
+
   setOnMetadataUpdated(cb: (() => void) | null): void {
     this.onMetadataUpdatedCb = cb;
   }
@@ -189,24 +212,33 @@ export class LocalFileProvider implements MusicSourceProvider {
    */
   private enrichTracksInBackground(targets: Track[]): void {
     const musicTargets = targets.filter(
-      (t) => t.mediaKind === 'music' && t.genreSource !== 'tag'
+      (t) =>
+        t.mediaKind === 'music' &&
+        (t.genreSource !== 'tag' ||
+          t.isUntitledOrNumbered ||
+          t.artist === 'Unknown Artist' ||
+          t.artist === 'Untitled / Numbered')
     );
     if (musicTargets.length === 0) return;
 
     const gen = ++this.enrichmentGen;
     void (async () => {
-      const BATCH_PERSIST_SIZE = 40;
+      // Let initial render & WebView2 startup settle before background tag I/O
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+      if (this.enrichmentGen !== gen) return;
+
+      const BATCH_PERSIST_SIZE = 32;
       const dirtyRecords: PersistedLocalTrackRecord[] = [];
       let totalChanged = 0;
 
       for (let i = 0; i < musicTargets.length; i++) {
         if (this.enrichmentGen !== gen) return;
-        if (i > 0 && i % 20 === 0) {
+        if (i > 0 && i % 12 === 0) {
           if (dirtyRecords.length >= BATCH_PERSIST_SIZE) {
             void savePersistedTracks(dirtyRecords.splice(0, dirtyRecords.length));
             this.onMetadataUpdatedCb?.();
           }
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 40));
         }
 
         const track = musicTargets[i];
@@ -334,12 +366,12 @@ export class LocalFileProvider implements MusicSourceProvider {
           : LOCAL_VIDEO_EXTS.test(extHint)
             ? 'video'
             : 'music');
-      let artworkUrl = rec.track.artworkUrl;
-      if (inferredKind === 'image' && rec.file && !artworkUrl) {
-        const cached = URL.createObjectURL(rec.file);
-        this.imageObjectUrls.set(rec.id, cached);
-        artworkUrl = cached;
-      }
+      // Avoid eager URL.createObjectURL for every persisted image at startup (reduces WebView2 BlobStorage RAM);
+      // local image URLs resolve lazily through resolveImageUrl() with bounded LRU eviction.
+      const artworkUrl =
+        rec.track.artworkUrl && !rec.track.artworkUrl.startsWith('blob:')
+          ? rec.track.artworkUrl
+          : undefined;
       // Re-verify genre cleanly on hydration so legacy keyword-bled genres are purified
       let cleanGenre: string | undefined;
       let cleanGenreSource: 'tag' | 'folder' | 'provider' | undefined = rec.track.genreSource;
@@ -420,9 +452,8 @@ export class LocalFileProvider implements MusicSourceProvider {
       this.fileFingerprints.add(fp);
 
       let artworkUrl: string | undefined;
-      if (meta.mediaKind === 'image') {
-        artworkUrl = URL.createObjectURL(file);
-        this.imageObjectUrls.set(id, artworkUrl);
+      if (meta.mediaKind === 'image' && this.imageObjectUrls.size < LocalFileProvider.MAX_IMAGE_OBJECT_URLS) {
+        artworkUrl = this.cacheImageObjectUrl(id, URL.createObjectURL(file));
       }
 
       const track: Track = {
@@ -445,38 +476,14 @@ export class LocalFileProvider implements MusicSourceProvider {
       this.tracks.push(track);
       added.push(track);
       toPersist.push({ id, track: { ...track, artworkUrl: undefined }, file });
-
-      // Enrich embedded ID3 / MP4 / FLAC tags asynchronously without blocking drag/drop UX
-      if (meta.mediaKind === 'music') {
-        void readEmbeddedAudioTags(file).then((tags) => {
-          let changed = false;
-          if (tags.title && (track.isUntitledOrNumbered || track.title === meta.title)) {
-            track.title = tags.title;
-            track.isUntitledOrNumbered = isUntitledOrNumberedTrack(track);
-            changed = true;
-          }
-          if (tags.artist && (track.artist === 'Unknown Artist' || track.artist === 'Untitled / Numbered')) {
-            track.artist = tags.artist;
-            changed = true;
-          }
-          if (tags.album && track.album === 'Local Imports') {
-            track.album = tags.album;
-            changed = true;
-          }
-          if (tags.genre) {
-            track.genre = tags.genre;
-            track.genreSource = 'tag';
-            changed = true;
-          }
-          if (changed) {
-            void savePersistedTracks([{ id, track: { ...track, artworkUrl: undefined }, file }]);
-          }
-        });
-      }
     }
 
     if (toPersist.length > 0) {
       void savePersistedTracks(toPersist);
+    }
+    if (added.length > 0) {
+      // Enrich embedded ID3 / MP4 / FLAC tags sequentially in paced batches to prevent parallel ArrayBuffer spikes
+      this.enrichTracksInBackground(added);
     }
     return { added, skippedDuplicates };
   }
@@ -541,9 +548,12 @@ export class LocalFileProvider implements MusicSourceProvider {
       this.fileFingerprints.add(fp);
 
       let artworkUrl: string | undefined;
-      if (meta.mediaKind === 'image' && fileObj) {
-        artworkUrl = URL.createObjectURL(fileObj);
-        this.imageObjectUrls.set(id, artworkUrl);
+      if (
+        meta.mediaKind === 'image' &&
+        fileObj &&
+        this.imageObjectUrls.size < LocalFileProvider.MAX_IMAGE_OBJECT_URLS
+      ) {
+        artworkUrl = this.cacheImageObjectUrl(id, URL.createObjectURL(fileObj));
       }
 
       const track: Track = {
@@ -683,12 +693,16 @@ export class LocalFileProvider implements MusicSourceProvider {
   async resolveImageUrl(track: Track): Promise<string | null> {
     if (track.artworkUrl && !track.artworkUrl.startsWith('blob:')) return track.artworkUrl;
     const cached = this.imageObjectUrls.get(track.id);
-    if (cached) return cached;
+    if (cached) {
+      // Refresh LRU recency
+      this.imageObjectUrls.delete(track.id);
+      this.imageObjectUrls.set(track.id, cached);
+      return cached;
+    }
     if (track.streamHint && /^https?:\/\//i.test(track.streamHint)) return track.streamHint;
     try {
       const res = await this.getStreamUrl(track);
-      this.imageObjectUrls.set(track.id, res.url);
-      return res.url;
+      return this.cacheImageObjectUrl(track.id, res.url);
     } catch {
       return null;
     }

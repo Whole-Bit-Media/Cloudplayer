@@ -77,7 +77,21 @@ export class WebGpuMonolithPlugin implements VisualizerPlugin {
 
   dispose(): void {
     this.ready = false;
-    this.renderer?.dispose();
-    this.renderer = null;
+    if (this.scene) {
+      this.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        mesh.geometry?.dispose();
+        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        for (const m of mats) m?.dispose();
+      });
+      this.scene.clear();
+      this.scene = null;
+    }
+    this.camera = null;
+    if (this.renderer) {
+      this.renderer.dispose();
+      this.renderer.domElement?.remove();
+      this.renderer = null;
+    }
   }
 }

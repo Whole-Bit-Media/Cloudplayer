@@ -92,6 +92,7 @@ import {
   auth,
   describeFirebaseAuthError,
   FirebaseAuthDiagnostic,
+  isTauriDesktopHost,
   resolveGoogleRedirectSignIn,
   signInWithEmail,
   signInWithGoogle,
@@ -402,10 +403,10 @@ export default function App() {
   const [searching, setSearching] = useState(false);
 
   const [visualizerId, setVisualizerId] = useState<string>(
-    savedInit.visualizerId || '3d-proxy-room'
+    () => savedInit.visualizerId || (isTauriDesktopHost() ? '2d-spectrum' : '3d-proxy-room')
   );
   const [visualizerQuality, setVisualizerQuality] = useState<VisualizerQuality>(
-    savedInit.visualizerQuality || 'high'
+    () => savedInit.visualizerQuality || (isTauriDesktopHost() ? 'low' : 'med')
   );
 
   // Social, Firebase, Proxy Room, Audition, and Chameleon Transparency state
