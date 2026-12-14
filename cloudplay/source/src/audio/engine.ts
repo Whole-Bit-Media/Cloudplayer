@@ -32,6 +32,9 @@ export class WebAudioEngine implements IAudioEngine {
   private masterGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private eqFilters: BiquadFilterNode[] = [];
+  private toneLowShelf: BiquadFilterNode | null = null;
+  private toneMidPeak: BiquadFilterNode | null = null;
+  private toneHighShelf: BiquadFilterNode | null = null;
   private decks: [Deck, Deck];
   private activeIdx: 0 | 1 = 0;
 
@@ -48,6 +51,17 @@ export class WebAudioEngine implements IAudioEngine {
   private crossfadeSeconds = 6;
   private suppressCrossfade = false;
   private eqGains: number[] = EQ_FREQUENCIES.map(() => 0);
+  private playbackSpeed = 1.0;
+  private toneShift = 0; // -12 .. +12
+  private preserveTone = true;
+  private autoBeatMatch = false;
+  private targetBpm = 120;
+  private detectedBpm: number | null = null;
+  private bpmCache = new Map<string, number>();
+  private bpmEnergyHistory: number[] = [];
+  private bpmOnsetTimes: number[] = [];
+  private lastBpmSampleMs = 0;
+  private bpmFreqBuf = new Uint8Array(64);
   private loading = false;
   private deckVideoMuted = false;
 
@@ -57,6 +71,7 @@ export class WebAudioEngine implements IAudioEngine {
   private bgVideoUrl: string | null = null;
   private bgVideoRevokeOnCleanup = false;
   private bgVideoMuted = true;
+  private musicDucked = false;
 
   private listeners: {
     [K in keyof AudioEngineEventMap]: Set<AudioEngineListener<K>>;
@@ -64,6 +79,7 @@ export class WebAudioEngine implements IAudioEngine {
     state: new Set(),
     timeupdate: new Set(),
     ended: new Set(),
+    bgVideoEnded: new Set(),
     crossfadeTrigger: new Set(),
     error: new Set(),
   };
@@ -83,7 +99,10 @@ export class WebAudioEngine implements IAudioEngine {
     el.setAttribute('playsinline', '');
     el.addEventListener('play', () => this.emitState());
     el.addEventListener('pause', () => this.emitState());
-    el.addEventListener('ended', () => this.emitState());
+    el.addEventListener('ended', () => {
+      this.emit('bgVideoEnded', undefined);
+      this.emitState();
+    });
     el.addEventListener('loadedmetadata', () => this.emitState());
     el.addEventListener('volumechange', () => this.emitState());
     return el;
@@ -145,16 +164,36 @@ export class WebAudioEngine implements IAudioEngine {
       this.eqFilters[i].connect(this.eqFilters[i + 1]);
     }
 
+    this.toneLowShelf = ctx.createBiquadFilter();
+    this.toneLowShelf.type = 'lowshelf';
+    this.toneLowShelf.frequency.value = 240;
+
+    this.toneMidPeak = ctx.createBiquadFilter();
+    this.toneMidPeak.type = 'peaking';
+    this.toneMidPeak.frequency.value = 1100;
+    this.toneMidPeak.Q.value = 0.8;
+
+    this.toneHighShelf = ctx.createBiquadFilter();
+    this.toneHighShelf.type = 'highshelf';
+    this.toneHighShelf.frequency.value = 3000;
+
     this.masterGain = ctx.createGain();
-    this.masterGain.gain.value = this.muted ? 0 : this.volume;
+    this.masterGain.gain.value = this.muted
+      ? 0
+      : this.volume * (this.musicDucked ? 0.22 : 1);
 
     this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 2048;
     this.analyser.smoothingTimeConstant = 0.78;
 
-    this.eqFilters[this.eqFilters.length - 1].connect(this.masterGain);
+    this.eqFilters[this.eqFilters.length - 1].connect(this.toneLowShelf);
+    this.toneLowShelf.connect(this.toneMidPeak);
+    this.toneMidPeak.connect(this.toneHighShelf);
+    this.toneHighShelf.connect(this.masterGain);
     this.masterGain.connect(this.analyser);
     this.analyser.connect(ctx.destination);
+
+    this.applyToneFilters();
 
     // Connect both decks into EQ input
     for (const deck of this.decks) {
@@ -163,6 +202,7 @@ export class WebAudioEngine implements IAudioEngine {
       deck.gain.gain.value = deck === this.decks[this.activeIdx] ? 1 : 0;
       deck.source.connect(deck.gain);
       deck.gain.connect(this.eqFilters[0]);
+      this.applyDeckPlaybackSettings(deck);
     }
   }
 
@@ -175,6 +215,11 @@ export class WebAudioEngine implements IAudioEngine {
       const duration = Number.isFinite(deck.el.duration) ? deck.el.duration : 0;
 
       this.emit('timeupdate', { currentTime, duration });
+
+      // Lightweight real-time BPM estimation while playing audio so Auto Beat Match adapts automatically
+      if (!deck.el.paused && !deck.isLiveStream) {
+        this.sampleRealtimeBpm(deck);
+      }
 
       // Trigger crossfade near end of audio track if track is at least 2x fade length.
       // Never cut off video playback, Loop One items, or tracks right after a manual playhead seek.
@@ -325,6 +370,50 @@ export class WebAudioEngine implements IAudioEngine {
     this.emitState();
   }
 
+  async playBackgroundVideo(
+    url: string,
+    options: { revokeOnCleanup?: boolean; muted?: boolean } = {}
+  ): Promise<void> {
+    this.cleanupBackgroundVideoInternal();
+    this.bgVideoUrl = url;
+    this.bgVideoRevokeOnCleanup = Boolean(options.revokeOnCleanup);
+    this.bgVideoMuted = options.muted ?? true;
+
+    const bg = this.bgVideoEl;
+    bg.muted = this.bgVideoMuted;
+    bg.volume = this.muted ? 0 : this.volume;
+    bg.playbackRate = 1;
+    if (/^https?:\/\//i.test(url)) {
+      bg.crossOrigin = 'anonymous';
+    } else {
+      bg.removeAttribute('crossorigin');
+    }
+    bg.src = url;
+    bg.load();
+    try {
+      await bg.play();
+    } catch {
+      // Ignore autoplay restriction if any
+    }
+    this.emitState();
+  }
+
+  async restartBackgroundVideo(): Promise<void> {
+    if (!this.bgVideoUrl) return;
+    const bg = this.bgVideoEl;
+    try {
+      bg.currentTime = 0;
+    } catch {
+      // Ignore unseekable stream
+    }
+    try {
+      await bg.play();
+    } catch {
+      // Ignore autoplay restriction if any
+    }
+    this.emitState();
+  }
+
   async toggleBackgroundVideoPlayPause(): Promise<void> {
     if (!this.bgVideoUrl) return;
     if (this.bgVideoEl.paused) {
@@ -431,6 +520,11 @@ export class WebAudioEngine implements IAudioEngine {
     nextDeck.isLiveStream = Boolean(options.isLiveStream);
     nextDeck.expectVideo = Boolean(options.expectVideo);
     nextDeck.el.muted = false;
+    // Reset BPM onset history for the incoming track; restore cached BPM if already analyzed
+    this.bpmEnergyHistory = [];
+    this.bpmOnsetTimes = [];
+    this.detectedBpm = this.bpmCache.get(url) ?? null;
+    this.applyDeckPlaybackSettings(nextDeck);
     if (/^https?:\/\//i.test(url)) {
       nextDeck.el.crossOrigin = 'anonymous';
     } else {
@@ -770,29 +864,30 @@ export class WebAudioEngine implements IAudioEngine {
     this.emit('timeupdate', { currentTime: deck.el.currentTime, duration: dur });
   }
 
-  setVolume(value: number): void {
-    this.volume = Math.max(0, Math.min(1, value));
+  private applyMasterGain(rampSec = 0.02): void {
+    const target = this.muted ? 0 : this.volume * (this.musicDucked ? 0.22 : 1);
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(
-        this.muted ? 0 : this.volume,
-        this.ctx.currentTime,
-        0.02
-      );
+      this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, rampSec);
     }
     this.bgVideoEl.volume = this.muted ? 0 : this.volume;
+  }
+
+  setVolume(value: number): void {
+    this.volume = Math.max(0, Math.min(1, value));
+    this.applyMasterGain(0.02);
     this.emitState();
   }
 
   setMuted(muted: boolean): void {
     this.muted = muted;
-    if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(
-        this.muted ? 0 : this.volume,
-        this.ctx.currentTime,
-        0.02
-      );
-    }
-    this.bgVideoEl.volume = this.muted ? 0 : this.volume;
+    this.applyMasterGain(0.02);
+    this.emitState();
+  }
+
+  setMusicDucked(ducked: boolean): void {
+    if (this.musicDucked === ducked) return;
+    this.musicDucked = ducked;
+    this.applyMasterGain(0.22);
     this.emitState();
   }
 
@@ -831,10 +926,187 @@ export class WebAudioEngine implements IAudioEngine {
     this.emitState();
   }
 
+  private computeEffectivePlaybackRate(isVideoDeck: boolean): number {
+    if (isVideoDeck) {
+      return Math.max(0.5, Math.min(2.0, this.playbackSpeed));
+    }
+    let rate = this.playbackSpeed;
+    if (this.autoBeatMatch && this.detectedBpm && this.detectedBpm > 30) {
+      // Match song tempo to target BPM, allowing half/double-time harmonic alignment
+      let ratio = this.targetBpm / this.detectedBpm;
+      while (ratio < 0.72) ratio *= 2;
+      while (ratio > 1.42) ratio *= 0.5;
+      rate = Math.max(0.55, Math.min(1.85, ratio * this.playbackSpeed));
+    }
+    if (!this.preserveTone && this.toneShift !== 0) {
+      // When Key Lock is disabled, tape-style pitch shift scales playback rate smoothly
+      rate *= Math.pow(2, this.toneShift / 12);
+    }
+    return Math.max(0.5, Math.min(2.0, Number(rate.toFixed(3))));
+  }
+
+  private applyToneFilters(): void {
+    if (!this.ctx || !this.toneLowShelf || !this.toneMidPeak || !this.toneHighShelf) return;
+    const now = this.ctx.currentTime;
+    // Map toneShift (-12..+12) to warm-dark <-> crisp-bright tonal tilt without breaking key lock
+    const norm = Math.max(-1, Math.min(1, this.toneShift / 12));
+    this.toneLowShelf.gain.setTargetAtTime(-norm * 6.5, now, 0.03);
+    this.toneMidPeak.gain.setTargetAtTime(norm * 2.4, now, 0.03);
+    this.toneHighShelf.gain.setTargetAtTime(norm * 7.5, now, 0.03);
+  }
+
+  private applyDeckPlaybackSettings(deck: Deck): void {
+    const el = deck.el as HTMLVideoElement & {
+      preservesPitch?: boolean;
+      mozPreservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+    };
+    // Always preserve original musical tone/key when Key Lock is enabled OR when Auto Beat Match is active
+    const keepTone = this.preserveTone || this.autoBeatMatch;
+    if ('preservesPitch' in el) el.preservesPitch = keepTone;
+    if ('mozPreservesPitch' in el) el.mozPreservesPitch = keepTone;
+    if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = keepTone;
+    const nextRate = this.computeEffectivePlaybackRate(this.isDeckVideo(deck));
+    if (Math.abs((el.playbackRate || 1) - nextRate) > 0.002) {
+      try {
+        el.playbackRate = nextRate;
+      } catch {
+        // Ignore transient rate clamping errors on unready media
+      }
+    }
+  }
+
+  private applyAllDecksPlaybackSettings(): void {
+    for (const deck of this.decks) {
+      if (deck.url) this.applyDeckPlaybackSettings(deck);
+    }
+  }
+
+  private sampleRealtimeBpm(deck: Deck): void {
+    if (!this.analyser || !deck.url || this.isDeckVideo(deck)) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastBpmSampleMs < 65) return;
+    this.lastBpmSampleMs = nowMs;
+
+    this.analyser.getByteFrequencyData(this.bpmFreqBuf);
+    // Measure sub-bass / kick energy (lowest ~12 bins)
+    let bassSum = 0;
+    for (let i = 0; i < 12; i++) bassSum += this.bpmFreqBuf[i];
+    const bassEnergy = bassSum / 12;
+
+    this.bpmEnergyHistory.push(bassEnergy);
+    if (this.bpmEnergyHistory.length > 24) this.bpmEnergyHistory.shift();
+    if (this.bpmEnergyHistory.length < 8) return;
+
+    let avg = 0;
+    for (let i = 0; i < this.bpmEnergyHistory.length; i++) avg += this.bpmEnergyHistory[i];
+    avg /= this.bpmEnergyHistory.length;
+
+    const lastOnset = this.bpmOnsetTimes[this.bpmOnsetTimes.length - 1] ?? 0;
+    // Detect kick/beat onset above adaptive threshold with 240ms refractory window
+    if (bassEnergy > Math.max(42, avg * 1.24) && nowMs - lastOnset > 240) {
+      this.bpmOnsetTimes.push(nowMs);
+      if (this.bpmOnsetTimes.length > 20) this.bpmOnsetTimes.shift();
+
+      if (this.bpmOnsetTimes.length >= 6) {
+        const currentRate = deck.el.playbackRate || 1;
+        const intervals: number[] = [];
+        for (let i = 1; i < this.bpmOnsetTimes.length; i++) {
+          const dt = (this.bpmOnsetTimes[i] - this.bpmOnsetTimes[i - 1]) * currentRate;
+          if (dt >= 250 && dt <= 1200) intervals.push(dt);
+        }
+        if (intervals.length >= 4) {
+          intervals.sort((a, b) => a - b);
+          const medianMs = intervals[Math.floor(intervals.length / 2)];
+          let estBpm = 60000 / medianMs;
+          while (estBpm < 72) estBpm *= 2;
+          while (estBpm > 175) estBpm /= 2;
+          const rounded = Math.round(estBpm);
+          if (this.detectedBpm === null || Math.abs(this.detectedBpm - rounded) >= 2) {
+            this.detectedBpm = rounded;
+            if (this.bpmCache.size >= 64) {
+              const firstKey = this.bpmCache.keys().next().value;
+              if (firstKey) this.bpmCache.delete(firstKey);
+            }
+            this.bpmCache.set(deck.url, rounded);
+            if (this.autoBeatMatch) {
+              this.applyDeckPlaybackSettings(deck);
+            }
+            this.emitState();
+          }
+        }
+      }
+    }
+  }
+
+  setPlaybackSpeed(speed: number): void {
+    const clamped = Math.max(0.5, Math.min(2.0, Number(speed.toFixed(2))));
+    this.playbackSpeed = clamped;
+    this.applyAllDecksPlaybackSettings();
+    this.emitState();
+  }
+
+  setToneShift(semitones: number): void {
+    const clamped = Math.max(-12, Math.min(12, Math.round(semitones * 2) / 2));
+    this.toneShift = clamped;
+    this.applyToneFilters();
+    this.applyAllDecksPlaybackSettings();
+    this.emitState();
+  }
+
+  setPreserveTone(preserve: boolean): void {
+    this.preserveTone = preserve;
+    this.applyAllDecksPlaybackSettings();
+    this.emitState();
+  }
+
+  setAutoBeatMatch(enabled: boolean): void {
+    this.autoBeatMatch = enabled;
+    if (enabled) {
+      // Automatically keep original tone when beat-matching songs of different BPMs
+      this.preserveTone = true;
+      if (this.detectedBpm && this.detectedBpm >= 60 && this.detectedBpm <= 200) {
+        this.targetBpm = this.detectedBpm;
+      }
+    }
+    this.applyAllDecksPlaybackSettings();
+    this.emitState();
+  }
+
+  setTargetBpm(bpm: number): void {
+    const clamped = Math.max(60, Math.min(200, Math.round(bpm)));
+    this.targetBpm = clamped;
+    this.applyAllDecksPlaybackSettings();
+    this.emitState();
+  }
+
+  resetMixdown(): void {
+    this.eqGains = EQ_FREQUENCIES.map(() => 0);
+    for (let i = 0; i < this.eqFilters.length; i++) {
+      if (this.ctx) {
+        this.eqFilters[i].gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
+      }
+    }
+    this.playbackSpeed = 1.0;
+    this.toneShift = 0;
+    this.preserveTone = true;
+    this.autoBeatMatch = false;
+    this.targetBpm = 120;
+    this.crossfadeEnabled = true;
+    this.crossfadeSeconds = 6;
+    this.volume = 0.8;
+    this.muted = false;
+    this.applyMasterGain(0.02);
+    this.applyToneFilters();
+    this.applyAllDecksPlaybackSettings();
+    this.emitState();
+  }
+
   getSnapshot(): AudioStateSnapshot {
     const deck = this.decks[this.activeIdx];
     const hasVideoFrames = deck.el.videoWidth > 0 && deck.el.videoHeight > 0;
     const bgVideoActive = Boolean(this.bgVideoUrl);
+    const isVid = Boolean(deck.url) && (hasVideoFrames || deck.expectVideo);
     return {
       playing: Boolean(deck.url) && !deck.el.paused,
       loading: this.loading,
@@ -847,11 +1119,19 @@ export class WebAudioEngine implements IAudioEngine {
       isCrossfading: this.isCrossfading,
       activeDeck: deck.id,
       eqGains: [...this.eqGains],
-      hasVideo: Boolean(deck.url) && (hasVideoFrames || deck.expectVideo),
+      playbackSpeed: this.playbackSpeed,
+      effectivePlaybackRate: this.computeEffectivePlaybackRate(isVid),
+      toneShift: this.toneShift,
+      preserveTone: this.preserveTone,
+      autoBeatMatch: this.autoBeatMatch,
+      targetBpm: this.targetBpm,
+      detectedBpm: this.detectedBpm,
+      hasVideo: isVid,
       videoMuted: bgVideoActive ? this.bgVideoMuted : this.deckVideoMuted,
       bgVideoActive,
       bgVideoPlaying: bgVideoActive && !this.bgVideoEl.paused && !this.bgVideoEl.ended,
       bgVideoMuted: this.bgVideoMuted,
+      musicDucked: this.musicDucked,
     };
   }
 

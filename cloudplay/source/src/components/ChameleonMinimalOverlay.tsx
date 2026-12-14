@@ -77,6 +77,7 @@ interface ChameleonMinimalOverlayProps {
   onSetRepeatMode: (mode: RepeatMode) => void;
   onSetLoopCount: (count: number) => void;
   onPlayTrack: (track: Track, list?: Track[]) => void;
+  onGoToAlbum?: (track: Track) => void;
 
   // Playlists & Jams
   savedPlaylists: SavedPlaylist[];
@@ -190,6 +191,7 @@ export function ChameleonMinimalOverlay({
   onSetRepeatMode,
   onSetLoopCount,
   onPlayTrack,
+  onGoToAlbum,
   savedPlaylists,
   activeQueuePlaylistId,
   activeJam,
@@ -717,6 +719,13 @@ export function ChameleonMinimalOverlay({
                           key={`${activeJamPlaylist.id}-${track.id}-${idx}`}
                           type="button"
                           onClick={() => onPlayTrack(track, activeJamPlaylist.tracks)}
+                          onContextMenu={(e) => {
+                            if (!onGoToAlbum) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onGoToAlbum(track);
+                          }}
+                          title="Click to play · Right-click to go to album"
                           className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left transition-colors ${
                             isCurrent
                               ? 'bg-[#E08E45]/20 border border-[#E08E45]/55 text-[#F3F4F6]'
@@ -761,6 +770,13 @@ export function ChameleonMinimalOverlay({
                           key={`hist-${t.id}-${i}`}
                           type="button"
                           onClick={() => onPlayTrack(t)}
+                          onContextMenu={(e) => {
+                            if (!onGoToAlbum) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onGoToAlbum(t);
+                          }}
+                          title="Click to play · Right-click to go to album"
                           className="w-full px-2.5 py-1 rounded-md text-left hover:bg-white/[0.06] transition-colors opacity-75 hover:opacity-100"
                         >
                           <div className="text-[11px] text-[#D1D5DB] truncate">{t.title}</div>
@@ -771,7 +787,16 @@ export function ChameleonMinimalOverlay({
                   )}
 
                   {queueSnap.current ? (
-                    <div className="px-2.5 py-2 rounded-lg bg-[#E08E45]/18 border border-[#E08E45]/55">
+                    <div
+                      onContextMenu={(e) => {
+                        if (!onGoToAlbum || !queueSnap.current) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onGoToAlbum(queueSnap.current);
+                      }}
+                      title="Right-click to go to album"
+                      className="px-2.5 py-2 rounded-lg bg-[#E08E45]/18 border border-[#E08E45]/55 cursor-context-menu"
+                    >
                       <div className="text-[10px] font-mono uppercase text-[#E08E45]">
                         Now Playing
                       </div>
@@ -795,6 +820,13 @@ export function ChameleonMinimalOverlay({
                       key={`up-${t.id}-${idx}`}
                       type="button"
                       onClick={() => onPlayTrack(t)}
+                      onContextMenu={(e) => {
+                        if (!onGoToAlbum) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onGoToAlbum(t);
+                      }}
+                      title="Click to play · Right-click to go to album"
                       className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-white/[0.07] transition-colors"
                     >
                       <span className="w-4 font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
@@ -814,7 +846,16 @@ export function ChameleonMinimalOverlay({
             <div className="p-2.5 border-t border-white/[0.12] bg-[#080A0F]/92 space-y-2.5 shrink-0">
               {/* Scrub Timeline */}
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2 text-[11px]">
+                <div
+                  className="flex items-center justify-between gap-2 text-[11px]"
+                  onContextMenu={(e) => {
+                    if (!onGoToAlbum || !currentTrack) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onGoToAlbum(currentTrack);
+                  }}
+                  title={currentTrack ? 'Right-click to go to album' : undefined}
+                >
                   <span className="font-medium text-[#F3F4F6] truncate">
                     {currentTrack ? currentTrack.title : 'Nothing Playing'}
                   </span>

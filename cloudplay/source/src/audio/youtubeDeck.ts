@@ -124,8 +124,22 @@ export class YouTubeDeckController {
   private player: YTPlayerInstance | null = null;
   private playerReady = false;
   private pendingPlay:
-    | { kind: 'video'; videoId: string; startAt: number; fadeSec: number }
-    | { kind: 'playlist'; playlistId: string; startIndex: number; fadeSec: number }
+    | {
+        kind: 'video';
+        videoId: string;
+        startAt: number;
+        fadeSec: number;
+        backgroundVisualOnly?: boolean;
+        muted?: boolean;
+      }
+    | {
+        kind: 'playlist';
+        playlistId: string;
+        startIndex: number;
+        fadeSec: number;
+        backgroundVisualOnly?: boolean;
+        muted?: boolean;
+      }
     | null = null;
 
   private active = false;
@@ -163,17 +177,20 @@ export class YouTubeDeckController {
   private pollTimer: number | null = null;
   private listeners = new Set<() => void>();
   private onEndedCb: (() => void) | null = null;
+  private onBackgroundEndedCb: (() => void) | null = null;
   private onCrossfadeTriggerCb: (() => void) | null = null;
   private onCommercialFadeToNextCb: ((reason: string) => void) | null = null;
   private onNoticeCb: ((msg: string, tone: 'info' | 'warning' | 'error') => void) | null = null;
 
   setCallbacks(cbs: {
     onEnded: () => void;
+    onBackgroundEnded?: () => void;
     onCrossfadeTrigger: () => void;
     onCommercialFadeToNext: (reason: string) => void;
     onNotice: (msg: string, tone: 'info' | 'warning' | 'error') => void;
   }): void {
     this.onEndedCb = cbs.onEnded;
+    this.onBackgroundEndedCb = cbs.onBackgroundEnded ?? null;
     this.onCrossfadeTriggerCb = cbs.onCrossfadeTrigger;
     this.onCommercialFadeToNextCb = cbs.onCommercialFadeToNext;
     this.onNoticeCb = cbs.onNotice;
@@ -188,10 +205,13 @@ export class YouTubeDeckController {
         if (this.pendingPlay) {
           const p = this.pendingPlay;
           this.pendingPlay = null;
+          const bgOpts = p.backgroundVisualOnly
+            ? { backgroundVisualOnly: true, muted: p.muted ?? true }
+            : undefined;
           if (p.kind === 'playlist') {
-            this.startLoadedPlaylist(p.playlistId, p.startIndex, p.fadeSec);
+            this.startLoadedPlaylist(p.playlistId, p.startIndex, p.fadeSec, bgOpts);
           } else {
-            this.startLoadedVideo(p.videoId, p.startAt, p.fadeSec);
+            this.startLoadedVideo(p.videoId, p.startAt, p.fadeSec, bgOpts);
           }
         }
       });
@@ -402,15 +422,24 @@ export class YouTubeDeckController {
 
       const alreadyAdvanced = this.crossfadeTriggered;
       this.crossfadeTriggered = false;
-      if (!alreadyAdvanced && !this.backgroundVisualOnly) {
+      if (this.backgroundVisualOnly) {
+        this.onBackgroundEndedCb?.();
+      } else if (!alreadyAdvanced) {
         this.onEndedCb?.();
       }
     }
     this.notify();
   }
 
-  private startLoadedVideo(videoId: string, startAt: number, fadeInSec: number): void {
+  private startLoadedVideo(
+    videoId: string,
+    startAt: number,
+    fadeInSec: number,
+    bgOpts?: { backgroundVisualOnly?: boolean; muted?: boolean }
+  ): void {
     if (!this.player) return;
+    const isBg = Boolean(bgOpts?.backgroundVisualOnly);
+    const startMuted = isBg ? (bgOpts?.muted ?? true) : false;
     this.videoId = videoId;
     this.playlistId = null;
     this.playlistIndex = 0;
@@ -424,17 +453,18 @@ export class YouTubeDeckController {
     this.skipCrossfadeForCurrent = false;
     this.active = true;
     this.loading = true;
-    this.backgroundVisualOnly = false;
-    this.videoMuted = false;
+    this.backgroundVisualOnly = isBg;
+    this.videoMuted = startMuted;
 
     this.cancelFade();
-    const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
-    this.player.setVolume(fadeInSec > 0 ? 0 : targetVol);
-    if (this.muted) this.player.mute();
+    const effectivelyMuted = this.muted || this.videoMuted;
+    const targetVol = effectivelyMuted ? 0 : Math.round(this.masterVolume * 100);
+    this.player.setVolume(fadeInSec > 0 && !effectivelyMuted ? 0 : targetVol);
+    if (effectivelyMuted) this.player.mute();
     else this.player.unMute();
 
     this.player.loadVideoById({ videoId, startSeconds: startAt });
-    if (fadeInSec > 0 && targetVol > 0) {
+    if (fadeInSec > 0 && targetVol > 0 && !effectivelyMuted) {
       this.rampVolume(0, targetVol, fadeInSec * 1000);
     }
 
@@ -442,8 +472,15 @@ export class YouTubeDeckController {
     this.notify();
   }
 
-  private startLoadedPlaylist(playlistId: string, startIndex: number, fadeInSec: number): void {
+  private startLoadedPlaylist(
+    playlistId: string,
+    startIndex: number,
+    fadeInSec: number,
+    bgOpts?: { backgroundVisualOnly?: boolean; muted?: boolean }
+  ): void {
     if (!this.player) return;
+    const isBg = Boolean(bgOpts?.backgroundVisualOnly);
+    const startMuted = isBg ? (bgOpts?.muted ?? true) : false;
     this.playlistId = playlistId;
     this.playlistIndex = Math.max(0, startIndex);
     this.playlistLength = 0;
@@ -457,13 +494,14 @@ export class YouTubeDeckController {
     this.skipCrossfadeForCurrent = false;
     this.active = true;
     this.loading = true;
-    this.backgroundVisualOnly = false;
-    this.videoMuted = false;
+    this.backgroundVisualOnly = isBg;
+    this.videoMuted = startMuted;
 
     this.cancelFade();
-    const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
-    this.player.setVolume(fadeInSec > 0 ? 0 : targetVol);
-    if (this.muted) this.player.mute();
+    const effectivelyMuted = this.muted || this.videoMuted;
+    const targetVol = effectivelyMuted ? 0 : Math.round(this.masterVolume * 100);
+    this.player.setVolume(fadeInSec > 0 && !effectivelyMuted ? 0 : targetVol);
+    if (effectivelyMuted) this.player.mute();
     else this.player.unMute();
 
     this.player.loadPlaylist({ list: playlistId, listType: 'playlist', index: Math.max(0, startIndex) });
@@ -472,7 +510,7 @@ export class YouTubeDeckController {
     } catch {
       // Ignore if setLoop unsupported
     }
-    if (fadeInSec > 0 && targetVol > 0) {
+    if (fadeInSec > 0 && targetVol > 0 && !effectivelyMuted) {
       this.rampVolume(0, targetVol, fadeInSec * 1000);
     }
 
@@ -491,6 +529,8 @@ export class YouTubeDeckController {
     this.playlistIndex = 0;
     this.playlistLength = 0;
     this.currentVideoTitle = options.title ?? null;
+    this.backgroundVisualOnly = false;
+    this.videoMuted = false;
     this.loading = true;
     this.notify();
 
@@ -508,6 +548,42 @@ export class YouTubeDeckController {
     this.startLoadedVideo(videoId, options.startAt ?? 0, options.fadeInSec ?? 0);
   }
 
+  async playBackgroundVideo(
+    videoId: string,
+    options: { title?: string; startAt?: number; muted?: boolean } = {}
+  ): Promise<void> {
+    const startMuted = options.muted ?? true;
+    this.expectedTitle = options.title ?? null;
+    this.active = true;
+    this.videoId = videoId;
+    this.playlistId = null;
+    this.playlistIndex = 0;
+    this.playlistLength = 0;
+    this.currentVideoTitle = options.title ?? null;
+    this.backgroundVisualOnly = true;
+    this.videoMuted = startMuted;
+    this.loading = true;
+    this.notify();
+
+    if (!this.container) {
+      this.pendingPlay = {
+        kind: 'video',
+        videoId,
+        startAt: options.startAt ?? 0,
+        fadeSec: 0,
+        backgroundVisualOnly: true,
+        muted: startMuted,
+      };
+      return;
+    }
+
+    await this.ensurePlayer();
+    this.startLoadedVideo(videoId, options.startAt ?? 0, 0, {
+      backgroundVisualOnly: true,
+      muted: startMuted,
+    });
+  }
+
   async playPlaylist(
     playlistId: string,
     options: { title?: string; startIndex?: number; fadeInSec?: number } = {}
@@ -519,6 +595,8 @@ export class YouTubeDeckController {
     this.playlistLength = 0;
     this.videoId = null;
     this.currentVideoTitle = options.title ?? null;
+    this.backgroundVisualOnly = false;
+    this.videoMuted = false;
     this.loading = true;
     this.notify();
 
@@ -534,6 +612,42 @@ export class YouTubeDeckController {
 
     await this.ensurePlayer();
     this.startLoadedPlaylist(playlistId, options.startIndex ?? 0, options.fadeInSec ?? 0);
+  }
+
+  async playBackgroundPlaylist(
+    playlistId: string,
+    options: { title?: string; startIndex?: number; muted?: boolean } = {}
+  ): Promise<void> {
+    const startMuted = options.muted ?? true;
+    this.expectedTitle = options.title ?? null;
+    this.active = true;
+    this.playlistId = playlistId;
+    this.playlistIndex = Math.max(0, options.startIndex ?? 0);
+    this.playlistLength = 0;
+    this.videoId = null;
+    this.currentVideoTitle = options.title ?? null;
+    this.backgroundVisualOnly = true;
+    this.videoMuted = startMuted;
+    this.loading = true;
+    this.notify();
+
+    if (!this.container) {
+      this.pendingPlay = {
+        kind: 'playlist',
+        playlistId,
+        startIndex: Math.max(0, options.startIndex ?? 0),
+        fadeSec: 0,
+        backgroundVisualOnly: true,
+        muted: startMuted,
+      };
+      return;
+    }
+
+    await this.ensurePlayer();
+    this.startLoadedPlaylist(playlistId, options.startIndex ?? 0, 0, {
+      backgroundVisualOnly: true,
+      muted: startMuted,
+    });
   }
 
   pause(): void {
@@ -676,9 +790,10 @@ export class YouTubeDeckController {
     this.currentTime = 0;
     this.playing = true;
     this.loading = false;
-    const targetVol = this.muted ? 0 : Math.round(this.masterVolume * 100);
+    const effectivelyMuted = this.muted || this.videoMuted;
+    const targetVol = effectivelyMuted ? 0 : Math.round(this.masterVolume * 100);
     this.player.setVolume(targetVol);
-    if (this.muted) this.player.mute();
+    if (effectivelyMuted) this.player.mute();
     else this.player.unMute();
     this.player.seekTo(0, true);
     this.player.playVideo();

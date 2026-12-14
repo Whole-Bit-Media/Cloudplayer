@@ -1,4 +1,5 @@
 import { PlaylistVibeNote } from '../social/playlistAi';
+import { deduplicateTracks, getTrackDedupeKey, tracksMatch } from '../sources/match';
 import { NativeLikeSyncStatus, Track } from '../sources/types';
 
 /* -------------------------------------------------------------------------- */
@@ -50,26 +51,37 @@ export class PlaylistStore {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
+          let cleanedAny = false;
           this.playlists = parsed
             .filter((item): item is SavedPlaylist => Boolean(item && typeof item === 'object' && typeof (item as SavedPlaylist).id === 'string'))
             .filter(
               (p) => !(p.id === FAVORITES_ID && p.builtIn && p.tracks.length === 0)
             )
-            .map((p) => ({
-              ...p,
-              builtIn: false,
-              name: typeof p.name === 'string' && p.name.trim() ? p.name : 'Playlist',
-              visibility: p.visibility === 'public' ? 'public' : 'private',
-              tracks: Array.isArray(p.tracks) ? p.tracks : [],
-              vibeNote:
-                p.vibeNote && typeof p.vibeNote === 'object'
-                  ? {
-                      ...p.vibeNote,
-                      genreTags: Array.isArray(p.vibeNote.genreTags) ? p.vibeNote.genreTags : [],
-                    }
-                  : undefined,
-              updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
-            }));
+            .map((p) => {
+              const rawTracks = Array.isArray(p.tracks) ? p.tracks : [];
+              const dedupedTracks = deduplicateTracks(rawTracks);
+              if (dedupedTracks.length !== rawTracks.length) {
+                cleanedAny = true;
+              }
+              return {
+                ...p,
+                builtIn: false,
+                name: typeof p.name === 'string' && p.name.trim() ? p.name : 'Playlist',
+                visibility: p.visibility === 'public' ? 'public' : 'private',
+                tracks: dedupedTracks,
+                vibeNote:
+                  p.vibeNote && typeof p.vibeNote === 'object'
+                    ? {
+                        ...p.vibeNote,
+                        genreTags: Array.isArray(p.vibeNote.genreTags) ? p.vibeNote.genreTags : [],
+                      }
+                    : undefined,
+                updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+              };
+            });
+          if (cleanedAny) {
+            this.save();
+          }
         }
       }
     } catch {
@@ -109,7 +121,7 @@ export class PlaylistStore {
       id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: trimmed,
       visibility,
-      tracks: [...initialTracks],
+      tracks: deduplicateTracks(initialTracks),
       updatedAt: new Date().toISOString(),
     };
     this.playlists.push(pl);
@@ -157,7 +169,22 @@ export class PlaylistStore {
   addTrack(playlistId: string, track: Track): boolean {
     const pl = this.playlists.find((p) => p.id === playlistId);
     if (!pl) return false;
-    if (pl.tracks.some((t) => t.id === track.id)) return false;
+    const incomingKey = getTrackDedupeKey(track);
+    const alreadyExists = pl.tracks.some(
+      (t) =>
+        t.id === track.id ||
+        getTrackDedupeKey(t) === incomingKey ||
+        tracksMatch(t, track)
+    );
+    if (alreadyExists) {
+      // If the incoming copy is cleaner (e.g. unnumbered title vs numbered copy), upgrade the existing slot in place
+      const merged = deduplicateTracks([...pl.tracks, { ...track }]);
+      if (merged.length === pl.tracks.length) {
+        pl.tracks = merged;
+        this.save();
+      }
+      return false;
+    }
     pl.tracks.push({ ...track });
     pl.updatedAt = new Date().toISOString();
     this.save();
@@ -309,6 +336,10 @@ export interface PersistedSettings {
   playMode: 'playlist' | 'random' | 'sources';
   repeatMode?: 'off' | 'all' | 'one';
   loopCount?: number;
+  videoRepeatMode?: 'off' | 'all' | 'one';
+  videoLoopCount?: number;
+  videoEndAction?: 'stop' | 'next' | 'random';
+  uiSizeMode?: 'compact' | 'standard' | 'large';
 }
 
 export function loadSettings(): Partial<PersistedSettings> {

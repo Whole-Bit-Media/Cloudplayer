@@ -5,7 +5,7 @@ import {
   LooseBrandName,
   SocialUserSettings,
 } from '../social/types';
-import { STUDIO_THEMES } from '../themes/styleAtlasThemes';
+import { STUDIO_THEMES, THEME_CONCEPT_GROUPS } from '../themes/styleAtlasThemes';
 import { isRunningInTauri } from '../utils/tauriWindow';
 
 interface SettingsModalProps {
@@ -50,47 +50,93 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
         </div>
 
         <div className="p-6 space-y-6 max-h-[78vh] overflow-y-auto text-xs">
-          {/* AI Style Atlas Visual Theme Picker */}
-          <div className="space-y-2.5">
+          {/* Conceptual Motion-Graphic Theme Picker */}
+          <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[#F3F4F6] font-semibold">
                 <Palette className="w-3.5 h-3.5 text-[#E08E45]" />
-                <span>Visual Style Theme (AI Style Atlas Direction)</span>
+                <span>Motion-Graphic Visual Themes</span>
               </div>
-              <span className="text-[11px] text-[#6B7280]">8 curated studio aesthetics</span>
+              <span className="text-[11px] text-[#9CA3AF]">
+                4 conceptual groups · transforms palette, geometry &amp; motion
+              </span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {STUDIO_THEMES.map((theme) => {
-                const active = settings.themeId === theme.id;
+
+            <div className="space-y-4">
+              {THEME_CONCEPT_GROUPS.map((group) => {
+                const groupThemes = STUDIO_THEMES.filter((t) => t.conceptGroup === group.id);
                 return (
-                  <button
-                    key={theme.id}
-                    type="button"
-                    onClick={() => onChange({ themeId: theme.id })}
-                    className={`text-left p-3 rounded-xl border transition-colors flex items-start justify-between gap-3 ${
-                      active
-                        ? 'bg-[#191D26] border-[#E08E45] text-[#F3F4F6]'
-                        : 'bg-[#0C0E13] border-white/[0.07] text-[#D1D5DB] hover:border-white/20'
-                    }`}
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="font-medium text-[#F3F4F6] truncate">{theme.name}</div>
-                      <div className="text-[10px] text-[#6B7280]">{theme.atlasFamily}</div>
-                      <div className="text-[11px] text-[#9CA3AF] leading-snug line-clamp-2 pt-0.5">
-                        {theme.tagline}
+                  <div key={group.id} className="space-y-2">
+                    <div className="flex items-baseline justify-between gap-2 border-b border-white/[0.08] pb-1">
+                      <div>
+                        <span className="text-[11px] font-display font-semibold uppercase tracking-wider text-[#F3F4F6]">
+                          {group.title}
+                        </span>
+                        <span className="ml-2 text-[10px] text-[#9CA3AF]">
+                          {group.motionFeel}
+                        </span>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                      {theme.swatches.map((hex, idx) => (
-                        <span
-                          key={idx}
-                          className="w-3.5 h-3.5 rounded-full border border-white/20"
-                          style={{ backgroundColor: hex }}
-                          aria-hidden="true"
-                        />
-                      ))}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {groupThemes.map((theme) => {
+                        const active = settings.themeId === theme.id;
+                        return (
+                          <button
+                            key={theme.id}
+                            type="button"
+                            onClick={() => onChange({ themeId: theme.id })}
+                            className={`text-left p-3 rounded-xl border transition-all flex flex-col gap-2 ${
+                              active
+                                ? 'bg-[#191D26] border-[#E08E45] text-[#F3F4F6] shadow-md'
+                                : 'bg-[#0C0E13] border-white/[0.08] text-[#D1D5DB] hover:border-white/25'
+                            }`}
+                          >
+                            {/* Visual Palette Strip Preview */}
+                            <div
+                              className="w-full h-7 rounded-md border border-white/15 overflow-hidden flex items-center justify-between px-2"
+                              style={{
+                                backgroundColor: theme.canvasBg,
+                                backgroundImage: theme.patternCss,
+                                backgroundSize: theme.patternSize,
+                              }}
+                            >
+                              <span
+                                className="text-[9px] font-mono uppercase tracking-wider font-semibold"
+                                style={{ color: theme.accent }}
+                              >
+                                {theme.motionTag}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                {theme.swatches.map((hex, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="w-3 h-3 rounded-full border border-white/25"
+                                    style={{ backgroundColor: hex }}
+                                    aria-hidden="true"
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-medium text-[#F3F4F6] truncate">
+                                  {theme.name}
+                                </span>
+                                {active && (
+                                  <span className="text-[10px] font-semibold text-[#E08E45] shrink-0">
+                                    Active
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-[#9CA3AF] leading-snug line-clamp-2">
+                                {theme.tagline}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>

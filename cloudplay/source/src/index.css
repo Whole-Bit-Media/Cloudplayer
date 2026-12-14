@@ -11,11 +11,15 @@
     --theme-rail: #101216;
     --theme-rail-rgb: 16, 18, 22;
     --theme-surface: #15181F;
+    --theme-surface-2: #1C2029;
     --theme-accent: #E08E45;
     --theme-accent-hover: #EB9F59;
     --theme-accent-rgb: 224, 142, 69;
+    --theme-accent-on: #0B0C0E;
     --theme-border: rgba(255, 255, 255, 0.08);
     --theme-pattern: none;
+    --theme-pattern-size: 28px 28px;
+    --theme-radius-card: 12px;
     --chameleon-alpha: 0.72;
   }
 
@@ -30,7 +34,7 @@
     font-family: var(--font-body);
     background-color: var(--theme-canvas);
     color: #F3F4F6;
-    transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1);
+    transition: background-color 260ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   /* True transparent Chameleon Desktop Window mode (works natively in Tauri WebView2 with transparent: true) */
@@ -49,24 +53,201 @@
   }
 }
 
+/* ============================================================================
+   Motion-Graphic Theme Keyframes (subtle ambient kinetic backdrops)
+   ============================================================================ */
+@keyframes fazer-fluid-drift {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes fazer-grid-pan {
+  0% { background-position: 0 0; }
+  100% { background-position: 56px 56px; }
+}
+
+@keyframes fazer-starfield-pan {
+  0% { background-position: 0 0, 50% 0%; }
+  100% { background-position: 68px 34px, 50% 0%; }
+}
+
+@keyframes fazer-eq-bar {
+  0%, 100% { transform: scaleY(0.28); }
+  50% { transform: scaleY(1); }
+}
+
+.fazer-eq-bar {
+  transform-origin: bottom center;
+  animation: fazer-eq-bar 680ms ease-in-out infinite;
+}
+
+.fazer-eq-bar-delay-1 {
+  animation-delay: 140ms;
+  animation-duration: 540ms;
+}
+
+.fazer-eq-bar-delay-2 {
+  animation-delay: 280ms;
+  animation-duration: 760ms;
+}
+
+.fazer-eq-bar-delay-3 {
+  animation-delay: 80ms;
+  animation-duration: 610ms;
+}
+
 /* Studio Theme Canvas & Chameleon Frosted Glass Shell */
 .fazer-app-shell {
   background-color: var(--theme-canvas);
   background-image: var(--theme-pattern);
-  background-size: 28px 28px;
+  background-size: var(--theme-pattern-size);
+  transition: background-color 280ms ease, border-color 280ms ease;
 }
 
 .fazer-rail {
   background-color: var(--theme-rail);
   border-color: var(--theme-border);
+  transition: background-color 280ms ease, border-color 280ms ease;
 }
 
 .fazer-stage {
   background-color: var(--theme-canvas);
   background-image: var(--theme-pattern);
-  background-size: 28px 28px;
+  background-size: var(--theme-pattern-size);
+  transition: background-color 280ms ease;
 }
 
+/* Conceptual Motion-Graphic Group Animations & Structural Shifts */
+html[data-theme-group="bioluminescent-fluid"] .fazer-app-shell,
+html[data-theme-group="bioluminescent-fluid"] .fazer-stage {
+  animation: fazer-fluid-drift 18s ease-in-out infinite;
+}
+
+html[data-theme-group="kinetic-broadcast"][data-theme="thermal-dusk"] .fazer-app-shell,
+html[data-theme-group="kinetic-broadcast"][data-theme="thermal-dusk"] .fazer-stage {
+  animation: fazer-fluid-drift 14s ease-in-out infinite;
+}
+
+html[data-theme-group="architectural-drafting"][data-theme="blueprint"] .fazer-stage {
+  animation: fazer-grid-pan 28s linear infinite;
+}
+
+html[data-theme-group="celestial-observatory"][data-theme="cosmic-chart"] .fazer-stage {
+  animation: fazer-starfield-pan 32s linear infinite;
+}
+
+/* Architectural Drafting & Film Noir sharpen card geometry dramatically */
+html[data-theme="blueprint"] .rounded-xl,
+html[data-theme="blueprint"] .rounded-2xl,
+html[data-theme="film-noir"] .rounded-xl,
+html[data-theme="film-noir"] .rounded-2xl {
+  border-radius: var(--theme-radius-card) !important;
+}
+
+html[data-theme="holographic-graphite"] .rounded-xl,
+html[data-theme="bioluminescent"] .rounded-xl {
+  border-radius: var(--theme-radius-card);
+}
+
+/* ============================================================================
+   Global Dramatic Theme Transformation Overrides
+   Ensures switching away from Studio Obsidian immediately re-skins every
+   surface, panel, border, badge, and accent control across the entire UI.
+   ============================================================================ */
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#0B0C0E\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#0C0E13\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#0D0F14\] {
+  background-color: var(--theme-canvas) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#101216\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#111318\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#12151C\] {
+  background-color: var(--theme-rail) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#14171F\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#15181F\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#161922\] {
+  background-color: var(--theme-surface) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#171A21\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#191D26\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#1C2029\] {
+  background-color: var(--theme-surface-2) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .text-\[\#E08E45\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .hover\:text-\[\#E08E45\]:hover {
+  color: var(--theme-accent) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#E08E45\] {
+  background-color: var(--theme-accent) !important;
+  color: var(--theme-accent-on) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .hover\:bg-\[\#EB9F59\]:hover {
+  background-color: var(--theme-accent-hover) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#E08E45\]\/10 {
+  background-color: rgba(var(--theme-accent-rgb), 0.14) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#E08E45\]\/15 {
+  background-color: rgba(var(--theme-accent-rgb), 0.19) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .bg-\[\#E08E45\]\/20 {
+  background-color: rgba(var(--theme-accent-rgb), 0.25) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-\[\#E08E45\] {
+  border-color: var(--theme-accent) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-\[\#E08E45\]\/30,
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-\[\#E08E45\]\/40,
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-\[\#E08E45\]\/50,
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-\[\#E08E45\]\/60 {
+  border-color: rgba(var(--theme-accent-rgb), 0.5) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-white\/\[0\.07\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-white\/\[0\.08\],
+html[data-theme]:not([data-theme="studio-obsidian"]) .border-white\/10 {
+  border-color: var(--theme-border) !important;
+}
+
+html[data-theme]:not([data-theme="studio-obsidian"]) .accent-\[\#E08E45\] {
+  accent-color: var(--theme-accent) !important;
+}
+
+/* Unmistakable Currently Playing Track Highlight (Library, Queue, Bottom Deck) */
+.fazer-playing-row {
+  background: linear-gradient(
+    90deg,
+    rgba(var(--theme-accent-rgb), 0.24) 0%,
+    rgba(var(--theme-accent-rgb), 0.08) 65%,
+    rgba(var(--theme-accent-rgb), 0.02) 100%
+  ) !important;
+  box-shadow: inset 0 0 0 1px rgba(var(--theme-accent-rgb), 0.45);
+}
+
+.fazer-now-playing-deck {
+  background: linear-gradient(
+    90deg,
+    rgba(var(--theme-accent-rgb), 0.18) 0%,
+    rgba(var(--theme-accent-rgb), 0.05) 75%,
+    transparent 100%
+  );
+  border: 1px solid rgba(var(--theme-accent-rgb), 0.36);
+}
+
+/* Chameleon Frosted Glass Shell */
 html.chameleon-active .fazer-app-shell {
   background-color: rgba(var(--theme-canvas-rgb), var(--chameleon-alpha)) !important;
   backdrop-filter: blur(14px) saturate(1.15);
@@ -109,7 +290,6 @@ html.chameleon-active .fazer-playmode-track {
     0 18px 46px rgba(0, 0, 0, 0.58),
     0 0 0 1px rgba(var(--theme-accent-rgb), 0.45);
 }
-
 
 /* Custom sleek audio range sliders (synced to active Style Atlas accent) */
 input[type='range'].studio-slider {
@@ -203,12 +383,12 @@ input[type='range'].eq-fader:hover::-webkit-slider-thumb {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.26);
 }
 
 /* Mobile safe-area utilities (iPhone notch/Dynamic Island + home bar, Android gesture bar) */
@@ -245,3 +425,10 @@ input[type='range'].eq-fader:hover::-webkit-slider-thumb {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .fazer-app-shell,
+  .fazer-stage,
+  .fazer-eq-bar {
+    animation: none !important;
+  }
+}

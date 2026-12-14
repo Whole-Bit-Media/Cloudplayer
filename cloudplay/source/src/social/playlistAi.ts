@@ -21,12 +21,31 @@ export interface DraggedTrackPayload {
 }
 
 let activeDraggedTrack: { track: Track; source: DraggedTrackPayload['source'] } | null = null;
+const dragListeners = new Set<
+  (active: { track: Track; source: DraggedTrackPayload['source'] } | null) => void
+>();
+
+function emitDragChange(): void {
+  for (const listener of dragListeners) {
+    listener(activeDraggedTrack);
+  }
+}
+
+export function subscribeDraggedTrack(
+  listener: (active: { track: Track; source: DraggedTrackPayload['source'] } | null) => void
+): () => void {
+  dragListeners.add(listener);
+  return () => {
+    dragListeners.delete(listener);
+  };
+}
 
 export function setActiveDraggedTrack(
   track: Track,
   source: DraggedTrackPayload['source']
 ): void {
   activeDraggedTrack = { track, source };
+  emitDragChange();
 }
 
 export function getActiveDraggedTrack(): {
@@ -37,7 +56,9 @@ export function getActiveDraggedTrack(): {
 }
 
 export function clearActiveDraggedTrack(): void {
+  if (!activeDraggedTrack) return;
   activeDraggedTrack = null;
+  emitDragChange();
 }
 
 export function isTrackDragEvent(dt: DataTransfer | null | undefined): boolean {

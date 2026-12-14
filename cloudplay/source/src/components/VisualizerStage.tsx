@@ -7,7 +7,6 @@ import {
   MoreHorizontal,
   Play,
   Plus,
-  RotateCcw,
   RotateCw,
   Sliders,
   Sparkles,
@@ -18,8 +17,6 @@ import {
 } from 'lucide-react';
 import {
   AudioStateSnapshot,
-  EQ_FREQUENCIES,
-  EQ_PRESETS,
   EqPresetName,
   IAudioEngine,
 } from '../audio/types';
@@ -58,11 +55,12 @@ interface VisualizerStageProps {
   peekingProfile?: PublicProfileDoc | null;
   onSelectVisualizer: (id: string) => void;
   onSelectQuality: (q: VisualizerQuality) => void;
-  onEqBandChange: (index: number, db: number) => void;
-  onPresetSelect: (preset: EqPresetName) => void;
-  onVolumeChange: (val: number) => void;
-  onCrossfadeToggle: (enabled: boolean) => void;
-  onCrossfadeSecondsChange: (sec: number) => void;
+  onEqBandChange?: (index: number, db: number) => void;
+  onPresetSelect?: (preset: EqPresetName) => void;
+  onVolumeChange?: (val: number) => void;
+  onCrossfadeToggle?: (enabled: boolean) => void;
+  onCrossfadeSecondsChange?: (sec: number) => void;
+  onOpenExtendedMix?: () => void;
   onPlayTrack: (track: Track) => void;
   onOpenAddToMenu: (track: Track, rect: DOMRect) => void;
   onUpdateFurniture?: (items: RoomFurnitureItem[]) => void;
@@ -71,7 +69,7 @@ interface VisualizerStageProps {
   onPlayVisitorSong?: (profile: PublicProfileDoc) => void;
 }
 
-type DockMode = 'visuals' | 'eq' | 'split' | 'room';
+type DockMode = 'visuals' | 'room';
 
 const FURNITURE_CATALOG: Array<{ kind: FurnitureKind; label: string; defaultColor: string }> = [
   { kind: 'sofa', label: 'Sofa', defaultColor: '#3B3F4C' },
@@ -101,10 +99,6 @@ const PALETTES: Array<{ id: VisualizerPaletteId; label: string; swatch: string }
   { id: 'obsidian', label: 'Obsidian Gold', swatch: '#E08E45' },
 ];
 
-function formatFreq(hz: number): string {
-  return hz >= 1000 ? `${hz / 1000}k` : `${hz}`;
-}
-
 export function VisualizerStage({
   audio,
   snapshot,
@@ -119,11 +113,7 @@ export function VisualizerStage({
   peekingProfile = null,
   onSelectVisualizer,
   onSelectQuality,
-  onEqBandChange,
-  onPresetSelect,
-  onVolumeChange,
-  onCrossfadeToggle,
-  onCrossfadeSecondsChange,
+  onOpenExtendedMix,
   onPlayTrack,
   onOpenAddToMenu,
   onUpdateFurniture,
@@ -136,7 +126,7 @@ export function VisualizerStage({
   const [dockOpen, setDockOpen] = useState(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 768
   );
-  const [dockMode, setDockMode] = useState<DockMode>('split');
+  const [dockMode, setDockMode] = useState<DockMode>('visuals');
   const [showChatHud, setShowChatHud] = useState(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 768
   );
@@ -148,7 +138,7 @@ export function VisualizerStage({
 
   useEffect(() => {
     if (!isProxyRoom && dockMode === 'room') {
-      setDockMode('split');
+      setDockMode('visuals');
     }
   }, [isProxyRoom, dockMode]);
 
@@ -573,7 +563,7 @@ export function VisualizerStage({
         )}
       </div>
 
-      {/* Unified Collapsible Bottom Studio Dock (Visualizer Lab + 10-Band EQ + 3D Room in the same space) */}
+      {/* Unified Collapsible Bottom Studio Dock (Visualizer Lab + 3D Room; Mixdown lives in Extended Mix float window) */}
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-[min(1080px,calc(100%-28px))] flex flex-col items-center">
         {/* Dock Handle & Quick Mode Switcher */}
         <div className="mb-1.5 flex items-center gap-1.5 flex-wrap justify-center">
@@ -583,17 +573,15 @@ export function VisualizerStage({
             className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#131519] border border-white/10 text-xs text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors whitespace-nowrap"
           >
             {dockOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
-            <span>{dockOpen ? 'Hide Studio Dock' : 'Show Visualizer & EQ'}</span>
+            <span>{dockOpen ? 'Hide Visuals Dock' : 'Show Visuals Lab'}</span>
           </button>
 
-          {dockOpen && (
+          {dockOpen && isProxyRoom && (
             <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-[#131519] border border-white/10">
               {(
                 [
-                  ['split', 'Split: Visuals + EQ'],
                   ['visuals', 'Visuals Lab'],
-                  ['eq', '10-Band EQ & Mixer'],
-                  ...(isProxyRoom ? ([['room', 'Room & Avatar']] as Array<[DockMode, string]>) : []),
+                  ['room', 'Room & Avatar'],
                 ] as Array<[DockMode, string]>
               ).map(([m, label]) => (
                 <button
@@ -612,6 +600,18 @@ export function VisualizerStage({
             </div>
           )}
 
+          {onOpenExtendedMix && (
+            <button
+              type="button"
+              onClick={onOpenExtendedMix}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#131519] border border-white/12 text-[11px] font-medium text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors whitespace-nowrap"
+              title="Open floating Extended Mixdown (EQ, Speed, Tone, Auto Beat Match)"
+            >
+              <Sliders className="w-3 h-3 text-[#E08E45]" />
+              <span>Extended Mix</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleShockwave}
@@ -626,7 +626,7 @@ export function VisualizerStage({
         {dockOpen && (
           <div className="w-full max-h-[54vh] overflow-y-auto rounded-xl bg-[#111318]/96 border border-white/10 px-3 sm:px-4 py-3 shadow-2xl space-y-3">
             {/* Row 1: Visualizer Mode Switcher + Quality */}
-            {(dockMode === 'visuals' || dockMode === 'split' || dockMode === 'room') && (
+            {(dockMode === 'visuals' || dockMode === 'room') && (
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.07]">
                 <div className="flex flex-wrap items-center gap-1 bg-[#0B0C0E] p-1 rounded-lg border border-white/[0.06]">
                   {VISUALIZER_PLUGINS.map((viz) => (
@@ -682,25 +682,17 @@ export function VisualizerStage({
               </div>
             )}
 
-            {/* Creative Schema Controls + Live 10-Band EQ Console in the Same Space */}
-            <div
-              className={`grid gap-4 ${
-                dockMode === 'split' ? 'grid-cols-1 lg:grid-cols-12' : 'grid-cols-1'
-              }`}
-            >
-              {/* Left / Visuals Creative Schema */}
-              {(dockMode === 'visuals' || dockMode === 'split') && (
-                <div
-                  className={`${
-                    dockMode === 'split' ? 'lg:col-span-5 lg:border-r lg:border-white/[0.07] lg:pr-4' : ''
-                  } space-y-2.5`}
-                >
-                  <div className="flex items-center justify-between">
+            {/* Creative Schema Controls & Room Builder (Mixdown moved to Extended Mix float window) */}
+            <div className="grid grid-cols-1 gap-4">
+              {/* Visuals Creative Schema */}
+              {dockMode === 'visuals' && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-display font-semibold text-[#D1D5DB]">
                       <Sparkles className="w-3.5 h-3.5 text-[#E08E45]" />
                       <span>Creative Schema</span>
                     </span>
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
                       {PALETTES.map((pal) => (
                         <button
                           key={pal.id}
@@ -795,128 +787,6 @@ export function VisualizerStage({
                       />
                     </label>
                   </div>
-                </div>
-              )}
-
-              {/* Right / Live 10-Band Parametric EQ Coupled to Visualizer */}
-              {(dockMode === 'eq' || dockMode === 'split') && (
-                <div className={`${dockMode === 'split' ? 'lg:col-span-7' : ''} space-y-2.5`}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-display font-semibold text-[#D1D5DB]">
-                      <Sliders className="w-3.5 h-3.5 text-[#E08E45]" />
-                      <span>Live 10-Band EQ</span>
-                    </span>
-
-                    <div className="flex flex-wrap items-center gap-1">
-                      {(Object.keys(EQ_PRESETS) as EqPresetName[]).map((key) => {
-                        const preset = EQ_PRESETS[key];
-                        const isMatch = preset.gains.every(
-                          (g, idx) => Math.abs((snapshot.eqGains[idx] ?? 0) - g) < 0.25
-                        );
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            onClick={() => onPresetSelect(key)}
-                            className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
-                              isMatch
-                                ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                                : 'bg-[#171A21] text-[#9CA3AF] hover:text-[#F3F4F6]'
-                            }`}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() => onPresetSelect('flat')}
-                        className="p-1 rounded text-[#9CA3AF] hover:text-white hover:bg-white/10 transition-colors"
-                        title="Reset EQ Flat"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Compact Live 10-Band Fader Bank */}
-                  <div className="overflow-x-auto no-scrollbar bg-[#0B0C0E] rounded-lg border border-white/[0.06] px-2.5 py-2">
-                  <div className="grid grid-cols-10 gap-1.5 items-center min-w-[300px]">
-                    {EQ_FREQUENCIES.map((freq, idx) => {
-                      const gain = snapshot.eqGains[idx] ?? 0;
-                      return (
-                        <div key={freq} className="flex flex-col items-center gap-1">
-                          <span
-                            className={`text-[10px] font-mono tabular-nums ${
-                              Math.abs(gain) > 0.1 ? 'text-[#E08E45]' : 'text-[#6B7280]'
-                            }`}
-                          >
-                            {gain > 0 ? `+${gain.toFixed(0)}` : gain.toFixed(0)}
-                          </span>
-                          <input
-                            type="range"
-                            min={-12}
-                            max={12}
-                            step={0.5}
-                            value={gain}
-                            aria-label={`${formatFreq(freq)} Hz EQ band`}
-                            onChange={(e) => onEqBandChange(idx, parseFloat(e.target.value))}
-                            className="eq-fader !h-20"
-                          />
-                          <span className="text-[10px] font-mono text-[#9CA3AF] tabular-nums">
-                            {formatFreq(freq)}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  </div>
-
-                  {/* Mixer Controls when in full EQ view */}
-                  {dockMode === 'eq' && (
-                    <div className="flex flex-wrap items-center justify-between gap-4 pt-1 text-xs">
-                      <label className="flex items-center gap-2.5 flex-1 min-w-[200px]">
-                        <span className="text-[#9CA3AF] whitespace-nowrap">Master Output</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          value={Math.round(snapshot.volume * 100)}
-                          onChange={(e) => onVolumeChange(Number(e.target.value) / 100)}
-                          className="studio-slider flex-1"
-                        />
-                        <span className="font-mono tabular-nums text-[#E08E45] w-9 text-right">
-                          {Math.round(snapshot.volume * 100)}%
-                        </span>
-                      </label>
-
-                      <div className="flex items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => onCrossfadeToggle(!snapshot.crossfadeEnabled)}
-                          className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
-                            snapshot.crossfadeEnabled
-                              ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                              : 'bg-[#1B1F27] text-[#9CA3AF]'
-                          }`}
-                        >
-                          Crossfade: {snapshot.crossfadeEnabled ? 'On' : 'Off'}
-                        </button>
-                        <input
-                          type="range"
-                          min={1}
-                          max={15}
-                          value={snapshot.crossfadeSeconds}
-                          onChange={(e) => onCrossfadeSecondsChange(Number(e.target.value))}
-                          className="studio-slider w-24"
-                          aria-label="Crossfade seconds"
-                        />
-                        <span className="font-mono tabular-nums text-[#9CA3AF]">
-                          {snapshot.crossfadeSeconds}s
-                        </span>
-                      </div>
-                    </div>
-                  )}
                 </div>
               )}
               {/* Room & Avatar Customizer Mode (when Proxy Room 3D scene is active) */}

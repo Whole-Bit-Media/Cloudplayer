@@ -31,17 +31,26 @@ export interface AudioStateSnapshot {
   isCrossfading: boolean;
   activeDeck: 'A' | 'B';
   eqGains: number[];
+  playbackSpeed: number;
+  effectivePlaybackRate: number;
+  toneShift: number;
+  preserveTone: boolean;
+  autoBeatMatch: boolean;
+  targetBpm: number;
+  detectedBpm: number | null;
   hasVideo: boolean;
   videoMuted: boolean;
   bgVideoActive: boolean;
   bgVideoPlaying: boolean;
   bgVideoMuted: boolean;
+  musicDucked: boolean;
 }
 
 export type AudioEngineEventMap = {
   state: AudioStateSnapshot;
   timeupdate: { currentTime: number; duration: number };
   ended: void;
+  bgVideoEnded: void;
   crossfadeTrigger: void;
   error: { message: string; recoverable: boolean };
 };
@@ -81,6 +90,11 @@ export interface IAudioEngine {
   hasLoadedMedia(): boolean;
   stop(): void;
   stopBackgroundVideo(): void;
+  playBackgroundVideo(
+    url: string,
+    options?: { revokeOnCleanup?: boolean; muted?: boolean }
+  ): Promise<void>;
+  restartBackgroundVideo(): Promise<void>;
   setVideoMuted(muted: boolean): void;
   toggleVideoMute(): void;
   toggleBackgroundVideoPlayPause(): Promise<void>;
@@ -88,11 +102,18 @@ export interface IAudioEngine {
   seek(seconds: number): void;
   setVolume(value: number): void;
   setMuted(muted: boolean): void;
+  setMusicDucked(ducked: boolean): void;
   setCrossfadeEnabled(enabled: boolean): void;
   setCrossfadeSeconds(seconds: number): void;
   setSuppressCrossfade(suppress: boolean): void;
   setEqBand(index: number, gainDb: number): void;
   setEqGains(gains: number[]): void;
+  setPlaybackSpeed(speed: number): void;
+  setToneShift(semitones: number): void;
+  setPreserveTone(preserve: boolean): void;
+  setAutoBeatMatch(enabled: boolean): void;
+  setTargetBpm(bpm: number): void;
+  resetMixdown(): void;
   getSnapshot(): AudioStateSnapshot;
   getAnalysis(freqOut: Uint8Array<ArrayBuffer>, waveOut: Uint8Array<ArrayBuffer>): {
     rms: number;

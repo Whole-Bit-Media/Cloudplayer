@@ -1,11 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  ArrowRight,
   Check,
   Copy,
   ExternalLink,
+  Headphones,
   LogIn,
   LogOut,
+  Music2,
   ShieldAlert,
+  Sparkles,
   UserCheck,
   Users,
   X,
@@ -18,6 +22,12 @@ import {
   isTauriDesktopHost,
 } from '../social/firebase';
 import { StoredAccountProfile } from '../social/accountVault';
+import {
+  MusicalTasteProfile,
+  TASTE_DISCOVERY_OPTIONS,
+  TASTE_GENRE_OPTIONS,
+  TASTE_MOOD_OPTIONS,
+} from '../social/tasteProfile';
 import { openExternalUrl } from '../utils/tauriWindow';
 
 interface AuthModalProps {
@@ -28,6 +38,8 @@ interface AuthModalProps {
   authError: FirebaseAuthDiagnostic | null;
   savedAccounts: StoredAccountProfile[];
   activeAccount: StoredAccountProfile | null;
+  tasteProfile: MusicalTasteProfile;
+  onSaveTasteProfile: (profile: MusicalTasteProfile, startListeningNow: boolean) => void;
   onSignInGoogle: (loginHint?: string) => Promise<void>;
   onSignInRedirect: (loginHint?: string) => Promise<void>;
   onSignInEmail: (email: string, password: string) => Promise<void>;
@@ -47,6 +59,8 @@ export function AuthModal({
   authError,
   savedAccounts,
   activeAccount,
+  tasteProfile,
+  onSaveTasteProfile,
   onSignInGoogle,
   onSignInRedirect,
   onSignInEmail,
@@ -57,6 +71,10 @@ export function AuthModal({
   onRemoveAccount,
   onClearAuthError,
 }: AuthModalProps) {
+  const [step, setStep] = useState<'taste' | 'account'>(() =>
+    tasteProfile.completed ? 'account' : 'taste'
+  );
+  const [draftTaste, setDraftTaste] = useState<MusicalTasteProfile>(tasteProfile);
   const [localHandle, setLocalHandle] = useState('');
   const [emailMode, setEmailMode] = useState<'signin' | 'signup'>('signin');
   const [emailInput, setEmailInput] = useState('');
@@ -65,7 +83,37 @@ export function AuthModal({
   const [busy, setBusy] = useState(false);
   const [copiedHost, setCopiedHost] = useState(false);
 
+  useEffect(() => {
+    if (open) {
+      setDraftTaste(tasteProfile);
+      setStep(tasteProfile.completed ? 'account' : 'taste');
+    }
+  }, [open, tasteProfile]);
+
   if (!open) return null;
+
+  const toggleTasteGenre = (genre: string) => {
+    setDraftTaste((prev) => {
+      const exists = prev.genres.includes(genre);
+      const nextGenres = exists
+        ? prev.genres.filter((g) => g !== genre)
+        : [...prev.genres, genre];
+      return { ...prev, genres: nextGenres.length > 0 ? nextGenres : [genre] };
+    });
+  };
+
+  const handleFinishTasteStep = (continueToAccount: boolean) => {
+    const finalized: MusicalTasteProfile = {
+      ...draftTaste,
+      completed: true,
+    };
+    onSaveTasteProfile(finalized, true);
+    if (continueToAccount) {
+      setStep('account');
+    } else {
+      onClose();
+    }
+  };
 
   const isTauri = isTauriDesktopHost();
   const inIframe = isEmbeddedIframe();
@@ -135,31 +183,178 @@ export function AuthModal({
         {/* Header */}
         <div className="px-5 py-4 border-b border-white/[0.08] bg-[#14171E] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Users className="w-4 h-4 text-[#E08E45]" />
+            {step === 'taste' ? (
+              <Headphones className="w-4 h-4 text-[#E08E45]" />
+            ) : (
+              <Users className="w-4 h-4 text-[#E08E45]" />
+            )}
             <div>
               <h2 className="text-sm font-display font-semibold text-[#F3F4F6]">
-                Sign In &amp; FAZE Accounts
+                {step === 'taste'
+                  ? 'First, What Do You Like to Hear?'
+                  : 'Sign In & FAZE Accounts'}
               </h2>
               <p className="text-[11px] text-[#9CA3AF]">
-                {user
-                  ? `Signed into Cloud as @${myFazeHandle || user.displayName || 'Listener'}`
-                  : activeAccount
-                    ? `Using local FAZE profile @${activeAccount.fazeHandle}`
-                    : 'Sign in with Email or Google for live Jams & streaming, or use a local @FAZE profile'}
+                {step === 'taste'
+                  ? 'So you never have to decide what to play — chosen automatically for your listening pleasure.'
+                  : user
+                    ? `Signed into Cloud as @${myFazeHandle || user.displayName || 'Listener'}`
+                    : activeAccount
+                      ? `Using local FAZE profile @${activeAccount.fazeHandle}`
+                      : 'Sign in with Email or Google for live Jams & streaming, or use a local @FAZE profile'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.06]"
-            aria-label="Close sign in dialog"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setStep((s) => (s === 'taste' ? 'account' : 'taste'))}
+              className="px-2.5 py-1 rounded-md bg-[#181B22] border border-white/10 text-[11px] text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors"
+            >
+              {step === 'taste' ? 'Skip to Sign In' : 'Musical Taste'}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.06]"
+              aria-label="Close sign in dialog"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto text-xs">
+          {step === 'taste' ? (
+            <div className="space-y-4">
+              <div className="rounded-xl bg-[#E08E45]/10 border border-[#E08E45]/35 px-3.5 py-2.5 flex items-start gap-2.5">
+                <Sparkles className="w-4 h-4 text-[#E08E45] shrink-0 mt-0.5" />
+                <div className="text-[11px] text-[#F3F4F6] leading-relaxed">
+                  <strong>For your listening pleasure:</strong> tell us your favorite sounds and mood once. Whenever you open the player, we&apos;ll start playing something you&apos;ll love right away—streaming first if checked, or local files when available.
+                </div>
+              </div>
+
+              {/* Genres Multi-Select */}
+              <div className="space-y-2">
+                <div className="font-semibold text-[#F3F4F6] flex items-center gap-1.5">
+                  <Music2 className="w-3.5 h-3.5 text-[#E08E45]" />
+                  <span>1. Pick sounds &amp; genres you enjoy</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {TASTE_GENRE_OPTIONS.map((genre) => {
+                    const selected = draftTaste.genres.includes(genre);
+                    return (
+                      <button
+                        key={genre}
+                        type="button"
+                        onClick={() => toggleTasteGenre(genre)}
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                          selected
+                            ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
+                            : 'bg-[#151821] border-white/10 text-[#D1D5DB] hover:border-white/25'
+                        }`}
+                      >
+                        {genre}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Mood / Energy */}
+              <div className="space-y-2">
+                <div className="font-semibold text-[#F3F4F6]">2. Typical opening vibe</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {TASTE_MOOD_OPTIONS.map((m) => {
+                    const active = draftTaste.mood === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setDraftTaste((prev) => ({ ...prev, mood: m.id }))}
+                        className={`p-2.5 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'bg-[#E08E45]/15 border-[#E08E45] text-[#F3F4F6]'
+                            : 'bg-[#0C0E13] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[#F3F4F6]">{m.label}</div>
+                        <div className="text-[11px] text-[#9CA3AF] mt-0.5">{m.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Discovery Preference */}
+              <div className="space-y-2">
+                <div className="font-semibold text-[#F3F4F6]">3. What should we queue up first?</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {TASTE_DISCOVERY_OPTIONS.map((d) => {
+                    const active = draftTaste.discovery === d.id;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => setDraftTaste((prev) => ({ ...prev, discovery: d.id }))}
+                        className={`p-2.5 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'bg-[#E08E45]/15 border-[#E08E45] text-[#F3F4F6]'
+                            : 'bg-[#0C0E13] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+                        }`}
+                      >
+                        <div className="font-semibold text-[#F3F4F6]">{d.label}</div>
+                        <div className="text-[10px] text-[#9CA3AF] mt-0.5">{d.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Streaming First Checkbox */}
+              <label className="flex items-start gap-2.5 rounded-xl bg-[#151821] border border-white/10 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftTaste.preferStreamingFirst}
+                  onChange={(e) =>
+                    setDraftTaste((prev) => ({
+                      ...prev,
+                      preferStreamingFirst: e.target.checked,
+                    }))
+                  }
+                  className="accent-[#E08E45] w-4 h-4 mt-0.5 shrink-0"
+                />
+                <div>
+                  <div className="font-semibold text-[#F3F4F6]">
+                    Start with a song from my streaming library first (then local if available)
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF] mt-0.5">
+                    Checks connected streaming sources first for your listening pleasure; seamlessly falls back to local tracks if needed.
+                  </div>
+                </div>
+              </label>
+
+              {/* Step Actions */}
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => handleFinishTasteStep(false)}
+                  className="px-3.5 py-2 rounded-lg bg-[#181B22] border border-white/10 text-xs font-medium text-[#F3F4F6] hover:border-[#E08E45]/50"
+                >
+                  Save &amp; Start Playing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleFinishTasteStep(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-xs font-semibold"
+                >
+                  <span>Start Playing &amp; Continue to Sign In</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Active Cloud Session Card */}
           {user ? (
             <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3.5 flex items-center justify-between gap-3">
@@ -460,6 +655,8 @@ export function AuthModal({
               </div>
             )}
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>

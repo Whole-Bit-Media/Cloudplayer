@@ -1554,7 +1554,7 @@ export function extractYouTubeVideoId(input: string): string | null {
 export function extractYouTubePlaylistId(input: string): string | null {
   const trimmed = cleanYouTubeToken(input);
   if (!trimmed) return null;
-  if (/^(PL|OLAK5uy_|UU|LL|RD|FL)[a-zA-Z0-9_-]{8,}$/.test(trimmed)) {
+  if (/^(PL|OLAK5uy_|UU|LL|RD|FL)[a-zA-Z0-9_-]{6,120}$/.test(trimmed)) {
     return trimmed;
   }
   try {
@@ -1562,10 +1562,10 @@ export function extractYouTubePlaylistId(input: string): string | null {
     const host = url.hostname.replace(/^(?:www\.|m\.|music\.)/i, '').toLowerCase();
     if (host.endsWith('youtube.com') || host === 'youtu.be' || host.endsWith('youtube-nocookie.com')) {
       const list = url.searchParams.get('list');
-      if (list && /^[a-zA-Z0-9_-]{10,}$/.test(list)) return list;
+      if (list && /^[a-zA-Z0-9_-]{8,128}$/.test(list)) return list;
     }
   } catch {
-    const m = trimmed.match(/[?&]list=([a-zA-Z0-9_-]{10,})/i);
+    const m = trimmed.match(/[?&]list=([a-zA-Z0-9_-]{8,128})/i);
     if (m?.[1]) return m[1];
   }
   return null;
@@ -1604,13 +1604,99 @@ async function resolveYouTubeViaServer(params: {
     if (params.videoId) qs.set('videoId', params.videoId);
     if (!qs.toString()) return null;
     const res = await fetch(`/api/youtube/resolve?${qs.toString()}`, {
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(14000),
     });
     if (!res.ok) return null;
     return (await res.json()) as ServerYtResolveResponse;
   } catch {
     return null;
   }
+}
+
+/**
+ * Client-side CORS-friendly fallback for standalone Desktop (Tauri) builds where
+ * the local Express `/api/youtube/resolve` server is not running.
+ */
+async function resolveYouTubePlaylistClientFallback(
+  playlistId: string
+): Promise<ServerYtResolveResponse | null> {
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(playlistId)) return null;
+  const pipedBases = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.kavin.rocks',
+  ];
+  for (const base of pipedBases) {
+    try {
+      const res = await fetch(`${base}/playlists/${encodeURIComponent(playlistId)}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        name?: string;
+        uploader?: string;
+        thumbnailUrl?: string;
+        relatedStreams?: Array<{
+          url?: string;
+          title?: string;
+          uploaderName?: string;
+          duration?: number;
+          thumbnail?: string;
+        }>;
+      };
+      if (!Array.isArray(data.relatedStreams) || data.relatedStreams.length === 0) continue;
+      const items: NonNullable<ServerYtResolveResponse['items']> = [];
+      const seen = new Set<string>();
+      for (const stream of data.relatedStreams) {
+        if (items.length >= 200) break;
+        const vidMatch =
+          typeof stream.url === 'string'
+            ? stream.url.match(/[?&]v=([a-zA-Z0-9_-]{11})/) ||
+              stream.url.match(/\/([a-zA-Z0-9_-]{11})(?:$|[?&])/)
+            : null;
+        const vid = vidMatch?.[1];
+        if (!vid || seen.has(vid)) continue;
+        seen.add(vid);
+        const fallbackThumb = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+        const thumb =
+          typeof stream.thumbnail === 'string' && stream.thumbnail.startsWith('https://')
+            ? stream.thumbnail
+            : fallbackThumb;
+        items.push({
+          videoId: vid,
+          title: stream.title?.trim() || `YouTube Track (${vid})`,
+          artist: (stream.uploaderName || data.uploader || 'YouTube')
+            .replace(/\s*-\s*Topic$/i, '')
+            .trim() || 'YouTube',
+          durationSec:
+            typeof stream.duration === 'number' && stream.duration > 0
+              ? Math.round(stream.duration)
+              : undefined,
+          artworkUrl: thumb,
+        });
+      }
+      if (items.length > 0) {
+        return {
+          kind: 'playlist',
+          playlistId,
+          videoId: items[0].videoId,
+          title:
+            data.name?.replace(/^Album\s*[-–—:]\s*/i, '').trim() ||
+            `YouTube Playlist (${playlistId.slice(0, 12)})`,
+          artist: (data.uploader || items[0].artist || 'YouTube Playlist')
+            .replace(/\s*-\s*Topic$/i, '')
+            .trim(),
+          artworkUrl:
+            typeof data.thumbnailUrl === 'string' && data.thumbnailUrl.startsWith('https://')
+              ? data.thumbnailUrl
+              : items[0].artworkUrl,
+          items,
+        };
+      }
+    } catch {
+      // Try next public Piped instance
+    }
+  }
+  return null;
 }
 
 function extractYouTubeTokensFromRawText(rawInput: string): string[] {
@@ -1793,10 +1879,16 @@ export class YouTubeProvider implements MusicSourceProvider {
     if (!playlistId) return null;
 
     const preferredVideoId = options.preferredVideoId ?? extractYouTubeVideoId(input);
-    const resolved = await resolveYouTubeViaServer({
+    let resolved = await resolveYouTubeViaServer({
       playlistId,
       videoId: preferredVideoId,
     });
+    if (!resolved || !Array.isArray(resolved.items) || resolved.items.length === 0) {
+      const clientFallback = await resolveYouTubePlaylistClientFallback(playlistId);
+      if (clientFallback && Array.isArray(clientFallback.items) && clientFallback.items.length > 0) {
+        resolved = clientFallback;
+      }
+    }
 
     if (resolved && resolved.kind === 'playlist' && Array.isArray(resolved.items) && resolved.items.length > 0) {
       const albumTitle =
@@ -2011,17 +2103,8 @@ export class YouTubeProvider implements MusicSourceProvider {
       const playlistId = extractYouTubePlaylistId(token);
       const videoId = extractYouTubeVideoId(token);
 
-      // Expand album & playlist links (PL..., OLAK5uy_..., UU..., LL..., /playlist?list=...)
-      const isExpandablePlaylist =
-        Boolean(playlistId) &&
-        (!videoId ||
-          token.includes('/playlist') ||
-          playlistId!.startsWith('OLAK5uy_') ||
-          playlistId!.startsWith('PL') ||
-          playlistId!.startsWith('UU') ||
-          playlistId!.startsWith('LL'));
-
-      if (playlistId && isExpandablePlaylist) {
+      // Expand any valid YouTube playlist / album / mix link (PL, OLAK5uy_, UU, LL, RD, FL, or list=...)
+      if (playlistId) {
         const expanded = await this.addPlaylistTracksFromUrl(token, {
           preferredVideoId: videoId,
         });

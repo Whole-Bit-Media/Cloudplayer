@@ -20,8 +20,10 @@ import {
   Heart,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   LayoutPanelLeft,
   Library,
+  List,
   ListMusic,
   ListPlus,
   LogIn,
@@ -34,11 +36,14 @@ import {
   RefreshCw,
   Repeat,
   Repeat1,
+  Rows3,
   Send,
   Settings,
   ShieldCheck,
+  Shuffle,
   SkipBack,
   SkipForward,
+  Sliders,
   Sparkles,
   StickyNote,
   Tv2,
@@ -57,16 +62,24 @@ import { ChameleonMinimalOverlay } from './components/ChameleonMinimalOverlay';
 import { DesktopRepoView } from './components/DesktopRepoView';
 import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExtendedMixPopover } from './components/ExtendedMixPopover';
 import { LocalSessionMessage } from './components/JamKratesWorkspace';
 import { JamsAndSocialView } from './components/JamsAndSocialView';
-import { getTrackOriginLabel, LibraryView } from './components/LibraryView';
+import { getTrackOriginLabel, LibraryView, UiSizeMode } from './components/LibraryView';
+import { ListeningPleasurePopup } from './components/ListeningPleasurePopup';
 import { MediaViewerDock } from './components/MediaViewerDock';
 import { NoteEditorModal, NoteEditorTarget } from './components/NoteEditorModal';
 import { ActiveTransferState, NotificationsDrawer } from './components/NotificationsDrawer';
+import { RightStudioRail } from './components/RightStudioRail';
 import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
+import { ToolbarFazeAdvancer } from './components/ToolbarFazeAdvancer';
+import { TopLeftMiniVisuals } from './components/TopLeftMiniVisuals';
+import { TrackRecoveryDrawer } from './components/TrackRecoveryDrawer';
+import { TrayHoverWidget } from './components/TrayHoverWidget';
 import { VisualizerStage } from './components/VisualizerStage';
+import { WindowEdgeSnapper } from './components/WindowEdgeSnapper';
 import {
   EyeballSafeguardMode,
   STREAM_DETECTION_META,
@@ -75,9 +88,11 @@ import {
   WindowStreamStudio,
 } from './components/WindowStreamStudio';
 import { YouTubeDock } from './components/YouTubeDock';
+import { WindowSnapEdge } from './utils/tauriWindow';
 import { parseAndMatchPlaylist } from './importer/playlistParser';
 import { CloudPlayer, PlayerNotice } from './player';
 import { PlayMode, RepeatMode } from './queue/queue';
+import { inspectTrackNameSuspect } from './recovery/trackRecoveryEngine';
 import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
 import {
   createLocalFazeAccount,
@@ -108,7 +123,16 @@ import {
   startSenderLiveStream,
 } from './social/p2pStream';
 import {
+  ListeningPleasurePick,
+  loadTasteProfile,
+  MusicalTasteProfile,
+  pickTrackForListeningPleasure,
+  saveTasteProfile,
+  subjectiveRandomizeTracks,
+} from './social/tasteProfile';
+import {
   clearActiveDraggedTrack,
+  DraggedTrackPayload,
   getActiveDraggedTrack,
   isTrackDragEvent,
   parseDraggedTrack,
@@ -117,6 +141,7 @@ import {
   requestSimilarTracksFromAi,
   serializeDraggedTrack,
   setActiveDraggedTrack,
+  subscribeDraggedTrack,
   TRACK_DRAG_MIME,
 } from './social/playlistAi';
 import {
@@ -227,13 +252,13 @@ function formatClock(sec: number): string {
 const MODE_LABELS: Record<PlayMode, string> = {
   playlist: 'In Order',
   random: 'Shuffle All',
-  sources: 'Checked Only',
+  sources: 'Subjective Mix',
 };
 
 const MODE_HINTS: Record<PlayMode, string> = {
-  playlist: 'In Order: plays your Queue top-to-bottom (or active playlist sequentially).',
+  playlist: 'In Order: plays your Queue top-to-bottom (or any clicked column sort sequentially).',
   random: 'Shuffle All: shuffles across all connected sources, skipping duplicates.',
-  sources: 'Checked Only: shuffles only the sources with a checkmark ticked above.',
+  sources: 'Subjective Mix: reorganizes your active songs to fit your listening taste.',
 };
 
 export default function App() {
@@ -349,7 +374,46 @@ export default function App() {
     active: boolean;
     fullSize: boolean;
   }>({ active: false, fullSize: false });
+  const [videoLoopSnap, setVideoLoopSnap] = useState<{
+    repeatMode: RepeatMode;
+    loopCount: number;
+    endAction: 'stop' | 'next' | 'random';
+  }>(() => ({
+    repeatMode: player.getVideoRepeatMode(),
+    loopCount: player.getVideoLoopCount(),
+    endAction: player.getVideoEndAction(),
+  }));
+  const [uiSizeMode, setUiSizeMode] = useState<UiSizeMode>(() => {
+    const saved = loadSettings().uiSizeMode;
+    return saved === 'compact' || saved === 'standard' || saved === 'large' ? saved : 'standard';
+  });
+  const [snapEdge, setSnapEdge] = useState<WindowSnapEdge>('none');
+  const [miniVisualsFullscreen, setMiniVisualsFullscreen] = useState(false);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [tasteProfile, setTasteProfile] = useState<MusicalTasteProfile>(() => loadTasteProfile());
+  const [listeningPopup, setListeningPopup] = useState<ListeningPleasurePick | null>(null);
+  const [bgVideoExpanded, setBgVideoExpanded] = useState(false);
+  const ytInlineSlotRef = useRef<HTMLDivElement | null>(null);
+  const listeningAutoStartedRef = useRef(false);
+  const listeningExcludedRef = useRef<Set<string>>(new Set());
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsDesktopViewport(window.innerWidth >= 1024);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const handleCycleUiSizeMode = () => {
+    setUiSizeMode((prev) => {
+      const next: UiSizeMode =
+        prev === 'compact' ? 'standard' : prev === 'standard' ? 'large' : 'compact';
+      saveSettings({ uiSizeMode: next });
+      return next;
+    });
+  };
 
   useEffect(() => {
     const onFsChange = () => {
@@ -415,6 +479,11 @@ export default function App() {
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [trackRecoveryOpen, setTrackRecoveryOpen] = useState(false);
+  const suspectTrackCount = useMemo(
+    () => catalog.filter((t) => inspectTrackNameSuspect(t).isSuspect).length,
+    [catalog]
+  );
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<FirebaseAuthDiagnostic | null>(null);
@@ -496,6 +565,32 @@ export default function App() {
   const [notice, setNotice] = useState<PlayerNotice | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [draggingTrackTitle, setDraggingTrackTitle] = useState<string | null>(null);
+  const [extendedMixOpen, setExtendedMixOpen] = useState(false);
+  const [activeDragged, setActiveDragged] = useState<{
+    track: Track;
+    source: DraggedTrackPayload['source'];
+  } | null>(null);
+  const [dockHoverTarget, setDockHoverTarget] = useState<string | null>(null);
+
+  // Subscribe to global track drags so a clear Floating Playlist Drop Dock appears whenever dragging from Queue, Play Bar, or Library
+  useEffect(() => {
+    const unsub = subscribeDraggedTrack((payload) => {
+      setActiveDragged(payload);
+      if (!payload) {
+        setDockHoverTarget(null);
+      }
+    });
+    const onGlobalDragEnd = () => {
+      clearActiveDraggedTrack();
+      setDockHoverTarget(null);
+      setDraggingTrackTitle(null);
+    };
+    window.addEventListener('dragend', onGlobalDragEnd);
+    return () => {
+      unsub();
+      window.removeEventListener('dragend', onGlobalDragEnd);
+    };
+  }, []);
 
   // Active playlist bound to queue setting, AI similar-song matching, and hovering friend vibe note
   const [activeQueuePlaylistId, setActiveQueuePlaylistId] = useState<string | null>(() =>
@@ -571,6 +666,11 @@ export default function App() {
     const unsubPlayer = player.subscribe(() => {
       setCatalog([...player.getCatalog()]);
       setQueueSnap(player.getQueueSnapshot());
+      setVideoLoopSnap({
+        repeatMode: player.getVideoRepeatMode(),
+        loopCount: player.getVideoLoopCount(),
+        endAction: player.getVideoEndAction(),
+      });
       const latestHistory = [...history.list()];
       setHistoryCount(latestHistory.length);
       setHistoryEntries(latestHistory);
@@ -1611,6 +1711,44 @@ export default function App() {
     );
   }, [inActiveJam, player, showNotice]);
 
+  const handleCycleVideoRepeatMode = useCallback(() => {
+    if (inActiveJam) {
+      showNotice('Loop controls are disabled while inside a live Jam.', 'warning');
+      return;
+    }
+    const next = player.cycleVideoRepeatMode();
+    setVideoLoopSnap({
+      repeatMode: next,
+      loopCount: player.getVideoLoopCount(),
+      endAction: player.getVideoEndAction(),
+    });
+    showNotice(
+      next === 'one'
+        ? 'Video Loop One saved as default'
+        : next === 'all'
+          ? 'Video Loop All saved as default'
+          : 'Video Loop Off saved as default'
+    );
+  }, [inActiveJam, player, showNotice]);
+
+  const handleSetVideoLoopCount = useCallback(
+    (count: number) => {
+      const clean = Number.isFinite(count) ? Math.max(0, Math.min(999, Math.floor(count))) : 0;
+      player.setVideoLoopCount(clean);
+      setVideoLoopSnap({
+        repeatMode: player.getVideoRepeatMode(),
+        loopCount: clean,
+        endAction: player.getVideoEndAction(),
+      });
+      showNotice(
+        clean === 0
+          ? 'Video loop times set to infinite (∞)'
+          : `Video loop set to ${clean} ${clean === 1 ? 'time' : 'times'}`
+      );
+    },
+    [player, showNotice]
+  );
+
   const handleSignIn = useCallback(
     async (loginHint?: string) => {
       setAuthError(null);
@@ -2493,7 +2631,7 @@ export default function App() {
   // Non-blocking remote source discovery search (local/catalog results update synchronously on every keystroke)
   useEffect(() => {
     const q = searchQuery.trim();
-    if (!q || activeTab === 'images' || activePlaylistId || viewingHistory) {
+    if (!q || activeTab === 'images') {
       setSearchResults(null);
       setSearching(false);
       return;
@@ -2519,7 +2657,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, player, sourceFilterId, activeTab, activePlaylistId, viewingHistory]);
+  }, [searchQuery, player, sourceFilterId, activeTab]);
 
   const handleAddYouTubeLinks = async (
     mode: 'queue-next' | 'play-now' | 'library-only',
@@ -2538,9 +2676,10 @@ export default function App() {
 
       await player.refreshCatalog();
 
-      // If an album/playlist expanded into multiple individual tracks, save/update it as a Playlist automatically
+      // If an album/playlist expanded into playable YouTube tracks, save/update it as a Playlist automatically
       let savedAlbumPlaylist: SavedPlaylist | null = null;
-      if (resolved.playlistTitle && added.length > 1) {
+      const expandedTracks = added.filter((t) => Boolean(t.youtubeVideoId));
+      if (resolved.playlistTitle && expandedTracks.length > 0) {
         const existingPl = playlists
           .list()
           .find(
@@ -2549,12 +2688,12 @@ export default function App() {
               p.name.trim().toLowerCase() === resolved.playlistTitle!.trim().toLowerCase()
           );
         if (existingPl) {
-          for (const t of added) {
+          for (const t of expandedTracks) {
             playlists.addTrack(existingPl.id, t);
           }
           savedAlbumPlaylist = playlists.list().find((p) => p.id === existingPl.id) ?? existingPl;
         } else {
-          savedAlbumPlaylist = playlists.create(resolved.playlistTitle, added);
+          savedAlbumPlaylist = playlists.create(resolved.playlistTitle, expandedTracks);
         }
         setSavedPlaylists(playlists.list());
       }
@@ -2841,6 +2980,13 @@ export default function App() {
       const parsed = parseDraggedTrack(e.dataTransfer);
       const active = getActiveDraggedTrack();
       clearActiveDraggedTrack();
+      setDockHoverTarget(null);
+      const dragSource = parsed?.source ?? active?.source;
+      // When dragging from Queue or Now Playing, only explicit playlist/queue drop zones should accept the drop
+      // so dragging toward a playlist never gets confused with random background UI elements
+      if (dragSource === 'queue' || dragSource === 'now-playing') {
+        return;
+      }
       const targetId = parsed?.trackId ?? active?.track.id;
       if (targetId) {
         const snap = player.getQueueSnapshot();
@@ -3369,6 +3515,45 @@ export default function App() {
     [player, catalog, savedPlaylists, showNotice, triggerAiSimilarQueueMix]
   );
 
+  const handleResetMixdown = useCallback(() => {
+    player.resetMixdown();
+    saveSettings({
+      eqGains: [...EQ_PRESETS.flat.gains],
+      volume: 0.8,
+      crossfadeEnabled: true,
+      crossfadeSeconds: 6,
+    });
+    showNotice('Extended Mixdown reset to defaults');
+  }, [player, showNotice]);
+
+  const handleAdvancePlaylist = useCallback(() => {
+    if (savedPlaylists.length === 0) {
+      showNotice('No saved playlists yet');
+      return;
+    }
+    const idx = savedPlaylists.findIndex((p) => p.id === (activeQueuePlaylistId ?? activePlaylistId));
+    const nextPl = savedPlaylists[(idx + 1) % savedPlaylists.length];
+    if (!nextPl) return;
+    handleUsePlaylistAsQueue(nextPl);
+    if (nextPl.tracks.length > 0) {
+      void player.playTrackList(nextPl.tracks, 0);
+    }
+    showNotice(`Advanced FAZE to playlist "${nextPl.name}"`);
+  }, [savedPlaylists, activeQueuePlaylistId, activePlaylistId, handleUsePlaylistAsQueue, player, showNotice]);
+
+  const handleDropTrackToNewPlaylist = useCallback(
+    (track: Track) => {
+      const baseName =
+        track.artist && track.artist !== 'Unknown Artist'
+          ? `${track.artist} Mix`
+          : `${track.title.slice(0, 22)} Mix`;
+      const created = playlists.create(baseName, [track]);
+      setSavedPlaylists(playlists.list());
+      showNotice(`Created "${created.name}" with "${track.title}"`);
+    },
+    [playlists, showNotice]
+  );
+
   const handleExportHistory = (format: 'jsonl' | 'json') => {
     const content = format === 'jsonl' ? history.exportJsonl() : history.exportJson();
     const blob = new Blob([content], {
@@ -3428,35 +3613,74 @@ export default function App() {
       ? savedPlaylists.find((p) => p.id === activePlaylistId) ?? null
       : null;
 
+  // Main view tracks stay completely undisturbed while searching in the search bar dropdown
   const displayedTracks = useMemo(() => {
-    const q = searchQuery.trim();
     if (activeTab === 'images') {
-      const imgs = catalog.filter((t) => t.mediaKind === 'image');
-      return q ? searchTracksSmart(imgs, q, 500) : imgs;
+      return catalog.filter((t) => t.mediaKind === 'image');
     }
     if (activePlaylist) {
-      const uniquePlaylistTracks = deduplicateTracks(activePlaylist.tracks);
-      return q ? searchTracksSmart(uniquePlaylistTracks, q, 500) : uniquePlaylistTracks;
+      return deduplicateTracks(activePlaylist.tracks);
     }
-    const basePool = sourceFilterId ? player.getTracksForSource(sourceFilterId) : catalog;
-    if (!q) return basePool;
+    return sourceFilterId ? player.getTracksForSource(sourceFilterId) : catalog;
+  }, [activeTab, activePlaylist, sourceFilterId, catalog, player]);
 
-    // Instant local/catalog search (0ms) + progressively merged remote discovery results (deduplicated)
-    const localHits = searchTracksSmart(basePool, q, 500);
+  // Live dropdown matches listed directly beneath the search bar without disturbing the interface or queue
+  const searchDropdownMatches = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q) return [];
+    if (activeTab === 'images') {
+      const imgs = catalog.filter((t) => t.mediaKind === 'image');
+      return searchTracksSmart(imgs, q, 60);
+    }
+    const playableCatalog = catalog.filter((t) => t.mediaKind !== 'image');
+    const localHits = searchTracksSmart(playableCatalog, q, 60);
     if (!searchResults || searchResults.length === 0) {
       return localHits;
     }
-    const filteredRemote = sourceFilterId
-      ? searchResults.filter((remoteTrack) => remoteTrack.sourceId === sourceFilterId)
-      : searchResults;
-    return deduplicateTracks([...localHits, ...filteredRemote]);
-  }, [searchQuery, searchResults, activeTab, activePlaylist, sourceFilterId, catalog, player]);
+    const remotePlayable = searchResults.filter((t) => t.mediaKind !== 'image');
+    return deduplicateTracks([...localHits, ...remotePlayable]).slice(0, 80);
+  }, [searchQuery, searchResults, activeTab, catalog]);
 
   const sourceFilterLabel = sourceFilterId
     ? player.getProvider(sourceFilterId)?.descriptor.name ?? null
     : null;
 
   const currentTrack = queueSnap.current;
+
+  useEffect(() => {
+    if (!audioSnap.bgVideoActive && !ytSnap.backgroundVisualOnly) {
+      setBgVideoExpanded(false);
+    }
+  }, [audioSnap.bgVideoActive, ytSnap.backgroundVisualOnly]);
+
+  // Automatically start a taste-matched song on launch (streaming first if checked, then local) and pop up the reason message
+  useEffect(() => {
+    if (listeningAutoStartedRef.current) return;
+    if (catalog.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (listeningAutoStartedRef.current) return;
+      const snap = player.queue.getSnapshot();
+      const aSnap = engine.getSnapshot();
+      const ySnap = player.youtube.getSnapshot();
+      if (snap.current || aSnap.playing || ySnap.active) {
+        listeningAutoStartedRef.current = true;
+        return;
+      }
+      const pick = pickTrackForListeningPleasure(catalog, tasteProfile, listeningExcludedRef.current);
+      if (!pick) return;
+      listeningAutoStartedRef.current = true;
+      listeningExcludedRef.current.add(pick.track.id);
+      const ordered = subjectiveRandomizeTracks(
+        catalog.filter((t) => t.mediaKind !== 'image'),
+        tasteProfile,
+        pick.track
+      );
+      const withoutPick = ordered.filter((t) => t.id !== pick.track.id);
+      void player.playTrackList([pick.track, ...withoutPick], 0, { forceMode: 'playlist' });
+      setListeningPopup(pick);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [catalog, tasteProfile, player, engine]);
 
   // Match any attached Jam message for the currently playing track so the title slot can blink between title & message
   const currentTrackAttachedMessage = useMemo(() => {
@@ -3546,6 +3770,29 @@ export default function App() {
     handleUpdateSocialSettings({ chameleonEnabled: false, chameleonCompact: false });
   }, [handleUpdateSocialSettings]);
 
+  const handleGoToTrackAlbum = useCallback(
+    (track: Track | null | undefined, e?: React.MouseEvent) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      if (!track) return;
+      const freshTrack =
+        catalog.find((t) => t.id === track.id) ||
+        (track.matchKey ? catalog.find((t) => t.matchKey === track.matchKey) : undefined) ||
+        track;
+      const artistName = (freshTrack.artist || track.artist || 'Unknown Artist').trim();
+      const albumName = (freshTrack.album || track.album || 'Singles & Loose Tracks').trim();
+      if (compactChameleon) {
+        handleExitChameleonToFullUi();
+      }
+      setMobileDrawerOpen(false);
+      handleVisitArtist(artistName, albumName);
+      showNotice(`Opened album: ${albumName} — ${artistName}`);
+    },
+    [catalog, compactChameleon, handleExitChameleonToFullUi, handleVisitArtist, showNotice]
+  );
+
   const handleCloseFazer = () => {
     try {
       player.persistQueueState(true);
@@ -3580,9 +3827,20 @@ export default function App() {
     );
   }
 
+  const snapFrameClass =
+    snapEdge === 'left'
+      ? 'fixed inset-y-0 left-0 w-[56vw] min-w-[380px] max-w-[960px] h-[100dvh] border-r border-[#E08E45]/50 shadow-2xl'
+      : snapEdge === 'right'
+        ? 'fixed inset-y-0 right-0 w-[56vw] min-w-[380px] max-w-[960px] h-[100dvh] border-l border-[#E08E45]/50 shadow-2xl'
+        : snapEdge === 'top'
+          ? 'fixed inset-x-0 top-0 w-screen h-[60dvh] min-h-[380px] border-b border-[#E08E45]/50 shadow-2xl'
+          : snapEdge === 'bottom'
+            ? 'fixed inset-x-0 bottom-0 w-screen h-[60dvh] min-h-[380px] border-t border-[#E08E45]/50 shadow-2xl'
+            : 'h-[100dvh] w-screen relative';
+
   return (
     <div
-      className="h-[100dvh] w-screen flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] relative"
+      className={`${snapFrameClass} flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] transition-all duration-200`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -3664,7 +3922,7 @@ export default function App() {
           data-tauri-drag-region
           className="h-13 lg:h-14 pt-safe shrink-0 border-b border-white/[0.07] fazer-rail px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-5"
         >
-        {/* Zone 1: Mobile Queue Drawer Trigger + Brand Name (Click name to close FAZER) */}
+        {/* Zone 1: Mobile Queue Drawer + Brand + Top-Left Mini Visuals + Sign In / Account */}
         <div className="flex items-center gap-2 shrink-0 min-w-0">
           <button
             type="button"
@@ -3684,15 +3942,62 @@ export default function App() {
             <BrandEmblem className="w-7 h-4 sm:w-8 sm:h-5 shrink-0" />
             <span className="flex items-baseline gap-1.5">
               <span>{socialSettings.brandName}</span>
-              <span className="hidden sm:inline text-[11px] font-mono font-normal text-[#6B7280] group-hover:text-[#E08E45]/80">
-                v0.8
-              </span>
             </span>
+          </button>
+
+          {/* Compact Top-Left Reactive Visuals Window (On/Off + Tap for Full-Screen Stem Navigator) */}
+          <TopLeftMiniVisuals
+            engine={engine}
+            currentTrack={currentTrack}
+            playing={effectivePlaying}
+            onTogglePlayPause={() => {
+              if (currentTrack) {
+                void player.togglePlayPause();
+              } else if (displayedTracks.length > 0) {
+                void player.playTrack(displayedTracks[0]);
+              }
+            }}
+            onPrev={() => void player.prev()}
+            onNext={() => void player.next()}
+            onFullscreenChange={setMiniVisualsFullscreen}
+          />
+
+          {/* Sign In / Account Chip positioned right alongside Top-Left Mini Visuals */}
+          <button
+            type="button"
+            onClick={() => setAuthModalOpen(true)}
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              user
+                ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/20'
+                : 'bg-[#171A21] border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45]/15'
+            }`}
+            title={
+              user
+                ? `Signed in as @${myFazeHandle || 'Online'} — manage account`
+                : 'Sign in with Email/Google or choose an instant @FAZE profile'
+            }
+          >
+            {user ? (
+              <>
+                <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-mono text-[11px] max-w-[74px] sm:max-w-[96px] truncate">
+                  @{myFazeHandle || 'Online'}
+                </span>
+              </>
+            ) : (
+              <>
+                <LogIn className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden xl:inline">
+                  {activeAccount ? `@${activeAccount.fazeHandle}` : 'Sign In'}
+                </span>
+                <span className="xl:hidden">Sign In</span>
+              </>
+            )}
           </button>
         </div>
 
         {/* Zone 2: Desktop Single-Line Navigation Links (Phones use Bottom Thumb Tab Bar) */}
-        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium overflow-x-auto">
+        <nav className="hidden lg:flex items-center gap-5 text-sm font-medium overflow-x-auto">
           {(
             [
               ['library', 'Library'],
@@ -3732,40 +4037,8 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Sign In / Account + Live Alerts Bell + Chameleon Toggle + Settings + Download Repo / Add Music */}
+        {/* Zone 3: Live Alerts Bell + FAZE Advancer + Layout + Chameleon + Settings */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setAuthModalOpen(true)}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              user
-                ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/20'
-                : 'bg-[#171A21] border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45]/15'
-            }`}
-            title={
-              user
-                ? `Signed in as @${myFazeHandle || 'Online'} — manage account`
-                : 'Sign in with Email/Google or choose an instant @FAZE profile'
-            }
-          >
-            {user ? (
-              <>
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono text-[11px] max-w-[78px] sm:max-w-[110px] truncate">
-                  @{myFazeHandle || 'Online'}
-                </span>
-              </>
-            ) : (
-              <>
-                <LogIn className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">
-                  {activeAccount ? `@${activeAccount.fazeHandle} · Sign In` : 'Sign In'}
-                </span>
-                <span className="sm:hidden">Sign In</span>
-              </>
-            )}
-          </button>
 
           {(() => {
             const unreadInboxCount = fazeInbox.filter((i) => !i.acknowledged).length;
@@ -3807,6 +4080,31 @@ export default function App() {
               </button>
             );
           })()}
+
+          <ToolbarFazeAdvancer
+            currentTrack={currentTrack}
+            nextTrack={queueSnap.upNext[0] ?? null}
+            isPlaying={effectivePlaying}
+            playlists={savedPlaylists}
+            activePlaylistId={activeQueuePlaylistId ?? activePlaylistId}
+            onTogglePlayPause={() => {
+              if (currentTrack) {
+                void player.togglePlayPause();
+              } else if (displayedTracks.length > 0) {
+                void player.playTrack(displayedTracks[0]);
+              }
+            }}
+            onPrev={() => void player.prev()}
+            onAdvanceFaze={() => void player.next()}
+            onSeekForward15={() => {
+              if (timePos.duration > 0) {
+                player.seek(Math.min(timePos.duration - 0.5, timePos.currentTime + 15));
+              }
+            }}
+            onAdvancePlaylist={handleAdvancePlaylist}
+            onOpenExtendedMix={() => setExtendedMixOpen(true)}
+            onGoToAlbum={(t) => handleGoToTrackAlbum(t)}
+          />
 
           <button
             type="button"
@@ -3894,55 +4192,58 @@ export default function App() {
       </header>
       )}
 
-      {/* Main Workspace: Classic (default) or Split-Apart Sidebar + Content Stage */}
+      {/* Main Workspace + Full-Height 3-Section Right Studio Rail */}
       {!compactChameleon && (
-      <div
-        className={`flex-1 min-h-0 flex overflow-hidden relative ${
-          libraryViewLayout === 'split' ? 'lg:gap-2 lg:p-2 bg-[#07080B]' : ''
-        }`}
-      >
-        {/* Mobile Drawer Backdrop */}
-        {mobileDrawerOpen && (
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+        {/* Left/Center Column: [Left Queue Sidebar + Main Stage] stacked above [Desktop Bottom Transport Deck] */}
+        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
           <div
-            onClick={() => setMobileDrawerOpen(false)}
-            className="fixed inset-0 z-40 bg-black/70 backdrop-blur-[2px] lg:hidden"
-            aria-hidden="true"
-          />
-        )}
+            className={`flex-1 min-h-0 flex overflow-hidden relative ${
+              libraryViewLayout === 'split' ? 'lg:gap-2 lg:p-2 bg-[#07080B]' : ''
+            }`}
+          >
+            {/* Mobile Drawer Backdrop */}
+            {mobileDrawerOpen && (
+              <div
+                onClick={() => setMobileDrawerOpen(false)}
+                className="fixed inset-0 z-40 bg-black/70 backdrop-blur-[2px] lg:hidden"
+                aria-hidden="true"
+              />
+            )}
 
-        {/* Left Queue & Sources Panel */}
-        <aside
-          className={`${
-            mobileDrawerOpen
-              ? 'fixed inset-y-0 left-0 z-50 w-[min(320px,86vw)] flex shadow-2xl pt-safe pb-safe border-r border-white/[0.08]'
-              : 'hidden'
-          } lg:static lg:z-auto lg:flex shrink-0 fazer-rail flex-col overflow-hidden ${
-            libraryViewLayout === 'split'
-              ? 'lg:w-52 xl:w-[244px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
-              : 'lg:w-80 xl:w-[340px] border-r border-white/[0.07] px-4 py-4 gap-4'
-          }`}
-        >
-          {/* Mobile Drawer Close Header */}
-          <div className="flex lg:hidden items-center justify-between pb-2 border-b border-white/[0.07] shrink-0">
-            <span className="text-sm font-display font-semibold text-[#F3F4F6]">
-              Queue &amp; Sources
-            </span>
-            <button
-              type="button"
-              onClick={() => setMobileDrawerOpen(false)}
-              className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.06]"
-              aria-label="Close Queue & Sources"
+            {/* Left Queue Panel (Connected Sources live in the 3-section Right Rail on desktop, and here in the mobile drawer) */}
+            <aside
+              className={`${
+                mobileDrawerOpen
+                  ? 'fixed inset-y-0 left-0 z-50 w-[min(320px,86vw)] flex shadow-2xl pt-safe pb-safe border-r border-white/[0.08]'
+                  : 'hidden'
+              } lg:static lg:z-auto lg:flex shrink-0 fazer-rail flex-col overflow-hidden ${
+                libraryViewLayout === 'split'
+                  ? 'lg:w-52 xl:w-[244px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
+                  : 'lg:w-72 xl:w-[300px] border-r border-white/[0.07] px-4 py-4 gap-4'
+              }`}
             >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
+              {/* Mobile Drawer Close Header */}
+              <div className="flex lg:hidden items-center justify-between pb-2 border-b border-white/[0.07] shrink-0">
+                <span className="text-sm font-display font-semibold text-[#F3F4F6]">
+                  Queue &amp; Sources
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMobileDrawerOpen(false)}
+                  className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.06]"
+                  aria-label="Close Queue & Sources"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
-          {/* Connected Sources */}
-          <section className="space-y-2.5 shrink-0">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
-                Connected Sources
-              </h2>
+              {/* Connected Sources (Mobile Drawer Only — Desktop hosts Connected Sources at top of Right Studio Rail) */}
+              <section className="space-y-2.5 shrink-0 lg:hidden">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
+                    Connected Sources
+                  </h2>
               <button
                 type="button"
                 onClick={() => setActiveTab('sources')}
@@ -4052,7 +4353,7 @@ export default function App() {
                   placeholder="Paste individual YouTube link(s) or album/playlist URL…"
                   className="w-full rounded bg-[#14171E] border border-white/10 px-2.5 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45] resize-none"
                 />
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-4 gap-1.5">
                   <button
                     type="button"
                     disabled={ytAdding}
@@ -4082,10 +4383,19 @@ export default function App() {
                   <button
                     type="button"
                     disabled={ytAdding || !ytLinkInput.trim()}
+                    onClick={() => void handleAddYouTubeLinks('library-only')}
+                    className="py-1.5 rounded text-[11px] font-medium bg-[#14171E] border border-white/10 text-[#E5E7EB] hover:text-white hover:border-[#E08E45]/50 disabled:opacity-40"
+                    title="Import all tracks into Library & Playlists without interrupting playback"
+                  >
+                    {ytAdding ? '…' : 'Import'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ytAdding || !ytLinkInput.trim()}
                     onClick={() => void handleAddYouTubeLinks('queue-next')}
                     className="py-1.5 rounded text-[11px] font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] disabled:opacity-40"
                   >
-                    {ytAdding ? 'Loading…' : 'Queue'}
+                    {ytAdding ? '…' : 'Queue'}
                   </button>
                   <button
                     type="button"
@@ -4093,7 +4403,7 @@ export default function App() {
                     onClick={() => void handleAddYouTubeLinks('play-now')}
                     className="py-1.5 rounded text-[11px] font-medium bg-[#1B1F27] text-[#F3F4F6] hover:bg-[#252A35] disabled:opacity-40"
                   >
-                    {ytAdding ? '…' : 'Play Now'}
+                    {ytAdding ? '…' : 'Play'}
                   </button>
                 </div>
                 <button
@@ -4119,14 +4429,40 @@ export default function App() {
               if (queueDragOver) setQueueDragOver(false);
             }}
             onDrop={handleDropTrackOnSmallQueue}
-            className={`space-y-2.5 flex-1 min-h-0 flex flex-col pt-3 border-t border-white/[0.07] rounded-lg transition-colors ${
+            className={`space-y-2.5 flex-1 min-h-0 flex flex-col pt-3 border-t border-white/[0.07] lg:pt-0 lg:border-t-0 rounded-lg transition-colors ${
               queueDragOver ? 'bg-[#E08E45]/10 ring-1 ring-[#E08E45] p-2 -mx-1' : ''
             }`}
           >
             <div className="flex items-center justify-between gap-2 shrink-0">
-              <h2 className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
-                Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
-              </h2>
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
+                  Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
+                </h2>
+                {/* Single Graphic-Switching Queue Shuffle Button (2 of 2 shuffle places) */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextMode: PlayMode =
+                      queueSnap.mode === 'random' ? 'playlist' : 'random';
+                    player.setMode(nextMode);
+                    saveSettings({ playMode: nextMode });
+                  }}
+                  className={`p-1 rounded-md border transition-colors ${
+                    queueSnap.mode === 'random'
+                      ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                      : 'bg-[#15181F] border-white/10 text-[#9CA3AF] hover:text-white'
+                  }`}
+                  title={
+                    queueSnap.mode === 'random'
+                      ? 'Queue Shuffle ON (click for sequential order)'
+                      : 'Queue Shuffle OFF (click to shuffle queue)'
+                  }
+                  aria-label="Toggle queue shuffle"
+                  aria-pressed={queueSnap.mode === 'random'}
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                </button>
+              </div>
               <div className="flex items-center gap-2.5 shrink-0">
                 {(queueSnap.current || queueSnap.upNext.length > 0) && (
                   <button
@@ -4184,6 +4520,8 @@ export default function App() {
                       clearActiveDraggedTrack();
                       setDraggingTrackTitle(null);
                     }}
+                    onContextMenu={(e) => handleGoToTrackAlbum(t, e)}
+                    title="Click to play · Right-click to go to album"
                     className="group flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors opacity-65"
                   >
                     <div
@@ -4213,30 +4551,48 @@ export default function App() {
                   <div
                     draggable
                     onDragStart={(e) => {
+                      if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                        e.preventDefault();
+                        return;
+                      }
                       setActiveDraggedTrack(queueSnap.current!, 'now-playing');
                       const payload = serializeDraggedTrack({
                         trackId: queueSnap.current!.id,
                         source: 'now-playing',
                       });
-                      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                      e.dataTransfer.setData('text/plain', payload);
+                      try {
+                        e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                        e.dataTransfer.setData('text/plain', payload);
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                      } catch {
+                        // activeDraggedTrack carries drag reliably
+                      }
                     }}
                     onDragEnd={() => {
                       clearActiveDraggedTrack();
                       setDraggingTrackTitle(null);
                     }}
-                    className="px-3 py-2 rounded-lg bg-[#E08E45]/12 border border-[#E08E45]/45 flex items-start justify-between gap-2 cursor-grab"
-                    title="Drag anywhere in window to mix similar songs or click + to collect"
+                    onContextMenu={(e) => handleGoToTrackAlbum(queueSnap.current, e)}
+                    className="px-3 py-2.5 rounded-lg fazer-playing-row flex items-start justify-between gap-2 cursor-grab shadow-md"
+                    title="Currently Playing · Drag onto any playlist · Right-click to go to album"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="text-[10px] font-mono uppercase text-[#E08E45] flex items-center gap-1">
-                        <GripVertical className="w-2.5 h-2.5 opacity-75" />
-                        <span>Now Playing</span>
+                      <div className="text-[10px] font-mono uppercase text-[#E08E45] font-bold flex items-center gap-1.5">
+                        {effectivePlaying ? (
+                          <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
+                            <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar" />
+                            <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-1" />
+                            <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
+                          </span>
+                        ) : (
+                          <GripVertical className="w-2.5 h-2.5 opacity-75" />
+                        )}
+                        <span>{effectivePlaying ? 'Now Playing' : 'Loaded'}</span>
                       </div>
-                      <div className="text-xs font-medium text-[#F3F4F6] truncate mt-0.5">
+                      <div className="text-xs font-bold text-white truncate mt-0.5">
                         {queueSnap.current.title}
                       </div>
-                      <div className="text-[11px] text-[#9CA3AF] truncate">
+                      <div className="text-[11px] text-[#D1D5DB] truncate">
                         {queueSnap.current.artist} · {getTrackOriginLabel(queueSnap.current).primary}
                       </div>
                     </div>
@@ -4256,15 +4612,26 @@ export default function App() {
                     key={`q-${t.id}-${i}`}
                     draggable
                     onDragStart={(e) => {
+                      if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                        e.preventDefault();
+                        return;
+                      }
                       setActiveDraggedTrack(t, 'queue');
                       const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                      e.dataTransfer.setData('text/plain', payload);
+                      try {
+                        e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                        e.dataTransfer.setData('text/plain', payload);
+                        e.dataTransfer.effectAllowed = 'copyMove';
+                      } catch {
+                        // activeDraggedTrack carries drag reliably
+                      }
                     }}
                     onDragEnd={() => {
                       clearActiveDraggedTrack();
                       setDraggingTrackTitle(null);
                     }}
+                    onContextMenu={(e) => handleGoToTrackAlbum(t, e)}
+                    title="Click to play · Drag to playlist · Right-click to go to album"
                     className="group flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-grab"
                   >
                     <GripVertical className="w-3 h-3 text-[#4B5563] shrink-0" />
@@ -4296,36 +4663,59 @@ export default function App() {
             )}
           </section>
 
-          {/* Play Mode Segmented Selector — High-Contrast in Chameleon Mode */}
+          {/* Queue Scope: In Order + Subjective Randomize */}
           <section className="shrink-0 pt-3 border-t border-white/[0.07] space-y-2 fazer-playmode-box">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-display font-semibold text-[#D1D5DB]">Play Mode</h2>
+              <h2 className="text-xs font-display font-semibold text-[#D1D5DB]">Queue Scope</h2>
               <span className="font-mono text-[10px] text-[#E08E45] font-semibold">
                 {MODE_LABELS[queueSnap.mode]}
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
-              {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => {
-                    player.setMode(mode);
-                    saveSettings({ playMode: mode });
-                  }}
-                  className={`py-1.5 px-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                    queueSnap.mode === mode
-                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
-                      : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
-                  }`}
-                  title={MODE_HINTS[mode]}
-                >
-                  {MODE_LABELS[mode]}
-                </button>
-              ))}
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
+              <button
+                type="button"
+                onClick={() => {
+                  player.setMode('playlist');
+                  saveSettings({ playMode: 'playlist' });
+                }}
+                className={`py-1.5 px-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                  queueSnap.mode === 'playlist'
+                    ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
+                    : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
+                }`}
+                title="In Order: plays your active list or column-sorted tracks sequentially"
+              >
+                In Order
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const pool =
+                    queueSnap.upNext.length > 1
+                      ? queueSnap.upNext
+                      : displayedTracks.filter((t) => t.mediaKind !== 'image').length > 1
+                        ? displayedTracks.filter((t) => t.mediaKind !== 'image')
+                        : catalog.filter((t) => t.mediaKind !== 'image');
+                  if (pool.length === 0) {
+                    showNotice('Add songs to your library to subjectively randomize');
+                    return;
+                  }
+                  const reordered = subjectiveRandomizeTracks(pool, tasteProfile, currentTrack);
+                  player.applyOrderedQueue(reordered);
+                  saveSettings({ playMode: 'playlist' });
+                  showNotice(
+                    `Subjectively randomized ${reordered.length} songs for your ${tasteProfile.mood} taste`
+                  );
+                }}
+                className="inline-flex items-center justify-center gap-1 py-1.5 px-1.5 text-[11px] font-medium rounded bg-[#151822] text-[#F5CFA0] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors whitespace-nowrap"
+                title="Subjectively reorganizes your songs based on your musical taste, genre affinity, and smooth flow"
+              >
+                <Sparkles className="w-3 h-3 shrink-0" />
+                <span>Randomize</span>
+              </button>
             </div>
             <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-              {MODE_HINTS[queueSnap.mode]}
+              Click Song, Artist, Album, or Date in the list to order or randomize in-order playback, or tap Randomize for a taste-curated mix.
             </p>
           </section>
         </aside>
@@ -4345,6 +4735,7 @@ export default function App() {
               key={activeTab === 'images' ? 'images-tab' : 'library-tab'}
               forcedSubtab={activeTab === 'images' ? 'images' : undefined}
               activeAccountName={activeLibraryUsername}
+              uiSizeMode={uiSizeMode}
               repeatMode={queueSnap.repeatMode}
               loopCount={queueSnap.loopCount}
               loopsRemaining={queueSnap.loopsRemaining}
@@ -4357,6 +4748,21 @@ export default function App() {
               isPlaying={effectivePlaying}
               searchQuery={searchQuery}
               searching={searching}
+              searchMatches={searchDropdownMatches}
+              onSelectSearchTrack={(track) => {
+                if (track.mediaKind === 'image') {
+                  handleOpenImage(track);
+                  return;
+                }
+                void player.bumpAndFadeToTrack(track);
+                showNotice(`Fading to "${track.title}" (bumped in queue)`);
+              }}
+              onQueueSearchTrackNext={(track) => {
+                if (track.mediaKind === 'image') return;
+                player.queueUpNext(track);
+                setQueueSnap(player.getQueueSnapshot());
+                showNotice(`Queued "${track.title}" up next`);
+              }}
               activePlaylist={activeTab === 'images' ? null : activePlaylist}
               allPlaylists={savedPlaylists}
               sourceFilter={activeTab === 'images' ? null : sourceFilterLabel}
@@ -4437,6 +4843,19 @@ export default function App() {
               onOpenProxyRoom={handleOpenProxyRoom}
               layoutMode={libraryViewLayout}
               onAddYouTubeLinks={(raw, mode) => handleAddYouTubeLinks(mode, raw)}
+              onSyncViewPlayhead={(list, viewKind) =>
+                void player.applyViewContext(list, {
+                  viewKind,
+                  isDrilledIn: Boolean(selectedArtist || selectedAlbum),
+                })
+              }
+              onApplyOrderedQueue={(ordered, label) => {
+                player.applyOrderedQueue(ordered);
+                saveSettings({ playMode: 'playlist' });
+                showNotice(`Queue set to In Order · ${label}`);
+              }}
+              suspectTrackCount={suspectTrackCount}
+              onOpenTrackRecovery={() => setTrackRecoveryOpen(true)}
               onNotify={(msg) => showNotice(msg)}
             />
           )}
@@ -4463,26 +4882,7 @@ export default function App() {
                   setVisualizerQuality(q);
                   saveSettings({ visualizerQuality: q });
                 }}
-                onEqBandChange={(idx, db) => {
-                  engine.setEqBand(idx, db);
-                  saveSettings({ eqGains: engine.getSnapshot().eqGains });
-                }}
-                onPresetSelect={(preset: EqPresetName) => {
-                  engine.setEqGains(EQ_PRESETS[preset].gains);
-                  saveSettings({ eqGains: EQ_PRESETS[preset].gains });
-                }}
-                onVolumeChange={(v) => {
-                  player.setVolume(v);
-                  saveSettings({ volume: v });
-                }}
-                onCrossfadeToggle={(enabled) => {
-                  player.setCrossfadeEnabled(enabled);
-                  saveSettings({ crossfadeEnabled: enabled });
-                }}
-                onCrossfadeSecondsChange={(sec) => {
-                  player.setCrossfadeSeconds(sec);
-                  saveSettings({ crossfadeSeconds: sec });
-                }}
+                onOpenExtendedMix={() => setExtendedMixOpen(true)}
                 onPlayTrack={(t) => void player.playTrack(t)}
                 onOpenAddToMenu={handleOpenAddToMenu}
                 onUpdateFurniture={handleUpdateFurniture}
@@ -4497,6 +4897,7 @@ export default function App() {
             <ErrorBoundary label="Jams & Social Messaging">
               <JamsAndSocialView
                 brandName={socialSettings.brandName}
+                audio={engine}
                 user={user}
                 authReady={authReady}
                 authError={authError}
@@ -4596,20 +4997,565 @@ export default function App() {
           {activeTab === 'repo' && !IS_TAURI_DESKTOP && <DesktopRepoView />}
         </main>
       </div>
+
+      {/* Desktop Bottom Transport Deck (md and up) — sits inside left/center column so Right Studio Rail stretches all the way to the bottom */}
+      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-3 lg:px-5 items-center justify-between gap-3 lg:gap-4">
+        {/* Left: Extended Horizontal Now Playing Track + Compact Quick Actions */}
+        <div
+          draggable={Boolean(currentTrack)}
+          onDragStart={(e) => {
+            if (!currentTrack) return;
+            if ((e.target as HTMLElement)?.closest('button, input, a')) {
+              e.preventDefault();
+              return;
+            }
+            setActiveDraggedTrack(currentTrack, 'now-playing');
+            const payload = serializeDraggedTrack({
+              trackId: currentTrack.id,
+              source: 'now-playing',
+            });
+            try {
+              e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+              e.dataTransfer.setData('text/plain', payload);
+              e.dataTransfer.effectAllowed = 'copyMove';
+            } catch {
+              // activeDraggedTrack handles drop reliably
+            }
+          }}
+          onDragEnd={() => {
+            clearActiveDraggedTrack();
+            setDraggingTrackTitle(null);
+          }}
+          onContextMenu={(e) => handleGoToTrackAlbum(currentTrack, e)}
+          className={`flex items-center gap-3 flex-[1.2] min-w-[260px] max-w-[560px] rounded-xl px-2.5 py-1.5 transition-all ${
+            currentTrack ? 'fazer-now-playing-deck cursor-grab shadow-lg' : ''
+          }`}
+          title={
+            currentTrack
+              ? 'Now Playing · Click title to locate album · Drag to any playlist · Right-click to go to album'
+              : undefined
+          }
+        >
+          <div
+            className={`w-12 h-12 rounded-lg bg-[#181B22] border-2 overflow-hidden shrink-0 flex items-center justify-center relative ${
+              currentTrack ? 'border-[#E08E45] shadow-md' : 'border-white/[0.08]'
+            }`}
+          >
+            {currentTrack?.artworkUrl ? (
+              <img
+                src={currentTrack.artworkUrl}
+                alt={currentTrack.album}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <Disc3 className={`w-5 h-5 ${currentTrack ? 'text-[#E08E45]' : 'text-[#4B5563]'}`} />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            {currentTrack && (
+              <div className="flex items-center gap-1.5 mb-0.5">
+                {effectivePlaying && (
+                  <span className="flex items-end gap-[2px] h-2.5 shrink-0" aria-hidden="true">
+                    <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar" />
+                    <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-1" />
+                    <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
+                    <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-3" />
+                  </span>
+                )}
+                <span className="text-[9px] font-mono font-bold uppercase tracking-widest text-[#E08E45]">
+                  {effectivePlaying ? 'Now Playing' : 'Paused'}
+                </span>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (currentTrack) handleGoToTrackAlbum(currentTrack);
+              }}
+              className={`block w-full text-left text-[15px] font-display font-bold truncate transition-colors leading-tight ${
+                showBlinkedMsg && currentTrackAttachedMessage
+                  ? 'text-[#E08E45]'
+                  : currentTrack
+                    ? 'text-white hover:text-[#E08E45]'
+                    : 'text-[#6B7280]'
+              }`}
+              title={
+                currentTrack
+                  ? currentTrackAttachedMessage
+                    ? `${currentTrack.title} — Note: “${currentTrackAttachedMessage}”`
+                    : `${currentTrack.title} — Click to locate album`
+                  : undefined
+              }
+            >
+              {currentTrack
+                ? showBlinkedMsg && currentTrackAttachedMessage
+                  ? `“${currentTrackAttachedMessage}”`
+                  : currentTrack.title
+                : 'Nothing playing'}
+            </button>
+            {currentTrack ? (
+              <div className="text-xs text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => handleVisitArtist(currentTrack.artist, null)}
+                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                  title={`Visit ${currentTrack.artist}`}
+                >
+                  {currentTrack.artist}
+                </button>
+                <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleVisitArtist(
+                      currentTrack.artist,
+                      (currentTrack.album || 'Singles & Loose Tracks').trim()
+                    )
+                  }
+                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                  title={`Album / Origin: ${getTrackOriginLabel(currentTrack).primary} (${currentTrack.sourceName})`}
+                >
+                  {getTrackOriginLabel(currentTrack).primary}
+                </button>
+              </div>
+            ) : (
+              <div className="text-xs text-[#9CA3AF] truncate mt-0.5">
+                Choose any song, video, image, YouTube link, or drop media files
+              </div>
+            )}
+          </div>
+
+          {currentTrack && (
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleQuickAddTrackToActiveMix(currentTrack)}
+                className="p-1 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
+                title="Add playing song to your active playlist mix"
+              >
+                <ListPlus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSendTrackToFaze(currentTrack)}
+                className="p-1 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
+                title="Send playing track to a FAZE user"
+              >
+                <Send className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setNoteEditorTarget({
+                    key: makeTrackNoteKey(currentTrack.id),
+                    targetType: 'track',
+                    targetId: currentTrack.id,
+                    title: currentTrack.title,
+                    subtitle: `${currentTrack.artist} · ${getTrackOriginLabel(currentTrack).primary}`,
+                    artistName: currentTrack.artist,
+                    albumName: currentTrack.album,
+                    sourceName: currentTrack.sourceName,
+                  })
+                }
+                className={`p-1 rounded hover:bg-white/10 transition-colors ${
+                  notesMap[makeTrackNoteKey(currentTrack.id)]
+                    ? 'text-[#E08E45]'
+                    : 'text-[#6B7280] hover:text-[#F3F4F6]'
+                }`}
+                title={
+                  notesMap[makeTrackNoteKey(currentTrack.id)]
+                    ? `Note: ${notesMap[makeTrackNoteKey(currentTrack.id)].body}`
+                    : 'Add note for this track'
+                }
+              >
+                <StickyNote className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleFavorite(currentTrack)}
+                className={`p-1 rounded hover:bg-white/10 transition-colors relative ${
+                  currentIsFav ? 'text-[#E08E45]' : 'text-[#6B7280] hover:text-[#F3F4F6]'
+                }`}
+                title={
+                  currentIsFav
+                    ? nativeLikeSyncMap[currentTrack.id]?.message || 'Liked in Favorites'
+                    : `Like & sync to ${currentTrack.sourceName} + Favorites`
+                }
+              >
+                <Heart className={`w-3.5 h-3.5 ${currentIsFav ? 'fill-current' : ''}`} />
+                {currentIsFav && nativeLikeSyncMap[currentTrack.id]?.status === 'synced' && (
+                  <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 absolute bottom-0 right-0 bg-[#111318] rounded-full" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleOpenAddToMenu(currentTrack, e.currentTarget.getBoundingClientRect());
+                }}
+                className="p-1 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/10 transition-colors"
+                title="Add to playlist, send to FAZE, visit artist, or note…"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Transport Controls + Extended Mix + Crossfade + Volume + Seek Scrubber */}
+        <div className="flex-[1.35] min-w-0 flex flex-col items-center gap-1.5">
+          <div className="flex items-center justify-center flex-wrap gap-2 lg:gap-2.5 w-full">
+            <button
+              type="button"
+              onClick={() => void player.prev()}
+              className="p-1.5 rounded-full text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+              aria-label="Previous track"
+            >
+              <SkipBack className="w-4 h-4 fill-current" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (currentTrack) {
+                  void player.togglePlayPause();
+                } else if (displayedTracks.length > 0) {
+                  void player.playTrack(displayedTracks[0]);
+                }
+              }}
+              className="w-8 h-8 rounded-full bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] flex items-center justify-center transition-colors shrink-0"
+              aria-label={effectivePlaying ? 'Pause' : 'Play'}
+            >
+              {effectivePlaying ? (
+                <Pause className="w-4 h-4 fill-current" />
+              ) : (
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void player.next()}
+              className="p-1.5 rounded-full text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+              aria-label="Next track"
+            >
+              <SkipForward className="w-4 h-4 fill-current" />
+            </button>
+
+            {/* Single Graphic-Switching Loop Button (exists in one place only: bottom bar) */}
+            {!inActiveJam && (
+              <button
+                type="button"
+                onClick={handleCycleRepeatMode}
+                className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                  queueSnap.repeatMode === 'one'
+                    ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                    : queueSnap.repeatMode === 'all'
+                      ? 'text-[#E08E45] bg-[#E08E45]/15 border-[#E08E45]/50'
+                      : 'text-[#6B7280] hover:text-[#F3F4F6] bg-[#151821] border-white/10'
+                }`}
+                title={
+                  queueSnap.repeatMode === 'one'
+                    ? 'Loop One (click to turn Loop Off)'
+                    : queueSnap.repeatMode === 'all'
+                      ? 'Loop All (click for Loop One)'
+                      : 'Loop Off (click for Loop All)'
+                }
+                aria-label={`Loop mode: ${queueSnap.repeatMode}`}
+              >
+                {queueSnap.repeatMode === 'one' ? (
+                  <Repeat1 className="w-3.5 h-3.5" />
+                ) : (
+                  <Repeat
+                    className={`w-3.5 h-3.5 ${queueSnap.repeatMode === 'off' ? 'opacity-50' : ''}`}
+                  />
+                )}
+              </button>
+            )}
+
+            {/* Single Graphic-Switching UI Size Button (exists in one place only: bottom bar) */}
+            <button
+              type="button"
+              onClick={handleCycleUiSizeMode}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                uiSizeMode !== 'standard'
+                  ? 'text-[#E08E45] bg-[#E08E45]/15 border-[#E08E45]/50'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6] bg-[#151821] border-white/10'
+              }`}
+              title={
+                uiSizeMode === 'compact'
+                  ? 'UI Size: Compact (click for Standard)'
+                  : uiSizeMode === 'large'
+                    ? 'UI Size: Large (click for Compact)'
+                    : 'UI Size: Standard (click for Large)'
+              }
+              aria-label={`UI size mode: ${uiSizeMode}`}
+            >
+              {uiSizeMode === 'compact' ? (
+                <List className="w-3.5 h-3.5" />
+              ) : uiSizeMode === 'large' ? (
+                <LayoutGrid className="w-3.5 h-3.5" />
+              ) : (
+                <Rows3 className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setExtendedMixOpen((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                extendedMixOpen ||
+                audioSnap.autoBeatMatch ||
+                Math.abs(audioSnap.playbackSpeed - 1) > 0.01 ||
+                Math.abs(audioSnap.toneShift) > 0.1 ||
+                audioSnap.eqGains.some((g) => Math.abs(g) > 0.1)
+                  ? 'bg-[#E08E45]/18 border-[#E08E45]/60 text-[#E08E45]'
+                  : 'bg-[#151821] border-white/10 text-[#9CA3AF] hover:text-[#F3F4F6] hover:border-white/20'
+              }`}
+              title="Open Extended Mixdown (10-Band EQ, Speed, Tone/Key Lock, Auto Beat Match, Reset)"
+              aria-expanded={extendedMixOpen}
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Extended Mix</span>
+              {audioSnap.autoBeatMatch && (
+                <span className="font-mono text-[10px] tabular-nums text-emerald-300">
+                  {audioSnap.targetBpm}
+                </span>
+              )}
+            </button>
+
+            {/* Crossfade & Volume moved right next to Play & Extended Mix */}
+            <div className="hidden xl:flex items-center gap-1.5 pl-2 ml-0.5 border-l border-white/[0.08] text-[11px] text-[#9CA3AF] shrink-0">
+              <label className="inline-flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={audioSnap.crossfadeEnabled}
+                  onChange={(e) => {
+                    player.setCrossfadeEnabled(e.target.checked);
+                    saveSettings({ crossfadeEnabled: e.target.checked });
+                  }}
+                  className="accent-[#E08E45]"
+                />
+                <span>Crossfade</span>
+              </label>
+              <input
+                type="range"
+                min={1}
+                max={15}
+                value={audioSnap.crossfadeSeconds}
+                onChange={(e) => {
+                  const sec = Number(e.target.value);
+                  player.setCrossfadeSeconds(sec);
+                  saveSettings({ crossfadeSeconds: sec });
+                }}
+                className="studio-slider w-14"
+                aria-label="Crossfade duration seconds"
+              />
+              <span className="font-mono tabular-nums text-[10px] w-5 text-[#D1D5DB]">
+                {audioSnap.crossfadeSeconds}s
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 pl-2 border-l border-white/[0.08] shrink-0">
+              <button
+                type="button"
+                onClick={() => player.setMuted(!audioSnap.muted)}
+                className="text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+                aria-label={audioSnap.muted ? 'Unmute' : 'Mute'}
+              >
+                {audioSnap.muted || audioSnap.volume === 0 ? (
+                  <VolumeX className="w-4 h-4" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
+                onChange={(e) => {
+                  const v = Number(e.target.value) / 100;
+                  if (audioSnap.muted && v > 0) player.setMuted(false);
+                  player.setVolume(v);
+                  saveSettings({ volume: v });
+                }}
+                className="studio-slider w-20"
+                aria-label="Master Volume"
+              />
+            </div>
+          </div>
+
+          <div className="w-full flex items-center gap-2.5">
+            <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-10 text-right">
+              {formatClock(
+                scrubValue !== null && timePos.duration > 0
+                  ? (scrubValue / 1000) * timePos.duration
+                  : timePos.currentTime
+              )}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              value={scrubValue ?? progressValue}
+              disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
+              onPointerDown={(e) => {
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore if pointer capture is unsupported
+                }
+              }}
+              onChange={(e) => {
+                const nextVal = Number(e.target.value);
+                scrubValueRef.current = nextVal;
+                setScrubValue(nextVal);
+              }}
+              onPointerUp={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              onPointerCancel={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              onKeyUp={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              onBlur={() => {
+                if (scrubValueRef.current !== null && timePos.duration > 0) {
+                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
+                  scrubValueRef.current = null;
+                  setScrubValue(null);
+                  player.seek(targetSec);
+                }
+              }}
+              className="studio-slider flex-1"
+              aria-label="Seek timeline"
+            />
+            <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-10">
+              {currentTrack?.isLiveStream ? 'LIVE' : formatClock(timePos.duration)}
+            </span>
+          </div>
+        </div>
+      </footer>
+      </div>
+
+      {/* Full-Height 3-Section Right Studio Rail: Connected Sources (Top), Ad / Inline Replaced Video (Middle), Online Users to Bottom Edge (Bottom) */}
+      <RightStudioRail
+        providers={player.getProviders()}
+        getSourceTrackCount={(id) => player.getTracksForSource(id).length}
+        isSourceEnabled={(id) => player.isSourceEnabled(id)}
+        onToggleSourceEnabled={(id) => player.toggleSourceEnabled(id)}
+        sourceFilterId={
+          activeTab === 'library' && !activePlaylistId && !viewingHistory ? sourceFilterId : null
+        }
+        onSelectSourceFilter={(id) => {
+          setActivePlaylistId(null);
+          setViewingHistory(false);
+          setSelectedArtist(null);
+          setSelectedAlbum(null);
+          setSourceFilterId(id);
+          setActiveTab('library');
+        }}
+        onOpenSourcesManager={() => setActiveTab('sources')}
+        onImportFiles={() => void handlePickFiles()}
+        onImportFolder={() => void handlePickFolder()}
+        showYtDrawer={showYtDrawer}
+        onToggleYtDrawer={() => setShowYtDrawer((v) => !v)}
+        ytLinkInput={ytLinkInput}
+        onYtLinkInputChange={setYtLinkInput}
+        ytAdding={ytAdding}
+        onPasteYtClipboard={() => {
+          if (navigator.clipboard?.readText) {
+            void navigator.clipboard
+              .readText()
+              .then((text) => {
+                if (text.trim()) {
+                  setYtLinkInput((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+                } else {
+                  showNotice('Clipboard is empty — paste link with Ctrl+V / Cmd+V', 'warning');
+                }
+              })
+              .catch(() => {
+                showNotice('Paste link directly into the box with Ctrl+V / Cmd+V', 'info');
+              });
+          } else {
+            showNotice('Paste link directly into the box with Ctrl+V / Cmd+V', 'info');
+          }
+        }}
+        onAddYouTubeLinks={(mode) => void handleAddYouTubeLinks(mode)}
+        onOpenYouTubeHistoryImport={() => ytHistoryInputRef.current?.click()}
+        engine={engine}
+        audioSnap={audioSnap}
+        ytController={player.youtube}
+        ytSnap={ytSnap}
+        bgDirectVideoTrack={player.getActiveDirectVideoTrack()}
+        bgYtVideoTrack={player.getActiveYouTubeTrack()}
+        bgVideoExpanded={bgVideoExpanded}
+        onExpandBgVideo={() => setBgVideoExpanded(true)}
+        ytInlineSlotRef={ytInlineSlotRef}
+        videoEndAction={videoLoopSnap.endAction}
+        onSetVideoEndAction={(action) => player.setVideoEndAction(action)}
+        onToggleVideoShuffle={() => player.toggleVideoShuffle()}
+        onStopDirectBgVideo={() => {
+          setBgVideoExpanded(false);
+          engine.stopBackgroundVideo();
+        }}
+        onStopYtBgVideo={() => {
+          setBgVideoExpanded(false);
+          player.youtube.hardStop();
+        }}
+        onSendTrackToFaze={handleSendTrackToFaze}
+        adPlaying={ytSnap.commercialDetected}
+        publicProfiles={publicProfiles}
+        myUid={user?.uid ?? null}
+        isUserOnline={Boolean(user)}
+        onSignInRequest={() => setAuthModalOpen(true)}
+        onOpenProxyRoom={handleOpenProxyRoom}
+      />
+      </div>
       )}
 
-      {/* Floating YouTube Video & Commercial-Fade PiP Deck (auto-switches to Visualizer/Chat when video finishes) */}
+      {/* Floating YouTube Video & Commercial-Fade PiP Deck (docks cleanly into RightStudioRail middle slot when replaced by music on desktop) */}
       <YouTubeDock
         controller={player.youtube}
         snapshot={ytSnap}
         currentTrack={ytSnap.backgroundVisualOnly ? player.getActiveYouTubeTrack() : currentTrack}
-        onStop={() => player.youtube.hardStop()}
+        musicDucked={audioSnap.musicDucked}
+        videoRepeatMode={videoLoopSnap.repeatMode}
+        videoLoopCount={videoLoopSnap.loopCount}
+        videoEndAction={videoLoopSnap.endAction}
+        inActiveJam={inActiveJam}
+        onCycleVideoRepeatMode={handleCycleVideoRepeatMode}
+        onSetVideoLoopCount={handleSetVideoLoopCount}
+        onSetVideoEndAction={(action) => player.setVideoEndAction(action)}
+        onToggleVideoShuffle={() => player.toggleVideoShuffle()}
+        onStop={() => {
+          setBgVideoExpanded(false);
+          player.youtube.hardStop();
+        }}
         onVideoEnded={() => setActiveTab('visualizer')}
         onSendTrackToFaze={handleSendTrackToFaze}
         onVideoDisplayChange={setYtVideoDisplay}
+        inlineSlotRef={ytInlineSlotRef}
+        inlineDocked={isDesktopViewport && !bgVideoExpanded && ytSnap.backgroundVisualOnly && !audioSnap.bgVideoActive}
       />
 
-      {/* Unified Floating Media Viewer Dock (suppressed only when Reduced Chameleon Single Stage directly hosts the <video> element) */}
+      {/* Unified Floating Media Viewer Dock (suppressed when Reduced Chameleon Single Stage or RightStudioRail middle slot hosts the background video) */}
       {!(compactChameleon && minimalStageOwnsVideo) && (
       <MediaViewerDock
         engine={engine}
@@ -4627,6 +5573,7 @@ export default function App() {
           setActiveImageUrl(null);
         }}
         onStopVideo={() => {
+          setBgVideoExpanded(false);
           if (engine.getSnapshot().bgVideoActive) {
             engine.stopBackgroundVideo();
           } else {
@@ -4637,10 +5584,18 @@ export default function App() {
         onSendTrackToFaze={handleSendTrackToFaze}
         repeatMode={queueSnap.repeatMode}
         loopCount={queueSnap.loopCount}
+        videoRepeatMode={videoLoopSnap.repeatMode}
+        videoLoopCount={videoLoopSnap.loopCount}
+        videoEndAction={videoLoopSnap.endAction}
         inActiveJam={inActiveJam}
         onCycleRepeatMode={handleCycleRepeatMode}
         onSetLoopCount={handleSetLoopCount}
+        onCycleVideoRepeatMode={handleCycleVideoRepeatMode}
+        onSetVideoLoopCount={handleSetVideoLoopCount}
+        onSetVideoEndAction={(action) => player.setVideoEndAction(action)}
+        onToggleVideoShuffle={() => player.toggleVideoShuffle()}
         onVideoDisplayChange={setMediaVideoDisplay}
+        suppressInlineBgVideo={isDesktopViewport && !bgVideoExpanded && audioSnap.bgVideoActive}
       />
       )}
 
@@ -4752,6 +5707,7 @@ export default function App() {
           onPlayTrack={(t, list) =>
             void (list && list.length > 0 ? player.playTrackInList(t, list) : player.playTrack(t))
           }
+          onGoToAlbum={(t) => handleGoToTrackAlbum(t)}
           savedPlaylists={savedPlaylists}
           activeQueuePlaylistId={activeQueuePlaylistId}
           activeJam={activeJam}
@@ -5069,7 +6025,7 @@ export default function App() {
         onJoinWindowStream={(mode) => handleJoinWindowStream(mode, activeStreamInvite)}
       />
 
-      {/* Unified Sign-In & FAZE Accounts Modal */}
+      {/* Unified Sign-In, Taste Questions & FAZE Accounts Modal */}
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
@@ -5078,6 +6034,26 @@ export default function App() {
         authError={authError}
         savedAccounts={savedAccounts}
         activeAccount={activeAccount}
+        tasteProfile={tasteProfile}
+        onSaveTasteProfile={(nextProfile, startNow) => {
+          const saved = saveTasteProfile(nextProfile);
+          setTasteProfile(saved);
+          if (startNow) {
+            const pick = pickTrackForListeningPleasure(catalog, saved, listeningExcludedRef.current);
+            if (pick) {
+              listeningExcludedRef.current.add(pick.track.id);
+              listeningAutoStartedRef.current = true;
+              const ordered = subjectiveRandomizeTracks(
+                catalog.filter((t) => t.mediaKind !== 'image'),
+                saved,
+                pick.track
+              );
+              const withoutPick = ordered.filter((t) => t.id !== pick.track.id);
+              void player.playTrackList([pick.track, ...withoutPick], 0, { forceMode: 'playlist' });
+              setListeningPopup(pick);
+            }
+          }
+        }}
         onSignInGoogle={handleSignIn}
         onSignInRedirect={handleSignInRedirect}
         onSignInEmail={handleSignInEmail}
@@ -5087,6 +6063,61 @@ export default function App() {
         onSwitchAccount={handleSwitchAccount}
         onRemoveAccount={handleRemoveAccount}
         onClearAuthError={() => setAuthError(null)}
+      />
+
+      {/* Messaging-Style "For Your Listening Pleasure" Recommendation Popup */}
+      <ListeningPleasurePopup
+        pick={listeningPopup}
+        onDismiss={() => setListeningPopup(null)}
+        onTryAnother={() => {
+          const pick = pickTrackForListeningPleasure(catalog, tasteProfile, listeningExcludedRef.current);
+          if (!pick) {
+            listeningExcludedRef.current.clear();
+            const retry = pickTrackForListeningPleasure(catalog, tasteProfile);
+            if (!retry) return;
+            listeningExcludedRef.current.add(retry.track.id);
+            void player.playTrack(retry.track);
+            setListeningPopup(retry);
+            return;
+          }
+          listeningExcludedRef.current.add(pick.track.id);
+          void player.playTrack(pick.track);
+          setListeningPopup(pick);
+        }}
+        onEditTaste={() => {
+          setTasteProfile((prev) => ({ ...prev, completed: false }));
+          setAuthModalOpen(true);
+        }}
+      />
+
+      {/* Track Recovery & Duplicate Crawler Studio */}
+      <TrackRecoveryDrawer
+        open={trackRecoveryOpen}
+        onClose={() => setTrackRecoveryOpen(false)}
+        catalog={catalog}
+        currentTrack={currentTrack}
+        isPlaying={effectivePlaying}
+        currentTimeSec={timePos.currentTime}
+        resolveRawFile={(id) => localProvider.resolveRawFile(id)}
+        onAuditionTrack={async (track, seekSec) => {
+          await player.playTrack(track, { crossfade: false, startAt: seekSec ?? 0 });
+          if (seekSec && seekSec > 0.5) {
+            window.setTimeout(() => player.seek(seekSec), 280);
+          }
+        }}
+        onTogglePlayPause={() => void player.togglePlayPause()}
+        onApplyLabel={async (override) => {
+          await player.applyTrackLabel(override);
+          showNotice(`Saved label: ${override.artist} / ${override.album} / ${override.title}`);
+        }}
+        onDeleteTrack={async (track) => {
+          await player.deleteTrackFromLibrary(track.id);
+          showNotice(`Removed "${track.title}" from library`);
+        }}
+        onRestoreTrack={async (trackId) => {
+          await player.restoreDeletedTrack(trackId);
+        }}
+        onNotify={(msg, tone) => showNotice(msg, tone)}
       />
 
       {/* Live Top-Right Floating Notification Banner (Incoming Drop / Peer Came Online / Stream Requested) */}
@@ -5252,413 +6283,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Desktop Bottom Transport Deck (md and up) */}
-      {!compactChameleon && (
-      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-4 lg:px-6 items-center justify-between gap-4 lg:gap-6">
-        {/* Left: Now Playing Track, Clickable Artist + Album/Source Origin & Quick Actions */}
-        <div
-          draggable={Boolean(currentTrack)}
-          onDragStart={(e) => {
-            if (!currentTrack) return;
-            setActiveDraggedTrack(currentTrack, 'now-playing');
-            const payload = serializeDraggedTrack({
-              trackId: currentTrack.id,
-              source: 'now-playing',
-            });
-            e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-            e.dataTransfer.setData('text/plain', payload);
-          }}
-          onDragEnd={() => {
-            clearActiveDraggedTrack();
-            setDraggingTrackTitle(null);
-          }}
-          className={`flex items-center gap-3.5 w-88 shrink-0 min-w-0 ${currentTrack ? 'cursor-grab' : ''}`}
-          title={currentTrack ? 'Drag anywhere in window for AI similar-song mixing' : undefined}
-        >
-          <div className="w-12 h-12 rounded-lg bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
-            {currentTrack?.artworkUrl ? (
-              <img
-                src={currentTrack.artworkUrl}
-                alt={currentTrack.album}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <Disc3 className="w-5 h-5 text-[#4B5563]" />
-            )}
-          </div>
-          <div className="min-w-0 flex-1">
-            <div
-              className={`text-sm font-medium truncate transition-colors ${
-                showBlinkedMsg && currentTrackAttachedMessage
-                  ? 'text-[#E08E45]'
-                  : 'text-[#F3F4F6]'
-              }`}
-              title={
-                currentTrack
-                  ? currentTrackAttachedMessage
-                    ? `${currentTrack.title} — Note: “${currentTrackAttachedMessage}”`
-                    : currentTrack.title
-                  : undefined
-              }
-            >
-              {currentTrack
-                ? showBlinkedMsg && currentTrackAttachedMessage
-                  ? `“${currentTrackAttachedMessage}”`
-                  : currentTrack.title
-                : 'Nothing playing'}
-            </div>
-            {currentTrack ? (
-              <div className="text-xs text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => handleVisitArtist(currentTrack.artist, null)}
-                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                  title={`Visit ${currentTrack.artist}`}
-                >
-                  {currentTrack.artist}
-                </button>
-                <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleVisitArtist(
-                      currentTrack.artist,
-                      (currentTrack.album || 'Singles & Loose Tracks').trim()
-                    )
-                  }
-                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                  title={`Album / Origin: ${getTrackOriginLabel(currentTrack).primary} (${currentTrack.sourceName})`}
-                >
-                  {getTrackOriginLabel(currentTrack).primary}
-                </button>
-                {currentTrack.sourceName &&
-                  !getTrackOriginLabel(currentTrack)
-                    .primary.toLowerCase()
-                    .includes(currentTrack.sourceName.toLowerCase()) && (
-                    <>
-                      <span className="text-[#4B5563] shrink-0 hidden sm:inline" aria-hidden="true">·</span>
-                      <span className="text-[#6B7280] shrink-0 hidden sm:inline">
-                        {currentTrack.sourceName}
-                      </span>
-                    </>
-                  )}
-              </div>
-            ) : (
-              <div className="text-xs text-[#9CA3AF] truncate mt-0.5">
-                Choose any song, video, image, YouTube link, or drop media files
-              </div>
-            )}
-          </div>
-
-          {currentTrack && (
-            <div className="flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => handleQuickAddTrackToActiveMix(currentTrack)}
-                className="p-1.5 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
-                title="Add playing song to your active playlist mix"
-              >
-                <ListPlus className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSendTrackToFaze(currentTrack)}
-                className="p-1.5 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
-                title="Send playing track to a FAZE user"
-              >
-                <Send className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setNoteEditorTarget({
-                    key: makeTrackNoteKey(currentTrack.id),
-                    targetType: 'track',
-                    targetId: currentTrack.id,
-                    title: currentTrack.title,
-                    subtitle: `${currentTrack.artist} · ${getTrackOriginLabel(currentTrack).primary}`,
-                    artistName: currentTrack.artist,
-                    albumName: currentTrack.album,
-                    sourceName: currentTrack.sourceName,
-                  })
-                }
-                className={`p-1.5 rounded hover:bg-white/10 transition-colors ${
-                  notesMap[makeTrackNoteKey(currentTrack.id)]
-                    ? 'text-[#E08E45]'
-                    : 'text-[#6B7280] hover:text-[#F3F4F6]'
-                }`}
-                title={
-                  notesMap[makeTrackNoteKey(currentTrack.id)]
-                    ? `Note: ${notesMap[makeTrackNoteKey(currentTrack.id)].body}`
-                    : 'Add note for this track'
-                }
-              >
-                <StickyNote className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleToggleFavorite(currentTrack)}
-                className={`p-1.5 rounded hover:bg-white/10 transition-colors relative ${
-                  currentIsFav ? 'text-[#E08E45]' : 'text-[#6B7280] hover:text-[#F3F4F6]'
-                }`}
-                title={
-                  currentIsFav
-                    ? nativeLikeSyncMap[currentTrack.id]?.message || 'Liked in Favorites'
-                    : `Like & sync to ${currentTrack.sourceName} + Favorites`
-                }
-              >
-                <Heart className={`w-4 h-4 ${currentIsFav ? 'fill-current' : ''}`} />
-                {currentIsFav && nativeLikeSyncMap[currentTrack.id]?.status === 'synced' && (
-                  <CheckCircle2 className="w-2.5 h-2.5 text-emerald-400 absolute bottom-0.5 right-0.5 bg-[#111318] rounded-full" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleOpenAddToMenu(currentTrack, e.currentTarget.getBoundingClientRect());
-                }}
-                className="p-1.5 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/10 transition-colors"
-                title="Add to playlist, send to FAZE, visit artist, or note…"
-              >
-                <MoreHorizontal className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Center: Transport Controls + Seek Scrubber */}
-        <div className="flex-1 max-w-xl flex flex-col items-center gap-1.5">
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => void player.prev()}
-              className="p-1.5 rounded-full text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
-              aria-label="Previous track"
-            >
-              <SkipBack className="w-4 h-4 fill-current" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (currentTrack) {
-                  void player.togglePlayPause();
-                } else if (displayedTracks.length > 0) {
-                  void player.playTrack(displayedTracks[0]);
-                }
-              }}
-              className="w-9 h-9 rounded-full bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] flex items-center justify-center transition-colors"
-              aria-label={effectivePlaying ? 'Pause' : 'Play'}
-            >
-              {effectivePlaying ? (
-                <Pause className="w-4 h-4 fill-current" />
-              ) : (
-                <Play className="w-4 h-4 fill-current ml-0.5" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => void player.next()}
-              className="p-1.5 rounded-full text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
-              aria-label="Next track"
-            >
-              <SkipForward className="w-4 h-4 fill-current" />
-            </button>
-            {!inActiveJam && (
-              <div className="inline-flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={handleCycleRepeatMode}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    queueSnap.repeatMode !== 'off'
-                      ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
-                      : 'text-[#6B7280] hover:text-[#F3F4F6] border border-transparent'
-                  }`}
-                  title={
-                    queueSnap.repeatMode === 'one'
-                      ? 'Loop One (click to turn Loop Off)'
-                      : queueSnap.repeatMode === 'all'
-                        ? 'Loop All (click for Loop One)'
-                        : 'Loop Off (click for Loop All)'
-                  }
-                  aria-label={`Loop mode: ${queueSnap.repeatMode}`}
-                >
-                  {queueSnap.repeatMode === 'one' ? (
-                    <Repeat1 className="w-3.5 h-3.5" />
-                  ) : (
-                    <Repeat className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {queueSnap.repeatMode === 'one'
-                      ? '1'
-                      : queueSnap.repeatMode === 'all'
-                        ? 'All'
-                        : 'Off'}
-                  </span>
-                </button>
-                {queueSnap.repeatMode !== 'off' && (
-                  <label
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#12151C] border border-white/10 text-[11px]"
-                    title="Loop times (0 = infinite)"
-                  >
-                    <span className="font-mono text-[10px] text-[#6B7280]">×</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={999}
-                      value={queueSnap.loopCount}
-                      onChange={(e) => {
-                        const raw = Number(e.target.value);
-                        handleSetLoopCount(Number.isFinite(raw) ? raw : 0);
-                      }}
-                      className="w-10 bg-transparent font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none"
-                      aria-label="Loop times (0 for infinite)"
-                    />
-                    <span className="font-mono text-[10px] text-[#E08E45] whitespace-nowrap">
-                      {queueSnap.loopCount === 0
-                        ? '∞'
-                        : queueSnap.loopsRemaining !== null
-                          ? `${queueSnap.loopsRemaining}`
-                          : ''}
-                    </span>
-                  </label>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="w-full flex items-center gap-3">
-            <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-10 text-right">
-              {formatClock(
-                scrubValue !== null && timePos.duration > 0
-                  ? (scrubValue / 1000) * timePos.duration
-                  : timePos.currentTime
-              )}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={1000}
-              value={scrubValue ?? progressValue}
-              disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
-              onPointerDown={(e) => {
-                try {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                } catch {
-                  // Ignore if pointer capture is unsupported
-                }
-              }}
-              onChange={(e) => {
-                const nextVal = Number(e.target.value);
-                scrubValueRef.current = nextVal;
-                setScrubValue(nextVal);
-              }}
-              onPointerUp={() => {
-                if (scrubValueRef.current !== null && timePos.duration > 0) {
-                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
-                  scrubValueRef.current = null;
-                  setScrubValue(null);
-                  player.seek(targetSec);
-                }
-              }}
-              onPointerCancel={() => {
-                if (scrubValueRef.current !== null && timePos.duration > 0) {
-                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
-                  scrubValueRef.current = null;
-                  setScrubValue(null);
-                  player.seek(targetSec);
-                }
-              }}
-              onKeyUp={() => {
-                if (scrubValueRef.current !== null && timePos.duration > 0) {
-                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
-                  scrubValueRef.current = null;
-                  setScrubValue(null);
-                  player.seek(targetSec);
-                }
-              }}
-              onBlur={() => {
-                if (scrubValueRef.current !== null && timePos.duration > 0) {
-                  const targetSec = (scrubValueRef.current / 1000) * timePos.duration;
-                  scrubValueRef.current = null;
-                  setScrubValue(null);
-                  player.seek(targetSec);
-                }
-              }}
-              className="studio-slider flex-1"
-              aria-label="Seek timeline"
-            />
-            <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF] w-10">
-              {currentTrack?.isLiveStream ? 'LIVE' : formatClock(timePos.duration)}
-            </span>
-          </div>
-        </div>
-
-        {/* Right: Crossfade Quick Control & Master Volume */}
-        <div className="flex items-center gap-5 shrink-0">
-          <div className="hidden xl:flex items-center gap-2 text-xs text-[#9CA3AF]">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={audioSnap.crossfadeEnabled}
-                onChange={(e) => {
-                  player.setCrossfadeEnabled(e.target.checked);
-                  saveSettings({ crossfadeEnabled: e.target.checked });
-                }}
-                className="accent-[#E08E45]"
-              />
-              <span>Crossfade</span>
-            </label>
-            <input
-              type="range"
-              min={1}
-              max={15}
-              value={audioSnap.crossfadeSeconds}
-              onChange={(e) => {
-                const sec = Number(e.target.value);
-                player.setCrossfadeSeconds(sec);
-                saveSettings({ crossfadeSeconds: sec });
-              }}
-              className="studio-slider w-16"
-              aria-label="Crossfade duration seconds"
-            />
-            <span className="font-mono tabular-nums text-[11px] w-6 text-[#D1D5DB]">
-              {audioSnap.crossfadeSeconds}s
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => player.setMuted(!audioSnap.muted)}
-              className="text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
-              aria-label={audioSnap.muted ? 'Unmute' : 'Mute'}
-            >
-              {audioSnap.muted || audioSnap.volume === 0 ? (
-                <VolumeX className="w-4 h-4" />
-              ) : (
-                <Volume2 className="w-4 h-4" />
-              )}
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
-              onChange={(e) => {
-                const v = Number(e.target.value) / 100;
-                if (audioSnap.muted && v > 0) player.setMuted(false);
-                player.setVolume(v);
-                saveSettings({ volume: v });
-              }}
-              className="studio-slider w-24"
-              aria-label="Master Volume"
-            />
-          </div>
-        </div>
-      </footer>
-      )}
+      {/* Desktop Bottom Transport Deck lives inside the Left/Center column beside the full-height Right Studio Rail */}
 
       {/* Mobile Compact Player Strip + Expandable Controls + 5-Tab Thumb Navigation Bar (< md / < lg) */}
       {!compactChameleon && (
@@ -5756,30 +6381,57 @@ export default function App() {
                   </div>
 
                   <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setExtendedMixOpen((v) => !v)}
+                      className={`min-h-[40px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 ${
+                        extendedMixOpen || audioSnap.autoBeatMatch
+                          ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
+                          : 'text-[#9CA3AF] bg-[#151821]'
+                      }`}
+                      aria-label="Open Extended Mixdown"
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      <span>Mix</span>
+                    </button>
                     {!inActiveJam && (
                       <button
                         type="button"
                         onClick={handleCycleRepeatMode}
-                        className={`min-h-[40px] px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 ${
-                          queueSnap.repeatMode !== 'off'
-                            ? 'text-[#E08E45] bg-[#E08E45]/12 border border-[#E08E45]/40'
-                            : 'text-[#9CA3AF] bg-[#151821]'
+                        className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg inline-flex items-center justify-center border ${
+                          queueSnap.repeatMode === 'one'
+                            ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                            : queueSnap.repeatMode === 'all'
+                              ? 'text-[#E08E45] bg-[#E08E45]/15 border-[#E08E45]/50'
+                              : 'text-[#6B7280] bg-[#151821] border-white/10'
                         }`}
+                        aria-label={`Loop mode: ${queueSnap.repeatMode}`}
                       >
                         {queueSnap.repeatMode === 'one' ? (
-                          <Repeat1 className="w-3.5 h-3.5" />
+                          <Repeat1 className="w-4 h-4" />
                         ) : (
-                          <Repeat className="w-3.5 h-3.5" />
+                          <Repeat className="w-4 h-4" />
                         )}
-                        <span>
-                          {queueSnap.repeatMode === 'one'
-                            ? 'Loop 1'
-                            : queueSnap.repeatMode === 'all'
-                              ? 'Loop All'
-                              : 'Loop Off'}
-                        </span>
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={handleCycleUiSizeMode}
+                      className={`min-h-[40px] min-w-[40px] px-2.5 rounded-lg inline-flex items-center justify-center border ${
+                        uiSizeMode !== 'standard'
+                          ? 'text-[#E08E45] bg-[#E08E45]/15 border-[#E08E45]/50'
+                          : 'text-[#9CA3AF] bg-[#151821] border-white/10'
+                      }`}
+                      aria-label={`UI size mode: ${uiSizeMode}`}
+                    >
+                      {uiSizeMode === 'compact' ? (
+                        <List className="w-4 h-4" />
+                      ) : uiSizeMode === 'large' ? (
+                        <LayoutGrid className="w-4 h-4" />
+                      ) : (
+                        <Rows3 className="w-4 h-4" />
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setMobileDrawerOpen(true)}
@@ -5807,8 +6459,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setMobilePlayerExpanded((v) => !v)}
+                onContextMenu={(e) => handleGoToTrackAlbum(currentTrack, e)}
                 className="flex items-center gap-2.5 min-w-0 flex-1 text-left min-h-[44px]"
                 aria-label="Toggle playback scrubber and track actions"
+                title={currentTrack ? 'Right-click to go to album' : undefined}
               >
                 <div className="w-10 h-10 rounded-lg bg-[#181B22] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center">
                   {currentTrack?.artworkUrl ? (
@@ -6227,6 +6881,189 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Floating Extended Mixdown Window (10-Band EQ, Speed, Tone/Key Lock, Auto Beat Match, Reset) */}
+      <ExtendedMixPopover
+        open={extendedMixOpen}
+        onClose={() => setExtendedMixOpen(false)}
+        snapshot={audioSnap}
+        onEqBandChange={(idx, db) => {
+          engine.setEqBand(idx, db);
+          saveSettings({ eqGains: engine.getSnapshot().eqGains });
+        }}
+        onPresetSelect={(preset: EqPresetName) => {
+          engine.setEqGains(EQ_PRESETS[preset].gains);
+          saveSettings({ eqGains: EQ_PRESETS[preset].gains });
+        }}
+        onVolumeChange={(v) => {
+          player.setVolume(v);
+          saveSettings({ volume: v });
+        }}
+        onCrossfadeToggle={(enabled) => {
+          player.setCrossfadeEnabled(enabled);
+          saveSettings({ crossfadeEnabled: enabled });
+        }}
+        onCrossfadeSecondsChange={(sec) => {
+          player.setCrossfadeSeconds(sec);
+          saveSettings({ crossfadeSeconds: sec });
+        }}
+        onSpeedChange={(spd) => player.setPlaybackSpeed(spd)}
+        onToneShiftChange={(tone) => player.setToneShift(tone)}
+        onPreserveToneToggle={(preserve) => player.setPreserveTone(preserve)}
+        onAutoBeatMatchToggle={(enabled) => player.setAutoBeatMatch(enabled)}
+        onTargetBpmChange={(bpm) => player.setTargetBpm(bpm)}
+        onResetMixdown={handleResetMixdown}
+      />
+
+      {/* Global Floating Playlist Drop Dock — appears whenever dragging a track from Play Bar, Queue, or Library */}
+      {activeDragged && (
+        <div
+          aria-label="Drop song onto playlist"
+          onDragOver={(e) => {
+            if (isTrackDragEvent(e.dataTransfer)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            clearActiveDraggedTrack();
+            setDockHoverTarget(null);
+          }}
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-[80] w-[min(780px,calc(100vw-24px))] rounded-xl bg-[#111318]/98 border-2 border-[#E08E45]/70 shadow-[0_24px_64px_rgba(0,0,0,0.82)] px-3.5 py-2.5 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-display font-semibold text-[#F3F4F6] min-w-0 truncate">
+              <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
+              <span className="truncate">
+                Drop &ldquo;{activeDragged.track.title}&rdquo; onto any playlist:
+              </span>
+            </span>
+            <span className="text-[10px] font-mono uppercase text-[#9CA3AF] shrink-0">
+              {activeDragged.source === 'queue'
+                ? 'From Queue'
+                : activeDragged.source === 'now-playing'
+                  ? 'From Play Bar'
+                  : 'Track Drag'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 max-h-28 overflow-y-auto">
+            {savedPlaylists.map((pl) => {
+              const isOver = dockHoverTarget === pl.id;
+              return (
+                <div
+                  key={`float-drop-${pl.id}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (dockHoverTarget !== pl.id) setDockHoverTarget(pl.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dockHoverTarget === pl.id) setDockHoverTarget(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const dragged = activeDragged.track;
+                    clearActiveDraggedTrack();
+                    setDockHoverTarget(null);
+                    handleAddTrackToPlaylist(pl.id, dragged, { triggerAi: true });
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border transition-colors ${
+                    isOver
+                      ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold scale-[1.02]'
+                      : 'bg-[#171B24] border-white/12 text-[#E5E7EB]'
+                  }`}
+                >
+                  <ListMusic className="w-3.5 h-3.5 shrink-0" />
+                  <span className="max-w-[150px] truncate">{pl.name}</span>
+                  <span className={`font-mono text-[10px] tabular-nums ${isOver ? 'text-[#0B0C0E]/80' : 'text-[#9CA3AF]'}`}>
+                    {pl.tracks.length}
+                  </span>
+                </div>
+              );
+            })}
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (dockHoverTarget !== '__new__') setDockHoverTarget('__new__');
+              }}
+              onDragLeave={() => {
+                if (dockHoverTarget === '__new__') setDockHoverTarget(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const dragged = activeDragged.track;
+                clearActiveDraggedTrack();
+                setDockHoverTarget(null);
+                handleDropTrackToNewPlaylist(dragged);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-dashed transition-colors ${
+                dockHoverTarget === '__new__'
+                  ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold scale-[1.02]'
+                  : 'bg-[#E08E45]/12 border-[#E08E45]/70 text-[#E08E45] font-medium'
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>+ Create New Playlist</span>
+            </div>
+
+            {activeDragged.source !== 'queue' && activeDragged.source !== 'now-playing' && (
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (dockHoverTarget !== '__queue__') setDockHoverTarget('__queue__');
+                }}
+                onDragLeave={() => {
+                  if (dockHoverTarget === '__queue__') setDockHoverTarget(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const dragged = activeDragged.track;
+                  clearActiveDraggedTrack();
+                  setDockHoverTarget(null);
+                  if (dragged.mediaKind !== 'image') {
+                    player.queueUpNext(dragged);
+                    setQueueSnap(player.getQueueSnapshot());
+                    showNotice(`Added "${dragged.title}" up next`);
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border transition-colors ${
+                  dockHoverTarget === '__queue__'
+                    ? 'bg-emerald-400 border-emerald-400 text-[#0B0C0E] font-semibold'
+                    : 'bg-[#171B24] border-emerald-400/40 text-emerald-300'
+                }`}
+              >
+                <ListPlus className="w-3.5 h-3.5 shrink-0" />
+                <span>Queue Up Next</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Window Edge-Snapping Rails (active whenever not fullscreen) */}
+      <WindowEdgeSnapper
+        snapEdge={snapEdge}
+        onChangeSnapEdge={setSnapEdge}
+        disabled={nativeFullscreen || miniVisualsFullscreen}
+      />
+
+      {/* Application Tray Mouseover Back / Stop / Forward Popup Widget */}
+      <TrayHoverWidget
+        currentTrack={currentTrack}
+        playing={effectivePlaying}
+        onBack={() => void player.prev()}
+        onStop={() => player.stopPlayback()}
+        onForward={() => void player.next()}
+      />
 
       {/* Subtle Toast Notification */}
       {notice && (

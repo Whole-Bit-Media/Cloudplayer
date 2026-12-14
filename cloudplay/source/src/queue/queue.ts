@@ -119,6 +119,18 @@ export class PlayQueue {
   }
 
   /**
+   * Scopes the active queue pool to a genre/category list while PRESERVING
+   * the user's current playMode (playlist / random / sources), repeatMode, and loopCount.
+   */
+  syncViewPool(tracks: Track[]): void {
+    const clean = deduplicateTracks(tracks);
+    if (clean.length === 0) return;
+    this.manualQueue = clean;
+    this.loopsCompleted = 0;
+    this.rebuildUpNext(clean, true);
+  }
+
+  /**
    * Inserts tracks (such as AI-discovered similar songs) at random positions
    * in the upcoming queue while preserving the current queue & loop pool.
    */
@@ -302,12 +314,33 @@ export class PlayQueue {
     this.rebuildUpNext(pool, true);
   }
 
+  /**
+   * Bumps a track (e.g. picked from the search bar dropdown) directly into the active slot
+   * without disturbing, reordering, or rebuilding the rest of the existing queue, mode, or loop settings.
+   */
+  bumpAndPlayNow(track: Track, fallbackPool?: Track[]): void {
+    this.seedManualQueueIfEmpty(fallbackPool);
+    const k = getTrackDedupeKey(track);
+    if (this.current && (this.current.id === track.id || getTrackDedupeKey(this.current) === k)) {
+      return;
+    }
+    if (this.current) {
+      this.past.push(this.current);
+      if (this.past.length > 100) this.past.shift();
+    }
+    // Remove any pending copy of the bumped track from upNext so it does not repeat back-to-back
+    this.upNext = this.upNext.filter((t) => t.id !== track.id && getTrackDedupeKey(t) !== k);
+    this.current = track;
+    this.loopsCompleted = 0;
+    this.passTracksRemaining = this.upNext.length;
+  }
+
   private resolveSourcePool(pool: Track[]): Track[] {
     if (this.selectionLoopTracks && this.selectionLoopTracks.length > 0) {
       return deduplicateTracks(this.selectionLoopTracks);
     }
-    if (this.mode === 'playlist') {
-      return deduplicateTracks(this.manualQueue.length > 0 ? this.manualQueue : pool);
+    if ((this.mode === 'playlist' || this.mode === 'random') && this.manualQueue.length > 0) {
+      return deduplicateTracks(this.manualQueue);
     }
     return deduplicateTracks(pool);
   }
@@ -659,6 +692,40 @@ export class PlayQueue {
       this.selectionLoopTracks = this.selectionLoopTracks.map(resolve);
     }
     return updated;
+  }
+
+  removeTrackById(trackId: string): { wasCurrent: boolean; removed: boolean } {
+    let removed = false;
+    let wasCurrent = false;
+    if (this.current?.id === trackId) {
+      this.current = null;
+      wasCurrent = true;
+      removed = true;
+    }
+    const prevUpLen = this.upNext.length;
+    this.upNext = this.upNext.filter((t) => t.id !== trackId);
+    if (this.upNext.length !== prevUpLen) removed = true;
+
+    const prevManualLen = this.manualQueue.length;
+    this.manualQueue = this.manualQueue.filter((t) => t.id !== trackId);
+    if (this.manualQueue.length !== prevManualLen) removed = true;
+
+    const prevPastLen = this.past.length;
+    this.past = this.past.filter((t) => t.id !== trackId);
+    if (this.past.length !== prevPastLen) removed = true;
+
+    if (this.selectionLoopTracks) {
+      const prevSelLen = this.selectionLoopTracks.length;
+      this.selectionLoopTracks = this.selectionLoopTracks.filter((t) => t.id !== trackId);
+      if (this.selectionLoopTracks.length !== prevSelLen) removed = true;
+      if (this.selectionLoopTracks.length === 0) {
+        this.selectionLoopTracks = null;
+      }
+    }
+    if (removed) {
+      this.passTracksRemaining = Math.min(this.passTracksRemaining, this.upNext.length);
+    }
+    return { wasCurrent, removed };
   }
 
   private shuffle<T>(arr: T[]): T[] {

@@ -38,10 +38,43 @@ const LEADING_TRACK_NUM_RE =
   /^(?:(?:disc|cd)\s*\d+\s*[-._]?\s*)?(?:track\s*)?(?:\d{1,2}\s*[-.]\s*)?\d{1,3}(?:\s*[-._)\]]+\s*|\s+)(?=[a-z])/i;
 
 const COPY_SUFFIX_RE =
-  /(?:\s*(?:[\(\[]\s*(?:copy(?:\s*\d+)?|\d{1,2})\s*[\)\]]|-\s*copy(?:\s*\d+)?|\bcopy(?:\s*\d+)?))+\s*$/i;
+  /(?:\s*[\(\[]\s*(?:copy(?:\s*[-–—_#:.]*\s*\d+)?|#?\d+)\s*[\)\]]|(?:\s*[-–—_#:.]+\s*|\s+)\bcopy(?:\s*[-–—_#:.]*\s*\d+)?|\s*[-–—_#:.]+\s*\d+|\s+\d+)\s*$/i;
+
+const EXPLICIT_COPY_ONLY_RE =
+  /(?:\s*(?:[\(\[]\s*(?:copy(?:\s*[-–—_#:.]*\s*\d+)?|#?\d+)\s*[\)\]]|(?:\s*[-–—_#:.]+\s*|\s+)\bcopy(?:\s*[-–—_#:.]*\s*\d+)?))+\s*$/i;
 
 const TRAILING_BOILERPLATE_RE =
   /\s*(?:[-–—|]\s*(?:official\s+(?:music\s+)?video|official\s+audio|official\s+lyric\s+video|official\s+visualizer|lyric\s+video|lyrics|music\s+video|audio\s+only|audio|full\s+song|hd|4k|hq|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s+remaster(?:ed)?|deluxe(?:\s+edition)?|bonus(?:\s+track)?|explicit|clean|album\s+version|single\s+version|original\s+mix|radio\s+edit|stereo|mono|live|remix|acoustic|instrumental|demo|karaoke|unplugged|a\s*capella|acapella|version|mix|edit).*)+$/i;
+
+/**
+ * Iteratively strips trailing duplicate number/copy suffixes ("Song 1", "Song - 2",
+ * "Song_3", "Song #4", "Song (100)", "Song 1 (2)", "Song copy 2", etc.) whenever
+ * removing the suffix still leaves a real song title (>= 2 alphanumeric characters,
+ * keeping pure-number titles like "1999" intact).
+ */
+export function stripTrailingCopySuffixes(input: string): string {
+  let current = input.trim();
+  for (let i = 0; i < 8; i++) {
+    const next = current.replace(COPY_SUFFIX_RE, '').trim();
+    if (next === current) break;
+    const alphaNumRemainder = next.replace(/[^a-z0-9]/gi, '');
+    if (alphaNumRemainder.length < 2) break;
+    current = next;
+  }
+  return current;
+}
+
+function hasTrailingCopySuffix(rawTitle: string): boolean {
+  const withoutExt = foldUnicode(rawTitle || '').replace(MEDIA_EXT_SUFFIX_RE, '').trim();
+  if (!withoutExt) return false;
+  if (stripTrailingCopySuffixes(withoutExt) !== withoutExt) return true;
+  const withoutBoilerplate = withoutExt
+    .replace(/[\(\[][^\)\]]*[\)\]]/g, ' ')
+    .replace(TRAILING_BOILERPLATE_RE, '')
+    .trim();
+  if (!withoutBoilerplate) return false;
+  return stripTrailingCopySuffixes(withoutBoilerplate) !== withoutBoilerplate;
+}
 
 export function foldUnicode(input: string): string {
   return input
@@ -83,8 +116,8 @@ function cleanCoreText(raw: string, isArtist: boolean): string {
   } else {
     // Strip leading track numbers like "01 - ", "01. ", "1-04 " when followed by real title text
     s = s.replace(LEADING_TRACK_NUM_RE, '');
-    // Strip trailing file duplicate markers like " (1)", " - copy"
-    s = s.replace(COPY_SUFFIX_RE, '');
+    // Iteratively strip trailing duplicate numbers & copy markers ("Song 1", "Song - 2", "Song (100)", "Song 1 (2)", "Song copy 2")
+    s = stripTrailingCopySuffixes(s);
   }
 
   // Remove bracketed sections (remastered, deluxe, explicit, official video, (1), etc.)
@@ -93,6 +126,10 @@ function cleanCoreText(raw: string, isArtist: boolean): string {
   s = s.replace(TRAILING_BOILERPLATE_RE, '');
   // Remove featuring credits
   s = s.replace(/\b(feat\.?|ft\.?|featuring)\b.*$/i, '');
+  if (!isArtist) {
+    // Run a second pass after bracket/boilerplate removal (e.g. "Song 1 (Official Video)" -> "Song 1" -> "Song")
+    s = stripTrailingCopySuffixes(s);
+  }
   // Unify "&" and "+" with "and"
   s = s.replace(/\s*[&+]\s*/g, ' and ');
   if (isArtist) {
@@ -164,17 +201,21 @@ export function getTrackDedupeKey(track: Track): string {
     return `img:${track.id}`;
   }
   if (track.youtubeVideoId) {
-    // Also combine with canonical key during deduplication, but provide a fast primary key
+    // Prefer canonical artist+title key so YouTube and local copies share a dedupe key
     const mk = computeMatchKey(track.title, track.artist);
     if (mk.artistCore && mk.titleCore) {
       return `song:${mk.key}`;
+    }
+    if (mk.titleCore && mk.titleCore.length >= 3) {
+      return `title:${mk.titleCore}|v:${mk.versions.join(',')}`;
     }
     return `yt:${track.youtubeVideoId}`;
   }
   if (isUntitledOrNumberedTrack(track)) {
     const albumKey = foldUnicode(track.album || '').replace(/[^a-z0-9]+/g, ' ').trim();
     const titleKey = foldUnicode(track.title || '')
-      .replace(COPY_SUFFIX_RE, '')
+      .replace(MEDIA_EXT_SUFFIX_RE, '')
+      .replace(EXPLICIT_COPY_ONLY_RE, '')
       .replace(/[^a-z0-9]+/g, ' ')
       .trim();
     const durBucket = track.durationSec ? Math.round(track.durationSec / 3) : 0;
@@ -185,8 +226,7 @@ export function getTrackDedupeKey(track: Track): string {
     return `song:${mk.key}`;
   }
   if (mk.titleCore) {
-    const durBucket = track.durationSec ? Math.round(track.durationSec / 4) : 0;
-    return `title:${mk.titleCore}|v:${mk.versions.join(',')}::${durBucket}`;
+    return `title:${mk.titleCore}|v:${mk.versions.join(',')}`;
   }
   return `id:${track.id}`;
 }
@@ -198,12 +238,13 @@ export function getTrackDedupeKey(track: Track): string {
 function scoreTrackQuality(track: Track): number {
   let score = 0;
 
-  // 1. Metadata cleanliness (known artist + clean title)
+  // 1. Metadata cleanliness (known artist + clean unnumbered title)
   if (!hasUnknownOrGenericArtist(track.artist)) score += 45;
   if (!isUntitledOrNumberedTrack(track)) score += 20;
 
   const rawTitle = (track.title || '').trim();
-  if (!COPY_SUFFIX_RE.test(rawTitle)) score += 10;
+  // Strongly prefer the clean unnumbered title ("Song") over numbered/copy variants ("Song 1", "Song (2)", "Song copy 2")
+  if (!hasTrailingCopySuffix(rawTitle)) score += 35;
   if (!LEADING_TRACK_NUM_RE.test(foldUnicode(rawTitle))) score += 6;
   if (!/\b(official\s+(?:music\s+)?video|lyric\s+video|lyrics)\b/i.test(rawTitle)) score += 4;
 
@@ -243,9 +284,22 @@ function scoreTrackQuality(track: Track): number {
   return score;
 }
 
+function isGenericAlbumName(album?: string): boolean {
+  const lower = (album || '').trim().toLowerCase();
+  return (
+    !lower ||
+    lower === 'local imports' ||
+    lower === 'singles & loose tracks' ||
+    lower === 'unknown album' ||
+    lower === 'youtube video' ||
+    lower === 'audius cloud'
+  );
+}
+
 /**
- * Merges helpful missing metadata (artwork, duration, clean genre) from a discarded
- * duplicate copy onto the winning canonical recording without mutating either input.
+ * Merges helpful missing metadata (artwork, duration, clean genre, known artist,
+ * real album, and unnumbered title) from a discarded duplicate copy onto the winning
+ * canonical recording without mutating either input.
  */
 function enrichWinnerFromDuplicate(winner: Track, loser: Track): Track {
   let patched: Track | null = null;
@@ -254,6 +308,15 @@ function enrichWinnerFromDuplicate(winner: Track, loser: Track): Track {
     return patched;
   };
 
+  if (hasTrailingCopySuffix(winner.title) && !hasTrailingCopySuffix(loser.title) && loser.title.trim()) {
+    ensurePatch().title = loser.title;
+  }
+  if (hasUnknownOrGenericArtist(winner.artist) && !hasUnknownOrGenericArtist(loser.artist)) {
+    ensurePatch().artist = loser.artist;
+  }
+  if (isGenericAlbumName(winner.album) && !isGenericAlbumName(loser.album)) {
+    ensurePatch().album = loser.album;
+  }
   if (!winner.artworkUrl && loser.artworkUrl) {
     ensurePatch().artworkUrl = loser.artworkUrl;
   }
@@ -326,16 +389,22 @@ export function deduplicateTracksWithReport(tracks: Track[]): DedupeResult {
     const existing = slots[slotIdx];
     if (candScore > existing.score) {
       existing.track = enrichWinnerFromDuplicate(candidate, existing.track);
-      existing.score = candScore;
-      existing.mk = candMk;
+      existing.score = scoreTrackQuality(existing.track);
+      existing.mk = existing.isImg
+        ? candMk
+        : computeMatchKey(existing.track.title, existing.track.artist);
       // Register new winner's keys too
       byId.set(candidate.id, slotIdx);
       if (candidate.youtubeVideoId) byYtId.set(candidate.youtubeVideoId, slotIdx);
-      if (candMk.artistCore && candMk.titleCore) {
-        byExactSongKey.set(candMk.key, slotIdx);
-      }
     } else {
       existing.track = enrichWinnerFromDuplicate(existing.track, candidate);
+      existing.score = scoreTrackQuality(existing.track);
+      if (!existing.isImg) {
+        existing.mk = computeMatchKey(existing.track.title, existing.track.artist);
+      }
+    }
+    if (!existing.isImg && existing.mk.artistCore && existing.mk.titleCore) {
+      byExactSongKey.set(existing.mk.key, slotIdx);
     }
   };
 
@@ -354,7 +423,7 @@ export function deduplicateTracksWithReport(tracks: Track[]): DedupeResult {
 
     // 2. Images: only deduplicate by exact ID or identical normalized filename/title
     if (isImg) {
-      const imgKey = `img:${foldUnicode(track.title || track.id).replace(COPY_SUFFIX_RE, '').trim()}`;
+      const imgKey = `img:${stripTrailingCopySuffixes(foldUnicode(track.title || track.id).replace(MEDIA_EXT_SUFFIX_RE, ''))}`;
       const existingImg = byExactSongKey.get(imgKey);
       if (existingImg !== undefined) {
         mergeIntoSlot(existingImg, track, score, mk);
@@ -401,9 +470,9 @@ export function deduplicateTracksWithReport(tracks: Track[]): DedupeResult {
       }
     }
 
-    // 6. Cross-unknown-artist match: collapse "Unknown Artist - Song" with "Real Artist - Song"
+    // 6. Cross-unknown-artist match: collapse "Unknown Artist - Song 1" with "Real Artist - Song" or another Unknown Artist copy
     const tvKey = mk.titleCore ? `${mk.titleCore}|v:${mk.versions.join(',')}` : '';
-    if (tvKey && mk.titleCore.length >= 4) {
+    if (tvKey && mk.titleCore.length >= 2) {
       const candidates = byTitleVersion.get(tvKey);
       if (candidates && candidates.length > 0) {
         let matchedSlot: number | undefined;
@@ -418,7 +487,12 @@ export function deduplicateTracksWithReport(tracks: Track[]): DedupeResult {
             track.durationSec > 0 &&
             typeof other.track.durationSec === 'number' &&
             other.track.durationSec > 0;
-          if (!bothHaveDur || Math.abs(track.durationSec! - other.track.durationSec!) <= 5) {
+          const durClose = bothHaveDur && Math.abs(track.durationSec! - other.track.durationSec!) <= 5;
+          // For very short titles (< 3 chars), require matching duration or both lacking artist
+          if (mk.titleCore.length < 3 && !durClose && (mk.artistCore || other.mk.artistCore)) {
+            continue;
+          }
+          if (!bothHaveDur || durClose) {
             matchedSlot = sIdx;
             break;
           }
@@ -438,7 +512,7 @@ export function deduplicateTracksWithReport(tracks: Track[]): DedupeResult {
     if (mk.artistCore && mk.titleCore) {
       byExactSongKey.set(mk.key, idx);
     }
-    if (tvKey && mk.titleCore.length >= 4) {
+    if (tvKey && mk.titleCore.length >= 2) {
       const arr = byTitleVersion.get(tvKey);
       if (arr) arr.push(idx);
       else byTitleVersion.set(tvKey, [idx]);

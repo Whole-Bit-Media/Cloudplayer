@@ -224,4 +224,22 @@ export async function launchOrFocusNativeApp(target: {
   }
 }
 
+export type WindowSnapEdge = 'none' | 'left' | 'right' | 'top' | 'bottom';
+
+/**
+ * Snaps the native Tauri window to a screen edge (or restores it) when running
+ * inside the desktop build. Returns true if a native snap command succeeded.
+ */
+export async function snapNativeWindowEdge(edge: WindowSnapEdge): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return false;
+  try {
+    await internals.invoke('snap_window_edge', { edge });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 

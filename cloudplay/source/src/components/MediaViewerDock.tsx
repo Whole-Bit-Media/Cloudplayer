@@ -8,9 +8,10 @@ import {
   Minimize2,
   Pause,
   Play,
-  Repeat,
-  Repeat1,
   Send,
+  Shuffle,
+  SkipForward,
+  Square,
   Volume2,
   VolumeX,
   X,
@@ -40,10 +41,19 @@ interface MediaViewerDockProps {
   onSendTrackToFaze?: (track: Track) => void;
   repeatMode?: RepeatMode;
   loopCount?: number;
+  videoRepeatMode?: RepeatMode;
+  videoLoopCount?: number;
+  videoEndAction?: 'stop' | 'next' | 'random';
   inActiveJam?: boolean;
   onCycleRepeatMode?: () => void;
   onSetLoopCount?: (count: number) => void;
+  onCycleVideoRepeatMode?: () => void;
+  onSetVideoLoopCount?: (count: number) => void;
+  onSetVideoEndAction?: (action: 'stop' | 'next' | 'random') => void;
+  onToggleVideoShuffle?: () => void;
   onVideoDisplayChange?: (state: { active: boolean; fullSize: boolean }) => void;
+  /** When true, RightStudioRail is hosting the background video inline in its middle Ad/Video slot */
+  suppressInlineBgVideo?: boolean;
 }
 
 /**
@@ -70,10 +80,12 @@ export function MediaViewerDock({
   onSendTrackToFaze,
   repeatMode = 'all',
   loopCount = 0,
+  videoEndAction = 'next',
   inActiveJam = false,
-  onCycleRepeatMode,
-  onSetLoopCount,
+  onSetVideoEndAction,
+  onToggleVideoShuffle,
   onVideoDisplayChange,
+  suppressInlineBgVideo = false,
 }: MediaViewerDockProps) {
   const videoHostRef = useRef<HTMLDivElement | null>(null);
   const slideshowLoopsRef = useRef(0);
@@ -93,8 +105,8 @@ export function MediaViewerDock({
         ))
   );
   const videoVisible =
-    isBgVideo ||
-    ((audioSnap.hasVideo || (audioSnap.loading && currentIsDirectVideo)) && !youtubeActive);
+    (isBgVideo && !suppressInlineBgVideo) ||
+    (!isBgVideo && (audioSnap.hasVideo || (audioSnap.loading && currentIsDirectVideo)) && !youtubeActive);
   const imageVisible = Boolean(activeImage);
   const videoIsPlaying = isBgVideo ? audioSnap.bgVideoPlaying : audioSnap.playing;
   const videoIsMuted = isBgVideo ? audioSnap.bgVideoMuted : audioSnap.videoMuted || audioSnap.muted;
@@ -291,12 +303,18 @@ export function MediaViewerDock({
                 className={`px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
                   videoIsMuted
                     ? 'bg-[#E08E45]/20 border border-[#E08E45]/60 text-[#E08E45] font-semibold'
-                    : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] border border-transparent'
+                    : isBgVideo
+                      ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-medium'
+                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] border border-transparent'
                 }`}
                 title={
-                  videoIsMuted
-                    ? 'Video speaker muted — click to unmute video audio'
-                    : 'Mute video speaker'
+                  isBgVideo
+                    ? videoIsMuted
+                      ? 'Video sound dodged so music stays clear — click to unmute video & duck music'
+                      : 'Video sound active (music ducked) — click to dodge video sound'
+                    : videoIsMuted
+                      ? 'Video speaker muted — click to unmute video audio'
+                      : 'Mute video speaker'
                 }
                 aria-label={videoIsMuted ? 'Unmute video' : 'Mute video'}
                 aria-pressed={videoIsMuted}
@@ -304,10 +322,13 @@ export function MediaViewerDock({
                 {videoIsMuted ? (
                   <>
                     <VolumeX className="w-3.5 h-3.5 shrink-0" />
-                    <span>Muted</span>
+                    <span>{isBgVideo ? 'Dodged' : 'Muted'}</span>
                   </>
                 ) : (
-                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <>
+                    <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                    {isBgVideo && <span>Sound On</span>}
+                  </>
                 )}
               </button>
             )}
@@ -466,50 +487,6 @@ export function MediaViewerDock({
                   {zoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
                   <span>{zoomed ? 'Fit' : 'Zoom'}</span>
                 </button>
-                {!inActiveJam && onCycleRepeatMode && (
-                  <div className="inline-flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={onCycleRepeatMode}
-                      className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
-                        repeatMode !== 'off'
-                          ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
-                          : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
-                      }`}
-                      title="Cycle loop mode (Off → Loop All → Loop One)"
-                    >
-                      {repeatMode === 'one' ? (
-                        <Repeat1 className="w-3 h-3" />
-                      ) : (
-                        <Repeat className="w-3 h-3" />
-                      )}
-                      <span>
-                        {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
-                      </span>
-                    </button>
-                    {repeatMode !== 'off' && onSetLoopCount && (
-                      <label
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#181B22] border border-white/10"
-                        title="Loop times (0 = infinite)"
-                      >
-                        <span className="font-mono text-[10px] text-[#6B7280]">×</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={999}
-                          value={loopCount}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            onSetLoopCount(Number.isFinite(v) ? Math.max(0, Math.min(999, Math.floor(v))) : 0);
-                          }}
-                          className="w-9 bg-transparent font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none"
-                          aria-label="Loop times (0 for infinite)"
-                        />
-                        {loopCount === 0 && <span className="font-mono text-[10px] text-[#E08E45]">∞</span>}
-                      </label>
-                    )}
-                  </div>
-                )}
                 {imageTotal > 1 && (
                   <button
                     type="button"
@@ -531,55 +508,66 @@ export function MediaViewerDock({
               <div className="truncate">
                 {isBgVideo
                   ? videoIsMuted
-                    ? 'Video muted · Music playing'
-                    : 'Video playing alongside music'
+                    ? 'Sound dodged · Music playing'
+                    : audioSnap.musicDucked
+                      ? 'Video audio on · Music ducked'
+                      : 'Video playing alongside music'
                   : `${currentVideoTrack?.artist || 'Local Video'} · ${currentVideoTrack?.format || 'VIDEO'} · EQ & Visualizer Live`}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                {!isBgVideo && !inActiveJam && onCycleRepeatMode && (
-                  <div className="inline-flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={onCycleRepeatMode}
-                      className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
-                        repeatMode !== 'off'
-                          ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45] font-semibold'
-                          : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
-                      }`}
-                      title="Cycle video loop mode (Off → Loop All → Loop One)"
-                    >
-                      {repeatMode === 'one' ? (
-                        <Repeat1 className="w-3 h-3" />
-                      ) : (
-                        <Repeat className="w-3 h-3" />
-                      )}
-                      <span>
-                        {repeatMode === 'one' ? 'Loop 1' : repeatMode === 'all' ? 'Loop All' : 'Loop Off'}
-                      </span>
-                    </button>
-                    {repeatMode !== 'off' && onSetLoopCount && (
-                      <label
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#181B22] border border-white/10"
-                        title="Loop times (0 = infinite)"
-                      >
-                        <span className="font-mono text-[10px] text-[#6B7280]">×</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={999}
-                          value={loopCount}
-                          onChange={(e) => {
-                            const v = Number(e.target.value);
-                            onSetLoopCount(Number.isFinite(v) ? Math.max(0, Math.min(999, Math.floor(v))) : 0);
-                          }}
-                          className="w-9 bg-transparent font-mono text-[11px] tabular-nums text-[#F3F4F6] text-center focus:outline-none"
-                          aria-label="Video loop times (0 for infinite)"
-                        />
-                        {loopCount === 0 && <span className="font-mono text-[10px] text-[#E08E45]">∞</span>}
-                      </label>
+                {/* Video After-End Setting: Stop vs Next Video */}
+                {onSetVideoEndAction && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSetVideoEndAction(videoEndAction === 'stop' ? 'next' : 'stop')
+                    }
+                    className={`p-1.5 rounded border transition-colors ${
+                      videoEndAction === 'stop'
+                        ? 'bg-[#E08E45]/18 border-[#E08E45]/60 text-[#E08E45]'
+                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title={
+                      videoEndAction === 'stop'
+                        ? 'Video ends: Stop (click to advance to next video)'
+                        : 'Video ends: Continue to Next video (click to stop after video)'
+                    }
+                    aria-label={
+                      videoEndAction === 'stop'
+                        ? 'Stop when video ends'
+                        : 'Play next video when video ends'
+                    }
+                  >
+                    {videoEndAction === 'stop' ? (
+                      <Square className="w-3 h-3 fill-current" />
+                    ) : (
+                      <SkipForward className="w-3.5 h-3.5" />
                     )}
-                  </div>
+                  </button>
                 )}
+
+                {/* Single Graphic-Switching Video Shuffle Button (1 of 2 shuffle places) */}
+                {onToggleVideoShuffle && (
+                  <button
+                    type="button"
+                    onClick={onToggleVideoShuffle}
+                    className={`p-1.5 rounded border transition-colors ${
+                      videoEndAction === 'random'
+                        ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title={
+                      videoEndAction === 'random'
+                        ? 'Video Shuffle ON (plays random video next) — click for sequential'
+                        : 'Video Shuffle OFF (plays next video in order) — click for random'
+                    }
+                    aria-label="Toggle video shuffle"
+                    aria-pressed={videoEndAction === 'random'}
+                  >
+                    <Shuffle className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() =>
