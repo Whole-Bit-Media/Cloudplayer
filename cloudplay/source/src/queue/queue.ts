@@ -119,6 +119,30 @@ export class PlayQueue {
   }
 
   /**
+   * Updates the active queue pool to the provided tracks in either sequential order
+   * (`mode = 'playlist'`) or freshly randomized order (`mode = 'random'`), keeping the
+   * currently playing track undisturbed.
+   */
+  syncLibraryOrder(tracks: Track[], randomized: boolean): void {
+    const clean = deduplicateTracks(tracks);
+    if (clean.length === 0) return;
+    this.manualQueue = clean;
+    this.mode = randomized ? 'random' : 'playlist';
+    this.loopsCompleted = 0;
+    if (randomized) {
+      const curId = this.current?.id;
+      const curKey = this.current ? getTrackDedupeKey(this.current) : null;
+      const ordered = clean.filter(
+        (t) => t.id !== curId && (!curKey || getTrackDedupeKey(t) !== curKey)
+      );
+      this.upNext = ordered;
+      this.passTracksRemaining = ordered.length;
+    } else {
+      this.rebuildUpNext(clean, true);
+    }
+  }
+
+  /**
    * Scopes the active queue pool to a genre/category list while PRESERVING
    * the user's current playMode (playlist / random / sources), repeatMode, and loopCount.
    */
@@ -726,6 +750,46 @@ export class PlayQueue {
       this.passTracksRemaining = Math.min(this.passTracksRemaining, this.upNext.length);
     }
     return { wasCurrent, removed };
+  }
+
+  removeTracksByIds(
+    trackIds: string[],
+    options?: { includeCurrent?: boolean }
+  ): { removedCount: number; removedCurrent: boolean } {
+    const idSet = new Set(trackIds);
+    if (idSet.size === 0) return { removedCount: 0, removedCurrent: false };
+
+    let removedCount = 0;
+    let removedCurrent = false;
+
+    if (options?.includeCurrent && this.current && idSet.has(this.current.id)) {
+      this.current = null;
+      removedCurrent = true;
+      removedCount += 1;
+    }
+
+    const beforeUp = this.upNext.length;
+    this.upNext = this.upNext.filter((t) => !idSet.has(t.id));
+    removedCount += beforeUp - this.upNext.length;
+
+    const beforePast = this.past.length;
+    this.past = this.past.filter((t) => !idSet.has(t.id));
+    removedCount += beforePast - this.past.length;
+
+    // Also keep manualQueue and selectionLoopTracks synced so removed tracks don't immediately respawn on loop
+    this.manualQueue = this.manualQueue.filter((t) => !idSet.has(t.id));
+    if (this.selectionLoopTracks) {
+      this.selectionLoopTracks = this.selectionLoopTracks.filter((t) => !idSet.has(t.id));
+      if (this.selectionLoopTracks.length === 0) {
+        this.selectionLoopTracks = null;
+      }
+    }
+
+    if (removedCount > 0) {
+      this.passTracksRemaining = Math.min(this.passTracksRemaining, this.upNext.length);
+    }
+
+    return { removedCount, removedCurrent };
   }
 
   private shuffle<T>(arr: T[]): T[] {

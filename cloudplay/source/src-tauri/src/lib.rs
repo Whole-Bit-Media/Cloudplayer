@@ -75,6 +75,13 @@ fn set_chameleon_window(
 }
 
 #[tauri::command]
+fn set_cursor_pass_through(window: tauri::WebviewWindow, ignore: bool) -> Result<(), String> {
+    window
+        .set_ignore_cursor_events(ignore)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("Only http:// and https:// URLs are allowed".to_string());
@@ -107,6 +114,43 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn close_app_window(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
     let _ = window.close();
     app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
+    let monitor = window
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "No active monitor found".to_string())?;
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    let m_pos = monitor.position();
+    let m_size = monitor.size();
+
+    let min_x = m_pos.x;
+    let min_y = m_pos.y;
+    let max_x = min_x + (m_size.width as i32 - size.width as i32).max(0);
+    let max_y = min_y + (m_size.height as i32 - size.height as i32).max(0);
+
+    let mut target_x = pos.x.clamp(min_x, max_x);
+    let mut target_y = pos.y.clamp(min_y, max_y);
+
+    match edge.as_str() {
+        "left" => target_x = min_x,
+        "right" => target_x = max_x,
+        "top" => target_y = min_y,
+        "bottom" => target_y = max_y,
+        "none" => {
+            target_x = min_x + ((m_size.width as i32 - size.width as i32).max(0) / 2);
+            target_y = min_y + ((m_size.height as i32 - size.height as i32).max(0) / 2);
+        }
+        _ => {}
+    }
+
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        target_x, target_y,
+    )));
     Ok(())
 }
 
@@ -413,8 +457,10 @@ pub fn run() {
             compute_track_match_key,
             record_listening_history,
             set_chameleon_window,
+            set_cursor_pass_through,
             open_external_url,
             close_app_window,
+            snap_window_edge,
             list_system_windows,
             browse_system_apps,
             launch_or_focus_app

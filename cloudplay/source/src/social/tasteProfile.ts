@@ -1,3 +1,4 @@
+import { isQueueMusicTrack } from '../sources/genres';
 import { Track } from '../sources/types';
 
 export type TasteMood = 'chill' | 'groove' | 'kinetic' | 'psychedelic';
@@ -183,12 +184,10 @@ export function pickTrackForListeningPleasure(
   profile: MusicalTasteProfile,
   excludeTrackIds: Set<string> = new Set()
 ): ListeningPleasurePick | null {
-  const playable = catalog.filter(
-    (t) => t.mediaKind !== 'image' && t.mediaKind !== 'video' && !excludeTrackIds.has(t.id)
-  );
-  const fallbackPool =
-    playable.length > 0 ? playable : catalog.filter((t) => t.mediaKind !== 'image');
-  if (fallbackPool.length === 0) return null;
+  const audioOnly = catalog.filter((t) => isQueueMusicTrack(t));
+  if (audioOnly.length === 0) return null;
+  const unexcluded = audioOnly.filter((t) => !excludeTrackIds.has(t.id));
+  const fallbackPool = unexcluded.length > 0 ? unexcluded : audioOnly;
 
   const streamingPool = fallbackPool.filter((t) => isStreamingTrack(t));
   const localPool = fallbackPool.filter((t) => !isStreamingTrack(t));
@@ -264,10 +263,12 @@ export function subjectiveRandomizeTracks(
   profile: MusicalTasteProfile,
   anchorTrack?: Track | null
 ): Track[] {
-  if (tracks.length <= 1) return [...tracks];
+  const audioOnly = tracks.filter((t) => isQueueMusicTrack(t));
+  const targetTracks = audioOnly.length > 0 ? audioOnly : [];
+  if (targetTracks.length <= 1) return [...targetTracks];
 
   let newestTs = 0;
-  for (const t of tracks) {
+  for (const t of targetTracks) {
     const ts = t.addedAt ?? t.fileModifiedAt ?? 0;
     if (ts > newestTs) newestTs = ts;
   }
@@ -276,7 +277,7 @@ export function subjectiveRandomizeTracks(
   const anchorArtist = (anchorTrack?.artist || '').toLowerCase();
 
   // Score each track subjectively with organic stochastic jitter
-  const scored = tracks.map((track) => {
+  const scored = targetTracks.map((track) => {
     const base = scoreTrackForTaste(track, profile, newestTs).score;
     const genreBonus =
       anchorGenre && (track.genre || '').toLowerCase() === anchorGenre ? 16 : 0;

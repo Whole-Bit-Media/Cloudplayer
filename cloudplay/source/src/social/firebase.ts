@@ -46,15 +46,24 @@ export function isEmbeddedIframe(): boolean {
 
 const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 
+const firestoreDatabaseId =
+  'firestoreDatabaseId' in firebaseConfig &&
+  typeof (firebaseConfig as { firestoreDatabaseId?: unknown }).firestoreDatabaseId === 'string' &&
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId?.trim()
+    ? (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId
+    : undefined;
+
 function createSafeFirestore(): Firestore {
   try {
-    return initializeFirestore(
-      app,
-      { experimentalAutoDetectLongPolling: true },
-      firebaseConfig.firestoreDatabaseId
-    );
+    return firestoreDatabaseId
+      ? initializeFirestore(
+          app,
+          { experimentalAutoDetectLongPolling: true },
+          firestoreDatabaseId
+        )
+      : initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    return firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
   }
 }
 
@@ -268,8 +277,34 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-function buildGoogleProvider(loginHint?: string): GoogleAuthProvider {
+export const GOOGLE_DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.readonly',
+] as const;
+
+// Strictly in-memory Google Drive access token (never persisted to localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+
+auth.onAuthStateChanged((signedInUser) => {
+  if (!signedInUser) {
+    cachedDriveAccessToken = null;
+  }
+});
+
+export function getDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+}
+
+function buildGoogleProvider(loginHint?: string, includeDriveReadonly = false): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
+  if (includeDriveReadonly) {
+    for (const scope of GOOGLE_DRIVE_SCOPES) {
+      provider.addScope(scope);
+    }
+  }
   const params: Record<string, string> = { prompt: 'select_account' };
   if (loginHint && loginHint.trim()) {
     params.login_hint = loginHint.trim();
@@ -296,12 +331,27 @@ async function ensureAuthPersistence(): Promise<void> {
 
 export async function signInWithGoogle(loginHint?: string): Promise<UserCredential> {
   await ensureAuthPersistence();
-  return signInWithPopup(auth, buildGoogleProvider(loginHint));
+  const result = await signInWithPopup(auth, buildGoogleProvider(loginHint, false));
+  return result;
+}
+
+export async function signInWithGoogleDrive(
+  loginHint?: string
+): Promise<{ credential: UserCredential; accessToken: string }> {
+  await ensureAuthPersistence();
+  const result = await signInWithPopup(auth, buildGoogleProvider(loginHint, true));
+  const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = oauthCred?.accessToken ?? null;
+  if (!accessToken) {
+    throw new Error('Google Drive access permission was not granted. Please retry and approve Drive read access.');
+  }
+  cachedDriveAccessToken = accessToken;
+  return { credential: result, accessToken };
 }
 
 export async function signInWithGoogleRedirect(loginHint?: string): Promise<void> {
   await ensureAuthPersistence();
-  await signInWithRedirect(auth, buildGoogleProvider(loginHint));
+  await signInWithRedirect(auth, buildGoogleProvider(loginHint, false));
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<UserCredential> {
@@ -336,6 +386,7 @@ export async function resolveGoogleRedirectSignIn(): Promise<UserCredential | nu
 }
 
 export async function signOutUser() {
+  cachedDriveAccessToken = null;
   return signOut(auth);
 }
 

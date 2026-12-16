@@ -223,6 +223,29 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
                 />
               </label>
             </div>
+
+            <label className="flex items-center justify-between gap-3 rounded-lg bg-[#0C0E13] border border-white/[0.07] px-3 py-2.5 cursor-pointer">
+              <div>
+                <div className="text-[#F3F4F6] font-medium">
+                  Click Apps Below Glass (Pass-Through)
+                </div>
+                <div className="text-[10px] text-[#9CA3AF] mt-0.5">
+                  Lets mouse clicks pass through open glass to apps underneath. Press{' '}
+                  <code className="text-[#E08E45]">Alt+Shift+G</code> anytime to toggle back.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.chameleonClickThrough}
+                onChange={(e) =>
+                  onChange({
+                    chameleonEnabled: true,
+                    chameleonClickThrough: e.target.checked,
+                  })
+                }
+                className="accent-[#E08E45] w-4 h-4 shrink-0"
+              />
+            </label>
           </div>
 
           {/* Loose Brand Switcher */}

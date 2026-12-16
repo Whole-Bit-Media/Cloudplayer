@@ -29,6 +29,7 @@ import {
   LogIn,
   Monitor,
   MoreHorizontal,
+  MousePointerClick,
   Pause,
   Play,
   Plus,
@@ -46,18 +47,20 @@ import {
   Sliders,
   Sparkles,
   StickyNote,
+  Trash2,
   Tv2,
   Upload,
+  User as UserIcon,
   UserCheck,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import { WebAudioEngine } from './audio/engine';
+import { LiveSonicSampler } from './audio/sonicClassifier';
 import { AudioStateSnapshot, EQ_PRESETS, EqPresetName } from './audio/types';
 import { YouTubeDeckSnapshot } from './audio/youtubeDeck';
 import { AuthModal } from './components/AuthModal';
-import { BrandEmblem } from './components/BrandEmblem';
 import { ChameleonMinimalOverlay } from './components/ChameleonMinimalOverlay';
 import { DesktopRepoView } from './components/DesktopRepoView';
 import { DossierAndRoadmapView } from './components/DossierAndRoadmapView';
@@ -75,11 +78,23 @@ import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
 import { ToolbarFazeAdvancer } from './components/ToolbarFazeAdvancer';
-import { TopLeftMiniVisuals } from './components/TopLeftMiniVisuals';
+import { CalibrationAndMuseModal, CalibrationStudioTab } from './components/CalibrationAndMuseModal';
+import { TopLeftMiniVisuals, VisualMixRoomCommand } from './components/TopLeftMiniVisuals';
 import { TrackRecoveryDrawer } from './components/TrackRecoveryDrawer';
 import { TrayHoverWidget } from './components/TrayHoverWidget';
 import { VisualizerStage } from './components/VisualizerStage';
 import { WindowEdgeSnapper } from './components/WindowEdgeSnapper';
+import { BottomPartiHoverTab } from './components/BottomPartiHoverTab';
+import {
+  loadSingleMuseConfig,
+  loadUserAvatarConfig,
+  MuseReactionResult,
+  saveSingleMuseConfig,
+  saveUserAvatarConfig,
+  SingleMuseConfig,
+  UserAvatarConfig,
+} from './muse/museEngine';
+import { loadCachedMookSnapshot, MookSyncSnapshot } from './muse/mookDriveSync';
 import {
   EyeballSafeguardMode,
   STREAM_DETECTION_META,
@@ -96,11 +111,14 @@ import { inspectTrackNameSuspect } from './recovery/trackRecoveryEngine';
 import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
 import {
   createLocalFazeAccount,
-  loadActiveAccountId,
-  loadSavedAccounts,
+  ensureOwnerPreauthAccount,
+  hasConfirmedCodename,
+  isOwnerEmail,
+  markCodenameConfirmed,
   removeSavedAccount,
   saveActiveAccountId,
   StoredAccountProfile,
+  updateAccountCodename,
   upsertGoogleAccount,
 } from './social/accountVault';
 import {
@@ -109,11 +127,9 @@ import {
   FirebaseAuthDiagnostic,
   isTauriDesktopHost,
   resolveGoogleRedirectSignIn,
-  signInWithEmail,
   signInWithGoogle,
   signInWithGoogleRedirect,
   signOutUser,
-  signUpWithEmail,
 } from './social/firebase';
 import {
   acceptReceiverLiveStream,
@@ -209,6 +225,7 @@ import {
   SubsonicProvider,
   YouTubeProvider,
 } from './sources/providers';
+import { isQueueMusicTrack, isTrackVideo } from './sources/genres';
 import { computeMatchKey, deduplicateTracks } from './sources/match';
 import { searchTracksSmart } from './sources/search';
 import { Track } from './sources/types';
@@ -480,6 +497,75 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [trackRecoveryOpen, setTrackRecoveryOpen] = useState(false);
+  const [calibrationStudioOpen, setCalibrationStudioOpen] = useState(false);
+  const [calibrationStudioTab, setCalibrationStudioTab] = useState<CalibrationStudioTab>('customizer');
+  const [userAvatar, setUserAvatar] = useState<UserAvatarConfig>(() => loadUserAvatarConfig());
+  const [userModelUrl, setUserModelUrl] = useState<string | null>(null);
+  const [singleMuse, setSingleMuse] = useState<SingleMuseConfig>(() => loadSingleMuseConfig());
+  const [museModelUrl, setMuseModelUrl] = useState<string | null>(null);
+  const [museLastReaction, setMuseLastReaction] = useState<MuseReactionResult | null>(null);
+  const [mookSnapshot, setMookSnapshot] = useState<MookSyncSnapshot | null>(() =>
+    loadCachedMookSnapshot()
+  );
+  const [visualMixRoomCmd, setVisualMixRoomCmd] = useState<VisualMixRoomCommand | null>(null);
+
+  const handleUpdateUserAvatar = useCallback((next: UserAvatarConfig) => {
+    setUserAvatar(next);
+    saveUserAvatarConfig(next);
+  }, []);
+
+  const handleUpdateSingleMuse = useCallback((next: SingleMuseConfig) => {
+    setSingleMuse(next);
+    saveSingleMuseConfig(next);
+  }, []);
+
+  const handleImportUserModel = useCallback((file: File | null) => {
+    setUserModelUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return file ? URL.createObjectURL(file) : null;
+    });
+    setUserAvatar((prev) => {
+      const next: UserAvatarConfig = {
+        ...prev,
+        appearance: { ...prev.appearance, customModelName: file ? file.name : null },
+      };
+      saveUserAvatarConfig(next);
+      return next;
+    });
+  }, []);
+
+  const handleImportMuseModel = useCallback((file: File | null) => {
+    setMuseModelUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return file ? URL.createObjectURL(file) : null;
+    });
+    setSingleMuse((prev) => {
+      const next: SingleMuseConfig = {
+        ...prev,
+        appearance: { ...prev.appearance, customModelName: file ? file.name : null },
+      };
+      saveSingleMuseConfig(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (userModelUrl) URL.revokeObjectURL(userModelUrl);
+    };
+  }, [userModelUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (museModelUrl) URL.revokeObjectURL(museModelUrl);
+    };
+  }, [museModelUrl]);
+
+  const handleOpenCalibrationStudio = useCallback((tab: CalibrationStudioTab = 'customizer') => {
+    setCalibrationStudioTab(tab);
+    setCalibrationStudioOpen(true);
+  }, []);
+
   const suspectTrackCount = useMemo(
     () => catalog.filter((t) => inspectTrackNameSuspect(t).isSuspect).length,
     [catalog]
@@ -487,11 +573,13 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<FirebaseAuthDiagnostic | null>(null);
-  const [savedAccounts, setSavedAccounts] = useState<StoredAccountProfile[]>(() =>
-    loadSavedAccounts()
+  const [needsFirstTimeCodename, setNeedsFirstTimeCodename] = useState(false);
+  const initialOwnerVault = useMemo(() => ensureOwnerPreauthAccount(), []);
+  const [savedAccounts, setSavedAccounts] = useState<StoredAccountProfile[]>(
+    () => initialOwnerVault.accounts
   );
-  const [activeAccountId, setActiveAccountId] = useState<string | null>(() =>
-    loadActiveAccountId()
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(
+    () => initialOwnerVault.activeId
   );
   const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
   const [jams, setJams] = useState<JamRoomDoc[]>([]);
@@ -598,6 +686,18 @@ export default function App() {
   );
   const [aiMatchingTrackId, setAiMatchingTrackId] = useState<string | null>(null);
   const [queueDragOver, setQueueDragOver] = useState(false);
+  const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
+  const [queueShowAll, setQueueShowAll] = useState(false);
+  const queueSelectionAnchorRef = useRef<string | null>(null);
+  const [queueContextMenu, setQueueContextMenu] = useState<{
+    x: number;
+    y: number;
+    primaryTrack: Track;
+    tracks: Track[];
+  } | null>(null);
+  const [queueMenuShowPlaylists, setQueueMenuShowPlaylists] = useState(false);
+  const [queueMenuCreatingList, setQueueMenuCreatingList] = useState(false);
+  const [queueMenuNewListName, setQueueMenuNewListName] = useState('');
   const [vibeLoading, setVibeLoading] = useState(false);
   const [hoverVibeBanner, setHoverVibeBanner] = useState<{
     playlistId: string;
@@ -754,6 +854,8 @@ export default function App() {
     applyStudioThemeToDom(socialSettings.themeId, {
       enabled: socialSettings.chameleonEnabled,
       opacity: socialSettings.chameleonOpacity,
+      compact: socialSettings.chameleonCompact,
+      clickThrough: socialSettings.chameleonClickThrough,
     });
     if (socialSettings.chameleonEnabled || wasChameleonAppliedRef.current) {
       wasChameleonAppliedRef.current = socialSettings.chameleonEnabled;
@@ -766,6 +868,7 @@ export default function App() {
   }, [
     socialSettings.themeId,
     socialSettings.chameleonEnabled,
+    socialSettings.chameleonCompact,
     socialSettings.chameleonOpacity,
     socialSettings.chameleonLayer,
     socialSettings.chameleonClickThrough,
@@ -796,6 +899,14 @@ export default function App() {
         });
         setSavedAccounts(updatedAccs);
         setActiveAccountId(`google:${fbUser.uid}`);
+
+        // First-time sign-in prompts for a UI codename (except owner terence.r.daniels@gmail.com)
+        if (!isOwnerEmail(fbUser.email) && !hasConfirmedCodename(fbUser.uid, fbUser.email)) {
+          setNeedsFirstTimeCodename(true);
+          setAuthModalOpen(true);
+        } else {
+          setNeedsFirstTimeCodename(false);
+        }
 
         void ensurePublicProfile({
           uid: fbUser.uid,
@@ -1253,6 +1364,11 @@ export default function App() {
     if (user?.displayName) return user.displayName;
     return null;
   }, [activeAccount, myFazeHandle, user]);
+
+  const isSignedInSession = useMemo(
+    () => Boolean(user || isOwnerEmail(activeAccount?.email)),
+    [user, activeAccount?.email]
+  );
 
   const activeJam = useMemo(
     () => (activeJamId ? jams.find((j) => j.id === activeJamId) ?? null : null),
@@ -1755,8 +1871,17 @@ export default function App() {
       try {
         const cred = await signInWithGoogle(loginHint);
         setAuthError(null);
-        setAuthModalOpen(false);
-        showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
+        const firstTimeNonOwner =
+          !isOwnerEmail(cred.user.email) &&
+          !hasConfirmedCodename(cred.user.uid, cred.user.email);
+        if (firstTimeNonOwner) {
+          setNeedsFirstTimeCodename(true);
+          setAuthModalOpen(true);
+        } else {
+          setNeedsFirstTimeCodename(false);
+          setAuthModalOpen(false);
+          showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
+        }
       } catch (err) {
         const diag = describeFirebaseAuthError(err);
         setAuthError(diag);
@@ -1782,42 +1907,34 @@ export default function App() {
     [showNotice]
   );
 
-  const handleSignInEmail = useCallback(
-    async (email: string, password: string) => {
-      setAuthError(null);
-      try {
-        const cred = await signInWithEmail(email, password);
-        setAuthError(null);
-        setAuthModalOpen(false);
-        showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
-      } catch (err) {
-        const diag = describeFirebaseAuthError(err);
-        setAuthError(diag);
-        setAuthModalOpen(true);
-        showNotice(`${diag.title} (${diag.code})`, 'warning');
-      }
-    },
-    [showNotice]
-  );
+  const handleSaveCodename = useCallback(
+    async (codename: string) => {
+      const trimmed = codename.trim();
+      const normalized = normalizeFazeHandle(trimmed);
+      if (!trimmed || !normalized) return;
 
-  const handleSignUpEmail = useCallback(
-    async (email: string, password: string, displayName?: string) => {
-      setAuthError(null);
-      try {
-        const cred = await signUpWithEmail(email, password, displayName);
-        setAuthError(null);
-        setAuthModalOpen(false);
-        showNotice(
-          `Created cloud account for ${displayName || cred.user.displayName || cred.user.email || 'Listener'}`
-        );
-      } catch (err) {
-        const diag = describeFirebaseAuthError(err);
-        setAuthError(diag);
-        setAuthModalOpen(true);
-        showNotice(`${diag.title} (${diag.code})`, 'warning');
+      const targetId = activeAccount?.id || (user ? `google:${user.uid}` : null);
+      if (targetId) {
+        const { accounts } = updateAccountCodename(targetId, trimmed);
+        setSavedAccounts(accounts);
       }
+      if (user) {
+        markCodenameConfirmed(user.uid);
+        void updatePublicProfile(user.uid, {
+          displayName: trimmed,
+          fazeHandle: normalized,
+        }).catch(() => {});
+      }
+      setUserAvatar((prev) => {
+        const next = { ...prev, displayName: trimmed };
+        saveUserAvatarConfig(next);
+        return next;
+      });
+      setNeedsFirstTimeCodename(false);
+      setAuthModalOpen(false);
+      showNotice(`UI codename set to @${normalized}`);
     },
-    [showNotice]
+    [activeAccount?.id, user, showNotice]
   );
 
   const handleUpdateIncomingShareLimit = useCallback(
@@ -2596,25 +2713,63 @@ export default function App() {
     };
   }, [addToMenu]);
 
-  // Desktop keyboard shortcuts
+  // Desktop keyboard shortcuts (ref-backed so listeners bind once cleanly and never interfere with inputs, buttons, or modals)
+  const shortcutStateRef = useRef({
+    currentTrack: queueSnap.current,
+    catalog,
+    chameleonEnabled: socialSettings.chameleonEnabled,
+    chameleonClickThrough: socialSettings.chameleonClickThrough,
+  });
+  shortcutStateRef.current = {
+    currentTrack: queueSnap.current,
+    catalog,
+    chameleonEnabled: socialSettings.chameleonEnabled,
+    chameleonClickThrough: socialSettings.chameleonClickThrough,
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+
+      // Alt+Shift+G toggles Click-Below-Glass pass-through while Chameleon glass is active
+      if (e.altKey && e.shiftKey && e.code === 'KeyG') {
+        const st = shortcutStateRef.current;
+        if (st.chameleonEnabled) {
+          e.preventDefault();
+          const next = !st.chameleonClickThrough;
+          handleUpdateSocialSettings({ chameleonClickThrough: next });
+          showNotice(
+            next
+              ? 'Glass Pass-Through ON — clicks go to apps below (Alt+Shift+G to unlock)'
+              : 'Glass Pass-Through OFF — Chameleon controls interactive'
+          );
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.tagName === 'BUTTON' ||
+          target.tagName === 'A' ||
+          target.isContentEditable ||
+          target.closest('[role="dialog"], [role="slider"], [role="textbox"], [contenteditable="true"]'))
       ) {
         return;
       }
+
       if (e.code === 'Space') {
         e.preventDefault();
-        if (queueSnap.current) {
+        const st = shortcutStateRef.current;
+        if (st.currentTrack) {
           void player.togglePlayPause();
-        } else if (catalog.length > 0) {
-          void player.playTrack(catalog[0]);
+        } else if (st.catalog.length > 0) {
+          void player.playTrack(st.catalog[0]);
         }
       } else if (e.shiftKey && e.code === 'ArrowRight') {
         e.preventDefault();
@@ -2626,7 +2781,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [player, queueSnap.current, catalog]);
+  }, [player, handleUpdateSocialSettings, showNotice]);
 
   // Non-blocking remote source discovery search (local/catalog results update synchronously on every keystroke)
   useEffect(() => {
@@ -3207,6 +3362,7 @@ export default function App() {
 
   const triggerAiSimilarQueueMix = useCallback(
     async (seedTrack: Track) => {
+      if (isTrackVideo(seedTrack)) return;
       const checkedPool = player.getCheckedCatalog();
       if (checkedPool.length <= 1) {
         showNotice(
@@ -3239,6 +3395,85 @@ export default function App() {
       }
     },
     [player, showNotice]
+  );
+
+  const handleEnqueueMoreLikeThis = useCallback(
+    async (seedTracks: Track[]) => {
+      const validSeeds = seedTracks.filter((t) => t.mediaKind !== 'image');
+      if (validSeeds.length === 0) return;
+      const seedTrack = validSeeds[0];
+      const seedIsVideo = isTrackVideo(seedTrack);
+
+      const snap = player.getQueueSnapshot();
+      const existingIds = Array.from(
+        new Set([
+          ...validSeeds.map((t) => t.id),
+          ...(snap.current ? [snap.current.id] : []),
+          ...snap.upNext.map((t) => t.id),
+        ])
+      );
+
+      let pool: Track[];
+      if (seedIsVideo) {
+        pool = catalog.filter((t) => isTrackVideo(t));
+      } else {
+        const checkedAudio = player.getCheckedCatalog();
+        const freshChecked = checkedAudio.filter((t) => !existingIds.includes(t.id));
+        pool =
+          freshChecked.length >= 3
+            ? checkedAudio
+            : catalog.filter((t) => isQueueMusicTrack(t));
+      }
+
+      const freshInPool = pool.filter((t) => !existingIds.includes(t.id));
+      // If everything in the pool is already queued, still pull top matches excluding only the seed & current track
+      const effectiveExcludeIds =
+        freshInPool.length > 0
+          ? existingIds
+          : Array.from(
+              new Set([
+                seedTrack.id,
+                ...(snap.current ? [snap.current.id] : []),
+              ])
+            );
+
+      const candidateCount = pool.filter((t) => !effectiveExcludeIds.includes(t.id)).length;
+      if (candidateCount === 0) {
+        showNotice(
+          seedIsVideo
+            ? 'No other videos found to enqueue like this'
+            : 'No other songs in your library to enqueue like this yet',
+          'info'
+        );
+        return;
+      }
+
+      setAiMatchingTrackId(seedTrack.id);
+      showNotice(`Finding tracks like "${seedTrack.title}"…`, 'info');
+      try {
+        const res = await requestSimilarTracksFromAi(seedTrack, pool, effectiveExcludeIds, 5);
+        const picks = res.tracks.filter((t) =>
+          seedIsVideo ? isTrackVideo(t) : isQueueMusicTrack(t)
+        );
+        if (picks.length === 0) {
+          showNotice(`No similar tracks found for "${seedTrack.title}"`, 'info');
+          return;
+        }
+        // Enqueue in reverse so rank #1 sits right at the top of Up Next
+        for (let i = picks.length - 1; i >= 0; i--) {
+          player.queueUpNext(picks[i]);
+        }
+        setQueueSnap(player.getQueueSnapshot());
+        showNotice(
+          `Enqueued ${picks.length} ${picks.length === 1 ? 'track' : 'tracks'} like "${seedTrack.title}" · ${res.vibeReason}`
+        );
+      } catch {
+        showNotice(`Unable to find similar tracks right now`, 'info');
+      } finally {
+        setAiMatchingTrackId((cur) => (cur === seedTrack.id ? null : cur));
+      }
+    },
+    [player, catalog, showNotice]
   );
 
   const syncPublicPlaylistToVine = useCallback(
@@ -3671,7 +3906,7 @@ export default function App() {
       listeningAutoStartedRef.current = true;
       listeningExcludedRef.current.add(pick.track.id);
       const ordered = subjectiveRandomizeTracks(
-        catalog.filter((t) => t.mediaKind !== 'image'),
+        catalog.filter((t) => isQueueMusicTrack(t)),
         tasteProfile,
         pick.track
       );
@@ -3737,6 +3972,39 @@ export default function App() {
 
   const compactChameleon = socialSettings.chameleonEnabled && socialSettings.chameleonCompact;
 
+  // Passive live acoustic fingerprint learner: analyzes real audio FFT & waveform energy
+  // while tracks play so mislabeled Ambient / Electronic / Spoken tracks auto-correct with zero overhead
+  const liveSonicSamplerRef = useRef<LiveSonicSampler | null>(null);
+  useEffect(() => {
+    if (
+      !effectivePlaying ||
+      !currentTrack ||
+      ytIsPrimary ||
+      currentTrack.mediaKind === 'video' ||
+      currentTrack.mediaKind === 'image' ||
+      currentTrack.youtubeVideoId
+    ) {
+      return;
+    }
+    if (!liveSonicSamplerRef.current) {
+      liveSonicSamplerRef.current = new LiveSonicSampler();
+    }
+    const sampler = liveSonicSamplerRef.current;
+    const freq = new Uint8Array(128);
+    const wave = new Uint8Array(128);
+    const interval = window.setInterval(() => {
+      try {
+        engine.getAnalysis(freq, wave);
+        sampler.sample(currentTrack, freq, wave);
+      } catch {
+        // Ignore transient Web Audio read errors
+      }
+    }, 140);
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [effectivePlaying, currentTrack, ytIsPrimary, engine]);
+
   // Sources, Dossier, and Repo are accessible only from Full UI (never Reduced Chameleon)
   useEffect(() => {
     if (
@@ -3767,7 +4035,11 @@ export default function App() {
   };
 
   const handleExitChameleonToFullUi = useCallback(() => {
-    handleUpdateSocialSettings({ chameleonEnabled: false, chameleonCompact: false });
+    handleUpdateSocialSettings({
+      chameleonEnabled: false,
+      chameleonCompact: false,
+      chameleonClickThrough: false,
+    });
   }, [handleUpdateSocialSettings]);
 
   const handleGoToTrackAlbum = useCallback(
@@ -3782,7 +4054,12 @@ export default function App() {
         (track.matchKey ? catalog.find((t) => t.matchKey === track.matchKey) : undefined) ||
         track;
       const artistName = (freshTrack.artist || track.artist || 'Unknown Artist').trim();
-      const albumName = (freshTrack.album || track.album || 'Singles & Loose Tracks').trim();
+      const albumName = (
+        freshTrack.album ||
+        track.album ||
+        getTrackOriginLabel(freshTrack).primary ||
+        'Singles & Loose Tracks'
+      ).trim();
       if (compactChameleon) {
         handleExitChameleonToFullUi();
       }
@@ -3792,6 +4069,177 @@ export default function App() {
     },
     [catalog, compactChameleon, handleExitChameleonToFullUi, handleVisitArtist, showNotice]
   );
+
+  // Unified ordered queue tracks for Shift+Click range multi-select & mass actions
+  const queueOrderedTracks = useMemo(() => {
+    const out: Track[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (t: Track | null | undefined) => {
+      if (!t || seen.has(t.id)) return;
+      seen.add(t.id);
+      out.push(t);
+    };
+    for (const t of queueSnap.past.slice(-3)) pushUnique(t);
+    pushUnique(queueSnap.current);
+    for (const t of queueSnap.upNext) pushUnique(t);
+    return out;
+  }, [queueSnap.past, queueSnap.current, queueSnap.upNext]);
+
+  const selectedQueueIdSet = useMemo(() => new Set(selectedQueueIds), [selectedQueueIds]);
+
+  const selectedQueueTracks = useMemo(() => {
+    if (selectedQueueIds.length === 0) return [];
+    const byId = new Map<string, Track>();
+    for (const t of queueOrderedTracks) byId.set(t.id, t);
+    return selectedQueueIds
+      .map((id) => byId.get(id))
+      .filter((t): t is Track => Boolean(t));
+  }, [selectedQueueIds, queueOrderedTracks]);
+
+  // Prune stale queue selection IDs whenever queue items change
+  useEffect(() => {
+    if (selectedQueueIds.length === 0) return;
+    const valid = new Set(queueOrderedTracks.map((t) => t.id));
+    setSelectedQueueIds((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [queueOrderedTracks, selectedQueueIds.length]);
+
+  const handleQueueRowSelect = useCallback(
+    (e: React.MouseEvent, track: Track, forceToggle = false) => {
+      const isRange = e.shiftKey && Boolean(queueSelectionAnchorRef.current);
+      const isToggle = forceToggle || e.ctrlKey || e.metaKey || e.shiftKey;
+      if (!isToggle) return false;
+
+      e.preventDefault();
+      e.stopPropagation();
+      setQueueContextMenu(null);
+
+      if (isRange && queueSelectionAnchorRef.current) {
+        const anchorIdx = queueOrderedTracks.findIndex(
+          (t) => t.id === queueSelectionAnchorRef.current
+        );
+        const curIdx = queueOrderedTracks.findIndex((t) => t.id === track.id);
+        if (anchorIdx >= 0 && curIdx >= 0) {
+          const lo = Math.min(anchorIdx, curIdx);
+          const hi = Math.max(anchorIdx, curIdx);
+          const rangeIds = queueOrderedTracks.slice(lo, hi + 1).map((t) => t.id);
+          setSelectedQueueIds((prev) =>
+            e.ctrlKey || e.metaKey
+              ? Array.from(new Set([...prev, ...rangeIds]))
+              : Array.from(new Set(rangeIds))
+          );
+          return true;
+        }
+      }
+
+      queueSelectionAnchorRef.current = track.id;
+      setSelectedQueueIds((prev) =>
+        prev.includes(track.id) ? prev.filter((id) => id !== track.id) : [...prev, track.id]
+      );
+      return true;
+    },
+    [queueOrderedTracks]
+  );
+
+  const handleRemoveTracksFromQueue = useCallback(
+    (tracksToRemove: Track[]) => {
+      if (tracksToRemove.length === 0) return;
+      const ids = Array.from(new Set(tracksToRemove.map((t) => t.id)));
+      const includeCurrent = Boolean(queueSnap.current && ids.includes(queueSnap.current.id));
+      const removed = player.removeTracksFromQueue(ids, { includeCurrent });
+      setSelectedQueueIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setQueueContextMenu(null);
+      if (removed > 0) {
+        showNotice(
+          removed === 1
+            ? `Removed "${tracksToRemove[0].title}" from queue`
+            : `Removed ${removed} tracks from queue`
+        );
+      }
+    },
+    [player, queueSnap.current, showNotice]
+  );
+
+  const handleDeleteQueueTracksFromLibrary = useCallback(
+    async (tracksToDelete: Track[]) => {
+      if (tracksToDelete.length === 0) return;
+      const ids = Array.from(new Set(tracksToDelete.map((t) => t.id)));
+      for (const id of ids) {
+        await player.deleteTrackFromLibrary(id);
+      }
+      setSelectedQueueIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setQueueContextMenu(null);
+      showNotice(
+        ids.length === 1
+          ? `Deleted "${tracksToDelete[0].title}" from library`
+          : `Deleted ${ids.length} tracks from library`
+      );
+    },
+    [player, showNotice]
+  );
+
+  const handleOpenQueueContextMenu = useCallback(
+    (e: React.MouseEvent, track: Track) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const useGroup = selectedQueueIdSet.has(track.id) && selectedQueueTracks.length > 0;
+      const targetTracks = useGroup ? selectedQueueTracks : [track];
+      if (!useGroup) {
+        queueSelectionAnchorRef.current = track.id;
+      }
+      setQueueMenuShowPlaylists(true);
+      setQueueMenuCreatingList(false);
+      setQueueMenuNewListName('');
+      setQueueContextMenu({
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 268)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 440)),
+        primaryTrack: track,
+        tracks: targetTracks,
+      });
+    },
+    [selectedQueueIdSet, selectedQueueTracks]
+  );
+
+  // Dismiss queue context menu on outside click & handle Delete/Escape shortcuts for Queue selection
+  useEffect(() => {
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (!queueContextMenu || e.button === 2) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-queue-context-menu="true"]')) return;
+      setQueueContextMenu(null);
+      setQueueMenuShowPlaylists(false);
+      setQueueMenuCreatingList(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+      if (e.key === 'Escape') {
+        if (queueContextMenu) setQueueContextMenu(null);
+        else if (selectedQueueIds.length > 0) setSelectedQueueIds([]);
+      } else if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        !inInput &&
+        selectedQueueTracks.length > 0
+      ) {
+        e.preventDefault();
+        handleRemoveTracksFromQueue(selectedQueueTracks);
+      }
+    };
+    window.addEventListener('mousedown', onDocMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDocMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [queueContextMenu, selectedQueueIds.length, selectedQueueTracks, handleRemoveTracksFromQueue]);
 
   const handleCloseFazer = () => {
     try {
@@ -3812,7 +4260,6 @@ export default function App() {
   if (fazerClosed) {
     return (
       <div className="h-screen w-screen bg-[#0B0C0E] text-[#F3F4F6] flex flex-col items-center justify-center gap-4 select-none">
-        <BrandEmblem className="w-12 h-8 opacity-80" />
         <div className="text-base font-display font-semibold tracking-tight">
           {socialSettings.brandName} Closed
         </div>
@@ -3939,17 +4386,17 @@ export default function App() {
             className="group flex items-center gap-2 text-base sm:text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-[#E08E45] transition-colors cursor-pointer min-h-[40px]"
             title={`Click ${socialSettings.brandName} to close`}
           >
-            <BrandEmblem className="w-7 h-4 sm:w-8 sm:h-5 shrink-0" />
             <span className="flex items-baseline gap-1.5">
               <span>{socialSettings.brandName}</span>
             </span>
           </button>
 
-          {/* Compact Top-Left Reactive Visuals Window (On/Off + Tap for Full-Screen Stem Navigator) */}
+          {/* Compact Top-Left Visual Mix Circle Window (Tap for Same-Room Circle, Calibration & Bottom Parti Toggle) */}
           <TopLeftMiniVisuals
             engine={engine}
             currentTrack={currentTrack}
             playing={effectivePlaying}
+            detectedBpm={audioSnap.detectedBpm}
             onTogglePlayPause={() => {
               if (currentTrack) {
                 void player.togglePlayPause();
@@ -3960,6 +4407,32 @@ export default function App() {
             onPrev={() => void player.prev()}
             onNext={() => void player.next()}
             onFullscreenChange={setMiniVisualsFullscreen}
+            roomCommand={visualMixRoomCmd}
+            userAvatar={userAvatar}
+            ownerHandle={
+              activeLibraryUsername || myFazeHandle
+                ? `@${activeLibraryUsername || myFazeHandle}`
+                : '@Host'
+            }
+            ownerSignedIn={isSignedInSession}
+            onUpdateUserAvatar={handleUpdateUserAvatar}
+            userModelUrl={userModelUrl}
+            onImportUserModel={handleImportUserModel}
+            muse={singleMuse}
+            onUpdateMuse={handleUpdateSingleMuse}
+            museModelUrl={museModelUrl}
+            onImportMuseModel={handleImportMuseModel}
+            lastReaction={museLastReaction}
+            onReactionResult={setMuseLastReaction}
+            mookSnapshot={mookSnapshot}
+            onMookSnapshotChange={setMookSnapshot}
+            onOpenFullBackendGuide={() => {
+              setVisualMixRoomCmd((prev) => ({ seq: (prev?.seq ?? 0) + 1, open: false }));
+              window.setTimeout(() => {
+                handleOpenCalibrationStudio('backend');
+              }, 40);
+            }}
+            onNotify={(msg, tone) => showNotice(msg, tone === 'warn' ? 'warning' : 'info')}
           />
 
           {/* Sign In / Account Chip positioned right alongside Top-Left Mini Visuals */}
@@ -3967,21 +4440,21 @@ export default function App() {
             type="button"
             onClick={() => setAuthModalOpen(true)}
             className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              user
+              isSignedInSession
                 ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/20'
                 : 'bg-[#171A21] border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45]/15'
             }`}
             title={
-              user
-                ? `Signed in as @${myFazeHandle || 'Online'} — manage account`
-                : 'Sign in with Email/Google or choose an instant @FAZE profile'
+              isSignedInSession
+                ? `Logged on as ${user?.email || activeAccount?.email || `@${activeLibraryUsername || myFazeHandle}`} — edit UI codename or switch account`
+                : 'Sign in with Google or set a UI codename profile'
             }
           >
-            {user ? (
+            {isSignedInSession ? (
               <>
                 <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono text-[11px] max-w-[74px] sm:max-w-[96px] truncate">
-                  @{myFazeHandle || 'Online'}
+                <span className="font-mono text-[11px] max-w-[82px] sm:max-w-[104px] truncate">
+                  @{activeLibraryUsername || myFazeHandle || 'Online'}
                 </span>
               </>
             ) : (
@@ -4128,12 +4601,14 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              const nextChameleon = !socialSettings.chameleonEnabled;
               handleUpdateSocialSettings({
-                chameleonEnabled: !socialSettings.chameleonEnabled,
+                chameleonEnabled: nextChameleon,
                 chameleonCompact: false,
-              })
-            }
+                ...(nextChameleon ? {} : { chameleonClickThrough: false }),
+              });
+            }}
             className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               socialSettings.chameleonEnabled
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
@@ -4143,6 +4618,40 @@ export default function App() {
           >
             <Eye className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Chameleon</span>
+          </button>
+
+          <button
+            type="button"
+            data-glass-unlock-hud="true"
+            disabled={!socialSettings.chameleonEnabled}
+            onClick={() => {
+              if (!socialSettings.chameleonEnabled) return;
+              const next = !socialSettings.chameleonClickThrough;
+              handleUpdateSocialSettings({ chameleonClickThrough: next });
+              showNotice(
+                next
+                  ? 'Click Thru ON — click apps below the glass (Alt+Shift+G or Click Thru to restore)'
+                  : 'Click Thru OFF — FAZER glass interactive'
+              );
+            }}
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              !socialSettings.chameleonEnabled
+                ? 'bg-[#14171E] border-white/[0.05] text-[#6B7280] opacity-40 cursor-not-allowed'
+                : socialSettings.chameleonClickThrough
+                  ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.22)]'
+                  : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+            }`}
+            title={
+              !socialSettings.chameleonEnabled
+                ? 'Enable Chameleon glass mode to use Click Thru'
+                : socialSettings.chameleonClickThrough
+                  ? 'Click Thru is ON — clicking open glass passes through to apps below (Alt+Shift+G)'
+                  : 'Click through open Chameleon glass to apps below (Alt+Shift+G)'
+            }
+            aria-pressed={socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough}
+          >
+            <MousePointerClick className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Click Thru</span>
           </button>
 
           <button
@@ -4498,6 +5007,114 @@ export default function App() {
               </div>
             )}
 
+            {/* Queue Multi-Select Bulk Action Bar */}
+            {selectedQueueTracks.length > 0 && (
+              <div className="rounded-lg bg-[#151A25] border border-[#E08E45]/45 p-2 space-y-2 shrink-0">
+                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                  <span className="font-mono font-semibold tabular-nums text-[#E08E45]">
+                    {selectedQueueTracks.length} selected
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {queueSnap.upNext.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedQueueIds(queueSnap.upNext.map((t) => t.id))
+                        }
+                        className="text-[#9CA3AF] hover:text-white transition-colors"
+                        title="Select all upcoming tracks in queue"
+                      >
+                        Select All ({queueSnap.upNext.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedQueueIds([])}
+                      className="text-[#6B7280] hover:text-white transition-colors"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveTracksFromQueue(selectedQueueTracks)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-500/15 hover:bg-red-500/25 border border-red-400/35 text-[11px] font-medium text-red-200 transition-colors"
+                    title="Remove all selected tracks from the queue (Delete key)"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Remove ({selectedQueueTracks.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setQueueMenuShowPlaylists(true);
+                      setQueueMenuCreatingList(false);
+                      setQueueContextMenu({
+                        x: Math.min(rect.left, window.innerWidth - 252),
+                        y: Math.min(rect.bottom + 6, window.innerHeight - 320),
+                        primaryTrack: selectedQueueTracks[0],
+                        tracks: selectedQueueTracks,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] text-[#E5E7EB] transition-colors"
+                    title="Add selected queue tracks to a playlist or more actions"
+                  >
+                    <ListPlus className="w-3 h-3 text-[#E08E45]" />
+                    <span>Playlist</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleLoopSelectionInfinitely(selectedQueueTracks);
+                      setSelectedQueueIds([]);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-[11px] text-emerald-200 transition-colors"
+                    title="Loop selected tracks infinitely"
+                  >
+                    <Repeat className="w-3 h-3" />
+                    <span>Loop</span>
+                  </button>
+                  {selectedQueueTracks[0] && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileDrawerOpen(false);
+                          handleVisitArtist(selectedQueueTracks[0].artist, null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-[11px] text-[#D1D5DB] transition-colors"
+                        title={`Go to artist: ${selectedQueueTracks[0].artist}`}
+                      >
+                        <UserIcon className="w-3 h-3 text-[#E08E45]" />
+                        <span>Artist</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleEnqueueMoreLikeThis(selectedQueueTracks)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#E08E45]/15 hover:bg-[#E08E45]/25 border border-[#E08E45]/30 text-[11px] text-[#F5CFA0] transition-colors"
+                        title={`Enqueue similar tracks like "${selectedQueueTracks[0].title}"`}
+                      >
+                        <Sparkles className="w-3 h-3 text-[#E08E45]" />
+                        <span>More Like</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleGoToTrackAlbum(selectedQueueTracks[0])}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.12] border border-white/10 text-[11px] text-[#D1D5DB] transition-colors"
+                        title={`Go to album: ${selectedQueueTracks[0].album || getTrackOriginLabel(selectedQueueTracks[0]).primary}`}
+                      >
+                        <Disc3 className="w-3 h-3 text-[#E08E45]" />
+                        <span>Album</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
             {!queueSnap.current && queueSnap.upNext.length === 0 && queueSnap.past.length === 0 ? (
               <div className="flex-1 flex items-center justify-center rounded-lg border border-dashed border-white/[0.08] bg-[#0B0C0E]/50 p-4 text-center">
                 <p className="text-xs text-[#6B7280] leading-relaxed">
@@ -4505,160 +5122,339 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
-                {queueSnap.past.slice(-3).map((t, i) => (
-                  <div
-                    key={`qp-${t.id}-${i}`}
-                    draggable
-                    onDragStart={(e) => {
-                      setActiveDraggedTrack(t, 'queue');
-                      const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                      e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                      e.dataTransfer.setData('text/plain', payload);
-                    }}
-                    onDragEnd={() => {
-                      clearActiveDraggedTrack();
-                      setDraggingTrackTitle(null);
-                    }}
-                    onContextMenu={(e) => handleGoToTrackAlbum(t, e)}
-                    title="Click to play · Right-click to go to album"
-                    className="group flex items-center gap-1.5 px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors opacity-65"
-                  >
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1 select-none">
+                {queueSnap.past.slice(-3).map((t, i) => {
+                  const isQSelected = selectedQueueIdSet.has(t.id);
+                  const origin = getTrackOriginLabel(t);
+                  return (
                     <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => void player.playTrack(t)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') void player.playTrack(t);
-                      }}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
-                      <div className="text-xs text-[#9CA3AF] truncate">{t.title}</div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleQuickAddTrackToActiveMix(t)}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
-                      title="Add to playlist"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-
-                {queueSnap.current && (
-                  <div
-                    draggable
-                    onDragStart={(e) => {
-                      if ((e.target as HTMLElement)?.closest('button, input, a')) {
-                        e.preventDefault();
-                        return;
-                      }
-                      setActiveDraggedTrack(queueSnap.current!, 'now-playing');
-                      const payload = serializeDraggedTrack({
-                        trackId: queueSnap.current!.id,
-                        source: 'now-playing',
-                      });
-                      try {
+                      key={`qp-${t.id}-${i}`}
+                      draggable={!isQSelected}
+                      onDragStart={(e) => {
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                          e.preventDefault();
+                          return;
+                        }
+                        setActiveDraggedTrack(t, 'queue');
+                        const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
                         e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
                         e.dataTransfer.setData('text/plain', payload);
-                        e.dataTransfer.effectAllowed = 'copyMove';
-                      } catch {
-                        // activeDraggedTrack carries drag reliably
-                      }
-                    }}
-                    onDragEnd={() => {
-                      clearActiveDraggedTrack();
-                      setDraggingTrackTitle(null);
-                    }}
-                    onContextMenu={(e) => handleGoToTrackAlbum(queueSnap.current, e)}
-                    className="px-3 py-2.5 rounded-lg fazer-playing-row flex items-start justify-between gap-2 cursor-grab shadow-md"
-                    title="Currently Playing · Drag onto any playlist · Right-click to go to album"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[10px] font-mono uppercase text-[#E08E45] font-bold flex items-center gap-1.5">
-                        {effectivePlaying ? (
-                          <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
-                            <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar" />
-                            <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-1" />
-                            <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
-                          </span>
-                        ) : (
-                          <GripVertical className="w-2.5 h-2.5 opacity-75" />
-                        )}
-                        <span>{effectivePlaying ? 'Now Playing' : 'Loaded'}</span>
+                      }}
+                      onDragEnd={() => {
+                        clearActiveDraggedTrack();
+                        setDraggingTrackTitle(null);
+                      }}
+                      onClick={(e) => {
+                        if (handleQueueRowSelect(e, t, false)) return;
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) return;
+                        queueSelectionAnchorRef.current = t.id;
+                        void player.playTrack(t);
+                      }}
+                      onContextMenu={(e) => handleOpenQueueContextMenu(e, t)}
+                      title="Click to play · Shift/Ctrl+Click to multi-select · Right-click for menu"
+                      className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-md transition-colors cursor-pointer ${
+                        isQSelected
+                          ? 'bg-[#E08E45]/20 ring-1 ring-[#E08E45]/60 opacity-100'
+                          : 'hover:bg-white/[0.04] opacity-70'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isQSelected}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleQueueRowSelect(e, t, true);
+                        }}
+                        onChange={() => {}}
+                        aria-label={`Select ${t.title}`}
+                        className={`accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
+                          isQSelected || selectedQueueTracks.length > 0
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100'
+                        }`}
+                      />
+                      <div className="flex-1 min-w-0 text-left">
+                        <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
+                        <div className="text-xs text-[#9CA3AF] truncate">{t.title}</div>
+                        <div className="text-[10px] text-[#6B7280] truncate flex items-center gap-1">
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMobileDrawerOpen(false);
+                              handleVisitArtist(t.artist, null);
+                            }}
+                            className="hover:text-[#E08E45] hover:underline truncate"
+                          >
+                            {t.artist}
+                          </button>
+                          <span>·</span>
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => handleGoToTrackAlbum(t, e)}
+                            className="hover:text-[#E08E45] hover:underline truncate"
+                          >
+                            {origin.primary}
+                          </button>
+                        </div>
                       </div>
-                      <div className="text-xs font-bold text-white truncate mt-0.5">
-                        {queueSnap.current.title}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleQuickAddTrackToActiveMix(t);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
+                        title="Add to playlist"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {queueSnap.current && (() => {
+                  const cur = queueSnap.current;
+                  const isQSelected = selectedQueueIdSet.has(cur.id);
+                  const curOrigin = getTrackOriginLabel(cur);
+                  return (
+                    <div
+                      draggable={!isQSelected}
+                      onDragStart={(e) => {
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                          e.preventDefault();
+                          return;
+                        }
+                        setActiveDraggedTrack(cur, 'now-playing');
+                        const payload = serializeDraggedTrack({
+                          trackId: cur.id,
+                          source: 'now-playing',
+                        });
+                        try {
+                          e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                          e.dataTransfer.setData('text/plain', payload);
+                          e.dataTransfer.effectAllowed = 'copyMove';
+                        } catch {
+                          // activeDraggedTrack carries drag reliably
+                        }
+                      }}
+                      onDragEnd={() => {
+                        clearActiveDraggedTrack();
+                        setDraggingTrackTitle(null);
+                      }}
+                      onClick={(e) => {
+                        if (handleQueueRowSelect(e, cur, false)) return;
+                      }}
+                      onContextMenu={(e) => handleOpenQueueContextMenu(e, cur)}
+                      className={`group px-2.5 py-2.5 rounded-lg fazer-playing-row flex items-start gap-2 cursor-grab shadow-md ${
+                        isQSelected ? 'ring-2 ring-[#E08E45]' : ''
+                      }`}
+                      title="Currently Playing · Shift/Ctrl+Click to select · Right-click for actions"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isQSelected}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleQueueRowSelect(e, cur, true);
+                        }}
+                        onChange={() => {}}
+                        aria-label={`Select ${cur.title}`}
+                        className={`mt-1 accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
+                          isQSelected || selectedQueueTracks.length > 0
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100'
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[10px] font-mono uppercase text-[#E08E45] font-bold flex items-center gap-1.5">
+                          {effectivePlaying ? (
+                            <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
+                              <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar" />
+                              <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-1" />
+                              <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
+                            </span>
+                          ) : (
+                            <GripVertical className="w-2.5 h-2.5 opacity-75" />
+                          )}
+                          <span>{effectivePlaying ? 'Now Playing' : 'Loaded'}</span>
+                        </div>
+                        <div className="text-xs font-bold text-white truncate mt-0.5">
+                          {cur.title}
+                        </div>
+                        <div className="text-[11px] text-[#D1D5DB] truncate flex items-center gap-1 min-w-0">
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMobileDrawerOpen(false);
+                              handleVisitArtist(cur.artist, null);
+                            }}
+                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                            title={`Go to artist: ${cur.artist}`}
+                          >
+                            {cur.artist}
+                          </button>
+                          <span className="text-[#6B7280] shrink-0" aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => handleGoToTrackAlbum(cur, e)}
+                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                            title={`Open album: ${cur.album || curOrigin.primary}`}
+                          >
+                            {curOrigin.primary}
+                          </button>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-[#D1D5DB] truncate">
-                        {queueSnap.current.artist} · {getTrackOriginLabel(queueSnap.current).primary}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleQuickAddTrackToActiveMix(cur);
+                        }}
+                        className="p-1 rounded text-[#E08E45] hover:bg-[#E08E45]/20 shrink-0"
+                        title="Add playing track to playlist"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {(queueShowAll ? queueSnap.upNext : queueSnap.upNext.slice(0, 80)).map((t, i) => {
+                  const isQSelected = selectedQueueIdSet.has(t.id);
+                  const origin = getTrackOriginLabel(t);
+                  return (
+                    <div
+                      key={`q-${t.id}-${i}`}
+                      draggable={!isQSelected}
+                      onDragStart={(e) => {
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                          e.preventDefault();
+                          return;
+                        }
+                        setActiveDraggedTrack(t, 'queue');
+                        const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
+                        try {
+                          e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                          e.dataTransfer.setData('text/plain', payload);
+                          e.dataTransfer.effectAllowed = 'copyMove';
+                        } catch {
+                          // activeDraggedTrack carries drag reliably
+                        }
+                      }}
+                      onDragEnd={() => {
+                        clearActiveDraggedTrack();
+                        setDraggingTrackTitle(null);
+                      }}
+                      onClick={(e) => {
+                        if (handleQueueRowSelect(e, t, false)) return;
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) return;
+                        queueSelectionAnchorRef.current = t.id;
+                        if (selectedQueueTracks.length > 0) {
+                          setSelectedQueueIds([]);
+                        }
+                        void player.playTrack(t);
+                      }}
+                      onContextMenu={(e) => handleOpenQueueContextMenu(e, t)}
+                      title="Click to play · Shift/Ctrl+Click or check to multi-select · Right-click for actions"
+                      className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-md transition-colors cursor-pointer ${
+                        isQSelected
+                          ? 'bg-[#E08E45]/20 ring-1 ring-[#E08E45]/60'
+                          : 'hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isQSelected}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleQueueRowSelect(e, t, true);
+                        }}
+                        onChange={() => {}}
+                        aria-label={`Select ${t.title}`}
+                        className={`accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
+                          isQSelected || selectedQueueTracks.length > 0
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100'
+                        }`}
+                      />
+                      <div className="flex-1 min-w-0 text-left">
+                        <div className="text-xs text-[#E5E7EB] truncate">{t.title}</div>
+                        <div className="text-[11px] text-[#6B7280] truncate flex items-center gap-1 min-w-0">
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMobileDrawerOpen(false);
+                              handleVisitArtist(t.artist, null);
+                            }}
+                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                            title={`Go to artist: ${t.artist}`}
+                          >
+                            {t.artist}
+                          </button>
+                          <span className="shrink-0" aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => handleGoToTrackAlbum(t, e)}
+                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                            title={`Open album: ${t.album || origin.primary}`}
+                          >
+                            {origin.primary}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleQuickAddTrackToActiveMix(t);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
+                          title="Add to playlist"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveTracksFromQueue([t]);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#6B7280] hover:text-red-400"
+                          title="Remove from queue"
+                          aria-label={`Remove ${t.title} from queue`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleQuickAddTrackToActiveMix(queueSnap.current!)}
-                      className="p-1 rounded text-[#E08E45] hover:bg-[#E08E45]/20 shrink-0"
-                      title="Add playing track to playlist"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  );
+                })}
+
+                {!queueShowAll && queueSnap.upNext.length > 80 && (
+                  <button
+                    type="button"
+                    onClick={() => setQueueShowAll(true)}
+                    className="w-full py-1.5 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-[11px] font-mono text-[#9CA3AF] hover:text-white transition-colors"
+                  >
+                    Show all {queueSnap.upNext.length} queued tracks
+                  </button>
                 )}
-
-                {queueSnap.upNext.slice(0, 50).map((t, i) => (
-                  <div
-                    key={`q-${t.id}-${i}`}
-                    draggable
-                    onDragStart={(e) => {
-                      if ((e.target as HTMLElement)?.closest('button, input, a')) {
-                        e.preventDefault();
-                        return;
-                      }
-                      setActiveDraggedTrack(t, 'queue');
-                      const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                      try {
-                        e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                        e.dataTransfer.setData('text/plain', payload);
-                        e.dataTransfer.effectAllowed = 'copyMove';
-                      } catch {
-                        // activeDraggedTrack carries drag reliably
-                      }
-                    }}
-                    onDragEnd={() => {
-                      clearActiveDraggedTrack();
-                      setDraggingTrackTitle(null);
-                    }}
-                    onContextMenu={(e) => handleGoToTrackAlbum(t, e)}
-                    title="Click to play · Drag to playlist · Right-click to go to album"
-                    className="group flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-grab"
-                  >
-                    <GripVertical className="w-3 h-3 text-[#4B5563] shrink-0" />
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => void player.playTrack(t)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') void player.playTrack(t);
-                      }}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <div className="text-xs text-[#E5E7EB] truncate">{t.title}</div>
-                      <div className="text-[11px] text-[#6B7280] truncate">
-                        {t.artist} · {getTrackOriginLabel(t).primary}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleQuickAddTrackToActiveMix(t)}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45] shrink-0"
-                      title="Add to playlist"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
               </div>
             )}
           </section>
@@ -4690,12 +5486,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  const upNextAudio = queueSnap.upNext.filter((t) => isQueueMusicTrack(t));
+                  const displayedAudio = displayedTracks.filter((t) => isQueueMusicTrack(t));
+                  const catalogAudio = catalog.filter((t) => isQueueMusicTrack(t));
                   const pool =
-                    queueSnap.upNext.length > 1
-                      ? queueSnap.upNext
-                      : displayedTracks.filter((t) => t.mediaKind !== 'image').length > 1
-                        ? displayedTracks.filter((t) => t.mediaKind !== 'image')
-                        : catalog.filter((t) => t.mediaKind !== 'image');
+                    upNextAudio.length > 1
+                      ? upNextAudio
+                      : displayedAudio.length > 1
+                        ? displayedAudio
+                        : catalogAudio;
                   if (pool.length === 0) {
                     showNotice('Add songs to your library to subjectively randomize');
                     return;
@@ -4796,7 +5595,10 @@ export default function App() {
                   ? player.playTrackInList(t, contextList)
                   : player.playTrack(t))
               }
-              onPlayAll={(list) => void player.playTrackList(list, 0)}
+              onPlayAll={(list) => {
+                const audioOnly = list.filter((t) => isQueueMusicTrack(t));
+                void player.playTrackList(audioOnly.length > 0 ? audioOnly : list, 0);
+              }}
               onDeletePlaylist={(id) => {
                 playlists.delete(id);
                 setSavedPlaylists(playlists.list());
@@ -4830,6 +5632,7 @@ export default function App() {
               onLoopSelectionInfinitely={handleLoopSelectionInfinitely}
               onAddToLoopSelection={handleAddToLoopSelection}
               onReleaseSelectionLoop={handleReleaseSelectionLoop}
+              onEnqueueMoreLikeThis={(tracks) => void handleEnqueueMoreLikeThis(tracks)}
               onAddTracksToPlaylist={handleAddTracksToPlaylist}
               onCreatePlaylistFromTracks={handleCreatePlaylistFromTracks}
               onAuditionTrack={handleAuditionTrack}
@@ -4854,6 +5657,13 @@ export default function App() {
                 saveSettings({ playMode: 'playlist' });
                 showNotice(`Queue set to In Order · ${label}`);
               }}
+              playMode={queueSnap.mode}
+              onApplyLibraryOrder={(ordered, randomized, label) => {
+                player.applyLibraryOrder(ordered, randomized);
+                saveSettings({ playMode: randomized ? 'random' : 'playlist' });
+                if (label) showNotice(label);
+              }}
+              onResolveTrackAudioUrl={(track) => player.resolveTrackAudioUrl(track)}
               suspectTrackCount={suspectTrackCount}
               onOpenTrackRecovery={() => setTrackRecoveryOpen(true)}
               onNotify={(msg) => showNotice(msg)}
@@ -4991,6 +5801,7 @@ export default function App() {
                 showNotice(`Saved "${created.name}" (${tracks.length} tracks)`);
               }}
               onOpenRepoTab={IS_TAURI_DESKTOP ? undefined : () => setActiveTab('repo')}
+              onNotify={(msg) => showNotice(msg)}
             />
           )}
 
@@ -5070,10 +5881,13 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => {
+              draggable={false}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
                 if (currentTrack) handleGoToTrackAlbum(currentTrack);
               }}
-              className={`block w-full text-left text-[15px] font-display font-bold truncate transition-colors leading-tight ${
+              className={`block w-full text-left text-[15px] font-display font-bold truncate transition-colors leading-tight cursor-pointer ${
                 showBlinkedMsg && currentTrackAttachedMessage
                   ? 'text-[#E08E45]'
                   : currentTrack
@@ -5098,8 +5912,13 @@ export default function App() {
               <div className="text-xs text-[#9CA3AF] truncate mt-0.5 flex items-center gap-1 min-w-0">
                 <button
                   type="button"
-                  onClick={() => handleVisitArtist(currentTrack.artist, null)}
-                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                  draggable={false}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleVisitArtist(currentTrack.artist, null);
+                  }}
+                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink cursor-pointer"
                   title={`Visit ${currentTrack.artist}`}
                 >
                   {currentTrack.artist}
@@ -5107,14 +5926,11 @@ export default function App() {
                 <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    handleVisitArtist(
-                      currentTrack.artist,
-                      (currentTrack.album || 'Singles & Loose Tracks').trim()
-                    )
-                  }
-                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                  title={`Album / Origin: ${getTrackOriginLabel(currentTrack).primary} (${currentTrack.sourceName})`}
+                  draggable={false}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => handleGoToTrackAlbum(currentTrack, e)}
+                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink cursor-pointer"
+                  title={`Open album: ${getTrackOriginLabel(currentTrack).primary} (${currentTrack.sourceName})`}
                 >
                   {getTrackOriginLabel(currentTrack).primary}
                 </button>
@@ -5708,6 +6524,7 @@ export default function App() {
             void (list && list.length > 0 ? player.playTrackInList(t, list) : player.playTrack(t))
           }
           onGoToAlbum={(t) => handleGoToTrackAlbum(t)}
+          onTrackContextMenu={handleOpenQueueContextMenu}
           savedPlaylists={savedPlaylists}
           activeQueuePlaylistId={activeQueuePlaylistId}
           activeJam={activeJam}
@@ -5773,11 +6590,12 @@ export default function App() {
       {/* Chameleon Transparent Rim-Gleam Desktop Fixture HUD (Full Chameleon mode — high-contrast Play Mode + Dual Panels button) */}
       {socialSettings.chameleonEnabled && !compactChameleon && (
         <div
+          data-glass-unlock-hud="true"
           style={{
             backgroundColor: `rgba(var(--theme-rail-rgb), ${Math.max(0.55, socialSettings.chameleonOpacity)})`,
             borderColor: 'rgba(var(--theme-accent-rgb), 0.6)',
           }}
-          className="fixed bottom-24 left-6 z-30 w-[min(560px,calc(100%-48px))] rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.25)] px-3.5 py-2.5 text-xs space-y-2"
+          className="fixed bottom-24 left-6 z-30 w-[min(600px,calc(100%-48px))] rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.25)] px-3.5 py-2.5 text-xs space-y-2"
         >
           <div
             onDoubleClick={(e) => {
@@ -5844,6 +6662,26 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !socialSettings.chameleonClickThrough;
+                  handleUpdateSocialSettings({ chameleonClickThrough: next });
+                  showNotice(
+                    next
+                      ? 'Click Below Glass ON — clicks pass through to apps below (Alt+Shift+G to unlock)'
+                      : 'Click Below Glass OFF'
+                  );
+                }}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold border whitespace-nowrap transition-colors ${
+                  socialSettings.chameleonClickThrough
+                    ? 'bg-[#22D3EE] border-[#22D3EE] text-[#081018]'
+                    : 'bg-black/50 border-[#22D3EE]/45 text-[#22D3EE] hover:bg-[#22D3EE]/15'
+                }`}
+                title="Let clicks pass through the glass to apps underneath (Alt+Shift+G to toggle)"
+              >
+                {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
+              </button>
               <button
                 type="button"
                 onClick={handleEnterReducedChameleon}
@@ -6025,15 +6863,20 @@ export default function App() {
         onJoinWindowStream={(mode) => handleJoinWindowStream(mode, activeStreamInvite)}
       />
 
-      {/* Unified Sign-In, Taste Questions & FAZE Accounts Modal */}
+      {/* Unified Sign-In, UI Codename & FAZE Accounts Modal */}
       <AuthModal
         open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          setNeedsFirstTimeCodename(false);
+          setAuthModalOpen(false);
+        }}
         user={user}
         myFazeHandle={myFazeHandle}
         authError={authError}
         savedAccounts={savedAccounts}
         activeAccount={activeAccount}
+        needsCodenamePrompt={needsFirstTimeCodename}
+        onSaveCodename={handleSaveCodename}
         tasteProfile={tasteProfile}
         onSaveTasteProfile={(nextProfile, startNow) => {
           const saved = saveTasteProfile(nextProfile);
@@ -6044,7 +6887,7 @@ export default function App() {
               listeningExcludedRef.current.add(pick.track.id);
               listeningAutoStartedRef.current = true;
               const ordered = subjectiveRandomizeTracks(
-                catalog.filter((t) => t.mediaKind !== 'image'),
+                catalog.filter((t) => isQueueMusicTrack(t)),
                 saved,
                 pick.track
               );
@@ -6056,8 +6899,6 @@ export default function App() {
         }}
         onSignInGoogle={handleSignIn}
         onSignInRedirect={handleSignInRedirect}
-        onSignInEmail={handleSignInEmail}
-        onSignUpEmail={handleSignUpEmail}
         onSignOut={handleSignOut}
         onCreateLocalAccount={handleCreateLocalAccount}
         onSwitchAccount={handleSwitchAccount}
@@ -6119,6 +6960,237 @@ export default function App() {
         }}
         onNotify={(msg, tone) => showNotice(msg, tone)}
       />
+
+      {/* Queue Multi-Select & Track Right-Click Context Menu */}
+      {queueContextMenu && (
+        <div
+          data-queue-context-menu="true"
+          style={{ left: queueContextMenu.x, top: queueContextMenu.y }}
+          className="fixed z-[95] w-64 rounded-xl bg-[#131722] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between gap-2">
+            <span className="font-mono text-[11px] font-semibold text-[#E08E45] truncate">
+              {queueContextMenu.tracks.length === 1
+                ? queueContextMenu.primaryTrack.title
+                : `${queueContextMenu.tracks.length} queued tracks`}
+            </span>
+            {selectedQueueTracks.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedQueueIds([]);
+                  setQueueContextMenu(null);
+                }}
+                className="text-[10px] text-[#6B7280] hover:text-white shrink-0"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          {queueContextMenu.tracks.length === 1 ? (
+            <button
+              type="button"
+              onClick={() => {
+                void player.playTrack(queueContextMenu.primaryTrack);
+                setQueueContextMenu(null);
+              }}
+              className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+            >
+              <Play className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span>Play Now</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                void player.playTrackList(queueContextMenu.tracks, 0);
+                setQueueContextMenu(null);
+              }}
+              className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+            >
+              <Play className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span>Play Selected ({queueContextMenu.tracks.length})</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const t = queueContextMenu.primaryTrack;
+              setQueueContextMenu(null);
+              setMobileDrawerOpen(false);
+              handleVisitArtist(t.artist, null);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+          >
+            <UserIcon className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+            <span className="truncate">Go to Artist ({queueContextMenu.primaryTrack.artist})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const t = queueContextMenu.primaryTrack;
+              setQueueContextMenu(null);
+              handleGoToTrackAlbum(t);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+          >
+            <Disc3 className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+            <span className="truncate">
+              Go to Album ({queueContextMenu.primaryTrack.album || getTrackOriginLabel(queueContextMenu.primaryTrack).primary})
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const target = queueContextMenu.tracks;
+              setQueueContextMenu(null);
+              void handleEnqueueMoreLikeThis(target);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-[#E08E45]/15 hover:text-[#F5CFA0] transition-colors"
+          >
+            <span className="inline-flex items-center gap-2.5 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span className="truncate font-medium">More Like This · Enqueue</span>
+            </span>
+            <span className="text-[10px] font-mono text-[#9CA3AF] shrink-0">up next</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              handleLoopSelectionInfinitely(queueContextMenu.tracks);
+              setSelectedQueueIds([]);
+              setQueueContextMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-200 transition-colors"
+          >
+            <Repeat className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>
+              Loop {queueContextMenu.tracks.length === 1 ? 'Track' : `${queueContextMenu.tracks.length} Tracks`} (∞)
+            </span>
+          </button>
+
+          <div className="my-1 border-t border-white/[0.07]" />
+
+          {/* Add to Playlist submenu */}
+          <button
+            type="button"
+            onClick={() => {
+              setQueueMenuShowPlaylists((v) => !v);
+              setQueueMenuCreatingList(false);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-white/[0.06] transition-colors"
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span>Add to Playlist…</span>
+            </span>
+            <span className="text-[10px] text-[#6B7280]">{queueMenuShowPlaylists ? '▾' : '▸'}</span>
+          </button>
+
+          {queueMenuShowPlaylists && (
+            <div className="bg-[#0D1017] border-y border-white/[0.06] py-1 max-h-40 overflow-y-auto">
+              {savedPlaylists.length === 0 ? (
+                <div className="px-4 py-1.5 text-[11px] text-[#6B7280]">No playlists yet</div>
+              ) : (
+                savedPlaylists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => {
+                      handleAddTracksToPlaylist(pl.id, queueContextMenu.tracks);
+                      setQueueContextMenu(null);
+                    }}
+                    className="w-full px-4 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-white/[0.06] text-[11px]"
+                  >
+                    <span className="truncate">{pl.name}</span>
+                    <span className="font-mono tabular-nums text-[10px] text-[#6B7280]">
+                      {pl.tracks.length}
+                    </span>
+                  </button>
+                ))
+              )}
+              {!queueMenuCreatingList ? (
+                <button
+                  type="button"
+                  onClick={() => setQueueMenuCreatingList(true)}
+                  className="w-full px-4 py-1.5 text-left flex items-center gap-1.5 text-[11px] text-[#E08E45] hover:bg-white/[0.06]"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>New Playlist from Selection…</span>
+                </button>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleCreatePlaylistFromTracks(
+                      queueMenuNewListName.trim(),
+                      queueContextMenu.tracks
+                    );
+                    setQueueMenuNewListName('');
+                    setQueueMenuCreatingList(false);
+                    setQueueContextMenu(null);
+                  }}
+                  className="px-3 py-1.5 space-y-1.5"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={queueMenuNewListName}
+                    onChange={(e) => setQueueMenuNewListName(e.target.value)}
+                    placeholder="Playlist name…"
+                    className="w-full rounded bg-[#141822] border border-white/15 px-2 py-1 text-[11px] text-white placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setQueueMenuCreatingList(false)}
+                      className="px-2 py-0.5 text-[10px] text-[#9CA3AF] hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-2 py-0.5 rounded bg-[#E08E45] text-[#0B0C0E] text-[10px] font-semibold"
+                    >
+                      Create
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+
+          <div className="my-1 border-t border-white/[0.07]" />
+
+          <button
+            type="button"
+            onClick={() => handleRemoveTracksFromQueue(queueContextMenu.tracks)}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-red-300 hover:bg-red-500/15 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Remove {queueContextMenu.tracks.length === 1 ? 'from Queue' : `${queueContextMenu.tracks.length} from Queue`}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleDeleteQueueTracksFromLibrary(queueContextMenu.tracks)}
+            className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-red-400/90 hover:bg-red-500/20 transition-colors"
+          >
+            <X className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              Delete {queueContextMenu.tracks.length === 1 ? 'from Library' : `${queueContextMenu.tracks.length} from Library`}
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* Live Top-Right Floating Notification Banner (Incoming Drop / Peer Came Online / Stream Requested) */}
       {liveAlertBanner && (
@@ -7049,17 +8121,58 @@ export default function App() {
         </div>
       )}
 
-      {/* Window Edge-Snapping Rails (active whenever not fullscreen) */}
+      {/* Calibration Room & Single MBTI Muse Studio Modal */}
+      <CalibrationAndMuseModal
+        open={calibrationStudioOpen}
+        initialTab={calibrationStudioTab}
+        onClose={() => setCalibrationStudioOpen(false)}
+        engine={engine}
+        playing={effectivePlaying}
+        currentTrack={currentTrack}
+        detectedBpm={audioSnap.detectedBpm}
+        userAvatar={userAvatar}
+        onUpdateUserAvatar={handleUpdateUserAvatar}
+        userModelUrl={userModelUrl}
+        onImportUserModel={handleImportUserModel}
+        muse={singleMuse}
+        onUpdateMuse={handleUpdateSingleMuse}
+        museModelUrl={museModelUrl}
+        onImportMuseModel={handleImportMuseModel}
+        lastReaction={museLastReaction}
+        onReactionResult={setMuseLastReaction}
+        mookSnapshot={mookSnapshot}
+        onMookSnapshotChange={setMookSnapshot}
+        onNotify={(msg, tone) => showNotice(msg, tone === 'warn' ? 'warning' : 'info')}
+      />
+
+      {/* Window Edge-Snapping Zones (disabled during fullscreen or Chameleon glass so edge rails never block clicks below the glass) */}
       <WindowEdgeSnapper
         snapEdge={snapEdge}
         onChangeSnapEdge={setSnapEdge}
-        disabled={nativeFullscreen || miniVisualsFullscreen}
+        onNotify={(msg) => showNotice(msg, 'info')}
+        disabled={nativeFullscreen || miniVisualsFullscreen || socialSettings.chameleonEnabled}
       />
 
-      {/* Application Tray Mouseover Back / Stop / Forward Popup Widget */}
+      {/* Bottom-Center Hover-Reveal Parti Tab (drops half-screen blind over upper UI so lower player stays interactive) */}
+      <BottomPartiHoverTab
+        hidden={nativeFullscreen || socialSettings.chameleonClickThrough}
+        isOpen={miniVisualsFullscreen}
+        museBadge={singleMuse.enabled ? singleMuse.mbti : null}
+        onToggleParti={() => {
+          setVisualMixRoomCmd((prev) => ({
+            seq: (prev?.seq ?? 0) + 1,
+            open: !miniVisualsFullscreen,
+            mode: 'blind',
+            parti: true,
+          }));
+        }}
+      />
+
+      {/* Application Tray Mouseover Prev / Play-Pause / Next Popup Widget */}
       <TrayHoverWidget
         currentTrack={currentTrack}
         playing={effectivePlaying}
+        onTogglePlayPause={() => void player.togglePlayPause()}
         onBack={() => void player.prev()}
         onStop={() => player.stopPlayback()}
         onForward={() => void player.next()}

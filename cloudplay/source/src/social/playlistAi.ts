@@ -1,3 +1,4 @@
+import { isQueueMusicTrack, isTrackVideo } from '../sources/genres';
 import { Track } from '../sources/types';
 
 export interface SimilarTracksResult {
@@ -260,9 +261,10 @@ export async function requestSimilarTracksFromAi(
   existingIds: string[],
   maxPicks = 3
 ): Promise<SimilarTracksResult> {
+  const seedIsVideo = isTrackVideo(seedTrack);
   const playableCandidates = catalog.filter(
     (t) =>
-      t.mediaKind !== 'image' &&
+      (seedIsVideo ? isTrackVideo(t) : isQueueMusicTrack(t)) &&
       t.id !== seedTrack.id &&
       !existingIds.includes(t.id)
   );

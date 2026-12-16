@@ -21,14 +21,21 @@ Music streaming solved catalog access, but killed **shared discovery** and **col
 
 ---
 
-## 2. Shipped Now (v0.8.0 Live Prototype & Desktop Build)
+## 2. Shipped Now (v0.9.0 Live Prototype & Desktop Build)
 
 ### Core Media Studio & Multi-Source Library
 - **Dual-Deck Equal-Power Crossfade, Loop Controls (Off / Loop All / Loop One) & 10-Band Parametric EQ**: Unified with the 3D visual stage; Loop controls automatically lock off during live Jams while staying available across Videos Only, Music, Genres, Playlists, and Images slideshows.
+- **Acoustic Track Classifier & Filtered Randomizer**: Single toggle between Randomize / In Order paired with an **Allowed Track Types** dropdown backed by waveform/spectral classification so ambient and downtempo tracks aren't misfiled into electronica.
 - **Zero-Copy Multi-Format Media Import**: Local audio, video (MP4/MOV/MKV/WebM/AVI/WMV/FLV/MPG/TS/3GP), and images with IndexedDB handle persistence, duplicate fingerprinting, native \`<video>\` playback in a floating/full-stage dock, and a dedicated **Images** gallery tab.
 - **Multi-Account Identity Switching (\`FAZE:Username's Tracks\`)**: Sign into multiple Google or local FAZE profiles with instant switching and direct **Send to FAZE \`@username\`** drops across tracks, videos, images, artists, albums, and playlists.
 - **Artist → Album → Track Drill-Down & Native Like Sync**: Web/uploaded Artist Photos (\`S\` / \`M\` / \`L\` / \`XL\`), personal Notes on tracks/albums/artists, and bidirectional Like sync back to native sources while keeping Favorites universal.
-- **AI Style Atlas Theme Engine & Native Chameleon Transparent Fixture**: 8 curated studio themes inspired by Futurepedia's AI Style Atlas plus a true transparent desktop Chameleon mode with **On Top of Windows** vs. **Behind Windows** layering and compact HUD mode.
+- **AI Style Atlas Theme Engine & Native Chameleon Glass + Click-Through**: 8 curated studio themes inspired by Futurepedia's AI Style Atlas plus a true transparent desktop Chameleon mode with an external **Click Thru** toggle (auto-disabled outside glass) and compact HUD mode.
+
+### Parti Half-Screen Drop-Blind Room & Open-Source VRM 1.0 Avatars
+- **Half-Screen Drop-Blind Reveal**: Clicking the bottom **Parti** tab drops a resizable half-screen visual environment over the upper half of the player while keeping the lower library, queue, and transport live and interactive underneath, with a **Back** button and optional Full-Screen toggle.
+- **Open-Source Avatar Format Upload Pipeline (\`@pixiv/three-vrm\`, MIT)**: Built-in customizer format guide and direct stage drag-and-drop for **\`.vrm\` (VRM 1.0 & 0.x)** from VRoid Studio, CharacterStudio, Grab3D, or Blender/MPFB2 (with MToon cel-shading, live spring-bone hair/coat physics, eye tracking, and expressions), **\`.glb\` / \`.gltf\`** 3D rigs, and **\`.png\` / \`.webp\`** 2.5D illustrated character sheets.
+- **Art-Directed House Pack & Listening-Lounge Audio-IK**: Eliminates accidental uncanny valley with three selectable graphic styles (**MToon Cel**, **Noir Silhouette**, **Designer Matte**), sculpted hair ribbons, and subtle bass-driven knee bounce, head nod, and spring-bone sway instead of repetitive canned dance loops.
+- **Non-Intrusive Speech Word Balloons & Avatar Ownership Cards**: Comments from users and autonomous MBTI **Listeners** appear solely on demand as clean comic/editorial speech word balloons pointing to the speaker (auto-fading gently without ever interfering with audio or keyboard shortcuts). Every avatar carries a compact clickable nameplate revealing who owns it, its active format/file, persona/bio, and calibrated EQ rig.
 
 ### Real-Time Social Layer (Firebase Auth + Firestore)
 - **Solo Rehearsals ("Haunted House" Journal)** vs. **Live & Scheduled Jams** (\`Pool Party\`, \`Hot Tub\`, \`Hot Mic\`, \`Work\`, \`Family\`).
@@ -42,21 +49,21 @@ Music streaming solved catalog access, but killed **shared discovery** and **col
 - **Instant Local Shield + Server-Side Gemini Moderation**: Intercepts real and coded/spelled-out home street addresses, zip codes, phone numbers, relationship-danger signals, threats, spam, and party-rule violations before messages hit the room.
 
 ### Low-Key 3D Spatial Starting Point (Three.js)
-- **Furnishable 3D Proxy Room**: Place, recolor, and save studio furniture (sofa, monitors, synth desk, vinyl rack, lamp, rug, plant, wall art), customize your avatar silhouette/monolith/prisma/classic look, and click outside **cover-art silhouette visitors** to inspect their active track and peek into their room.
+- **Furnishable 3D Proxy Room**: Place, recolor, and save studio furniture (sofa, monitors, synth desk, vinyl rack, lamp, rug, plant, wall art) and click outside **cover-art silhouette visitors** to inspect their active track and peek into their room.
 - **Voxel-Tetris Endless Runner**: Chilled, ambient audio-reactive avatar cruising over shifting tetromino terrain blocks.
 - **5 Interactive Orbitable Math & Chaos Journey Tunnels**: Hyperbolic Space, Apophysis IFS, Organic Gyroid Maze, 3rd-Person Knots, and Spirograph Vortex.
 
 ---
 
-## 3. Investor & Engineering Roadmap (Post-v0.8.0)
+## 3. Investor & Engineering Roadmap (Post-v0.9.0)
 
 | Horizon | Milestone | Key Capabilities & Technical Requirements |
 | :--- | :--- | :--- |
 | **Phase 1: New Multi-Space Social UI Paradigm** | **Dedicated Space Tabs (\`Jams · Worms · Virus · Trains · Houses\`) + Auto-Connect on Exit Solo** | Evolve social navigation into first-class spaces (*working codenames: Jams, Worms, Virus, Trains, Houses*) so toggling out of Solo mode automatically fires connecting actions (presence broadcast, same-song serendipity radar, Worm/Virus sync, and Proxy House neighbor visibility) while freeing up primary workspace tabs. |
-| **Phase 2: Deeper Discovery, Themes & Pools** | **100+ Virus Auto-Stations, Expanded Style Atlas Theme Packs & Paid Cross-Site Priority Mixing** | Automatic community station spawning once a Worm bucket exceeds 100 unique upvotes; expandable user-authored themes inspired by the AI Style Atlas (typography, shaders, backdrop textures); OAuth partnerships with Spotify/Apple Music/Bandcamp/SoundCloud so paid-tier libraries mix first when appropriate. |
-| **Phase 3: Live Audio Sync & Co-Vibrations** | **Auto Beat-Match, Phaser/Fader Rotator Schema & Live DJs** | Server-synchronized BPM clock, phase-aligned cross-user transitions, slow/fast co-vibration tempo matching, and seamless switching between live DJ decks and Dance Cam feeds. |
+| **Phase 2: Open-Source VRM Scaling, Lip-Sync & Virus Auto-Stations** | **Single-Draw-Call VRM Optimizer, Browser Viseme Lip-Sync, Multi-User Word Balloons & 100+ Virus Stations** | Fork \`M3-org/CharacterStudio\`'s \`CharacterManager\` one-click VRM mesh/texture-atlas merger so crowded rooms run smoothly at one draw call per avatar; layer MIT zero-fee browser lip-sync visemes onto MC Announcer and MBTI **Listeners**; sync multi-user speech word balloons and avatar ownership cards across live Firestore Jams; auto-spawn community Virus stations at 100+ unique Worm upvotes. |
+| **Phase 3: Live Audio Sync, Cross-Site Mixing & Co-Vibrations** | **Auto Beat-Match, Paid Cross-Site Priority Mixing, Phaser/Fader Rotator & Featured DJ Spotlights** | Server-synchronized BPM clock, OAuth partnerships with Bandcamp/SoundCloud/Spotify/Apple Music for priority mixing, phase-aligned co-vibration transitions, live DJ handoffs, and optional WebGL Gaussian Head (\`aigc3d/LAM\`) spotlights for featured DJs and MCs. |
 | **Phase 4: Archival Media & Social Video** | **Full Haunted House Audio Captures, Ghost Train Replay & Live H3-30 Feature Clips** | Synchronized audio + chat timeline playback for archived Rehearsals and Ghost Train sessions; short-form highlight video reels with continuous multimodal video safety monitoring. |
-| **Phase 5: Extra — Interactive Rhythm Sandbox** | **Low-Key Proxy Interactions → Optional Vibe-Coded Rhythm Mini-Games** | *(Positioned intentionally as an "extra" after core social 3D stabilizes)*: Expanded multi-user room visits, collaborative furniture/theme packs, and an eventual creator SDK for submitting lightweight rhythm-synced visualizers and mini-games. |
+| **Phase 5: Extra — Curated House Packs & Interactive Rhythm Sandbox** | **Blender/MPFB2 House Pack Expansion → Optional Vibe-Coded Rhythm Mini-Games** | *(Positioned intentionally as an "extra" after core social 3D stabilizes)*: Author cohesive Blender/MPFB2 MToon streetwear outfits and props, collaborative room furniture/theme packs, and an eventual creator SDK for lightweight rhythm-synced visualizers and mini-games. |
 
 ---
 

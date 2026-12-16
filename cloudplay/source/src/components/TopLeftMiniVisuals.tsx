@@ -1,21 +1,56 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  ChevronLeft,
-  ChevronRight,
+  ArrowLeft,
   Eye,
   EyeOff,
+  GripHorizontal,
+  Info,
   Maximize2,
+  MessageCircle,
+  Minimize2,
   Pause,
   Play,
+  Send,
   SkipBack,
   SkipForward,
+  Sliders,
+  Upload,
+  Users,
+  Wand2,
   Waves,
   X,
 } from 'lucide-react';
 import { WebAudioEngine } from '../audio/engine';
+import { EQ_PRESETS } from '../audio/types';
 import { Track } from '../sources/types';
+import {
+  MBTI_PROFILES,
+  MUSE_BACKENDS,
+  MUSE_BIAS_POOL,
+  checkSafewordTrigger,
+  describeAvatarFormat,
+  requestMuseReaction,
+  type MuseReactionResult,
+  type SingleMuseConfig,
+  type UserAvatarConfig,
+} from '../muse/museEngine';
+import type { MookSyncSnapshot } from '../muse/mookDriveSync';
+import { PartiAvatarCanvas } from './PartiAvatarCanvas';
+import {
+  SameRoomCalibrationDrawer,
+  type RoomDrawerSection,
+} from './SameRoomCalibrationDrawer';
 
 export type VisualStemView = 'all' | 'bass' | 'pulse' | 'air';
+
+export interface VisualMixRoomCommand {
+  seq: number;
+  open: boolean;
+  mode?: 'blind' | 'full';
+  parti?: boolean;
+  customize?: boolean;
+  section?: RoomDrawerSection;
+}
 
 interface StemDef {
   id: VisualStemView;
@@ -70,10 +105,28 @@ interface TopLeftMiniVisualsProps {
   engine: WebAudioEngine;
   currentTrack: Track | null;
   playing: boolean;
+  detectedBpm?: number | null;
   onTogglePlayPause: () => void;
   onPrev: () => void;
   onNext: () => void;
   onFullscreenChange?: (open: boolean) => void;
+  roomCommand?: VisualMixRoomCommand | null;
+  userAvatar: UserAvatarConfig;
+  ownerHandle?: string;
+  ownerSignedIn?: boolean;
+  onUpdateUserAvatar: (next: UserAvatarConfig) => void;
+  userModelUrl: string | null;
+  onImportUserModel: (file: File | null) => void;
+  muse: SingleMuseConfig;
+  onUpdateMuse: (next: SingleMuseConfig) => void;
+  museModelUrl: string | null;
+  onImportMuseModel: (file: File | null) => void;
+  lastReaction: MuseReactionResult | null;
+  onReactionResult: (res: MuseReactionResult) => void;
+  mookSnapshot: MookSyncSnapshot | null;
+  onMookSnapshotChange: (snapshot: MookSyncSnapshot | null) => void;
+  onOpenFullBackendGuide: () => void;
+  onNotify: (msg: string, tone?: 'info' | 'warn') => void;
 }
 
 function bandEnergy(freq: Uint8Array, start: number, end: number): number {
@@ -89,20 +142,90 @@ export function TopLeftMiniVisuals({
   engine,
   currentTrack,
   playing,
+  detectedBpm = null,
   onTogglePlayPause,
   onPrev,
   onNext,
   onFullscreenChange,
+  roomCommand = null,
+  userAvatar,
+  ownerHandle = '@Host',
+  ownerSignedIn = false,
+  onUpdateUserAvatar,
+  userModelUrl,
+  onImportUserModel,
+  muse,
+  onUpdateMuse,
+  museModelUrl,
+  onImportMuseModel,
+  lastReaction,
+  onReactionResult,
+  mookSnapshot,
+  onMookSnapshotChange,
+  onOpenFullBackendGuide,
+  onNotify,
 }: TopLeftMiniVisualsProps) {
   const [enabled, setEnabled] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
-  const [stemIdx, setStemIdx] = useState(0);
-  const [stemMeters, setStemMeters] = useState({ bass: 0, pulse: 0, air: 0 });
+  const [roomPresentation, setRoomPresentation] = useState<'blind' | 'full'>('blind');
+  const [blindHeightVh, setBlindHeightVh] = useState(52);
+  const [stageDragOver, setStageDragOver] = useState<'user' | 'muse' | null>(null);
+  const [stemIdx] = useState(1); // Foundation Bass circle when toggled on
+  const [bassCircleVisible, setBassCircleVisible] = useState(false);
+  const [partiVisible, setPartiVisible] = useState(true);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [drawerSection, setDrawerSection] = useState<RoomDrawerSection>('avatar');
+  const [drawerTarget, setDrawerTarget] = useState<'user' | 'muse'>('user');
+  const [promptInput, setPromptInput] = useState('');
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [userBalloon, setUserBalloon] = useState<{ text: string; timestamp: number } | null>(null);
+  const [museBalloon, setMuseBalloon] = useState<{
+    text: string;
+    mood?: string;
+    vibeScore?: number;
+    timestamp: number;
+  } | null>(null);
+  const [hoveredBalloon, setHoveredBalloon] = useState<'user' | 'muse' | null>(null);
+  const [inspectedAvatar, setInspectedAvatar] = useState<'user' | 'muse' | null>(null);
+  const [reacting, setReacting] = useState(false);
+  const [reactError, setReactError] = useState<string | null>(null);
+  const stemMetersRef = useRef({ bass: 0, pulse: 0, air: 0 });
+  const bassMeterElRef = useRef<HTMLDivElement | null>(null);
+  const pulseMeterElRef = useRef<HTMLDivElement | null>(null);
+  const airMeterElRef = useRef<HTMLDivElement | null>(null);
   const miniCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fullCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const quickUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const quickUploadTargetRef = useRef<'user' | 'muse'>('user');
   const lastTrackIdRef = useRef<string | null>(null);
+  const lastAutoReactTrackRef = useRef<string | null>(null);
+  const lastShownReactionTsRef = useRef<number>(lastReaction?.timestamp ?? 0);
 
-  // Auto-engage visuals when the user chooses a song (unless they turned it off mid-track)
+  // Honor external open / customize / parti room commands (always showing avatar in view first)
+  useEffect(() => {
+    if (!roomCommand) return;
+    setEnabled(true);
+    setFullscreen(roomCommand.open);
+    if (roomCommand.mode) {
+      setRoomPresentation(roomCommand.mode);
+    } else if (roomCommand.open) {
+      setRoomPresentation('blind');
+    }
+    if (roomCommand.open) {
+      setBassCircleVisible(false);
+      setPartiVisible(typeof roomCommand.parti === 'boolean' ? roomCommand.parti : true);
+    } else if (typeof roomCommand.parti === 'boolean') {
+      setPartiVisible(roomCommand.parti);
+    }
+    if (typeof roomCommand.customize === 'boolean') {
+      setCustomizeOpen(roomCommand.customize);
+    }
+    if (roomCommand.section) {
+      setDrawerSection(roomCommand.section === 'muse' ? 'muse' : 'avatar');
+    }
+  }, [roomCommand?.seq]);
+
+  // Auto-engage visuals when the user chooses a song
   useEffect(() => {
     if (currentTrack?.id && currentTrack.id !== lastTrackIdRef.current) {
       lastTrackIdRef.current = currentTrack.id;
@@ -112,25 +235,132 @@ export function TopLeftMiniVisuals({
 
   useEffect(() => {
     onFullscreenChange?.(fullscreen);
+    if (!fullscreen) {
+      setInspectedAvatar(null);
+      setComposerOpen(false);
+    }
   }, [fullscreen, onFullscreenChange]);
 
-  // Keyboard navigation in Full-Screen Stem Navigator
+  // Surface new Muse reactions as a floating speech word balloon (only when a fresh reaction arrives)
+  useEffect(() => {
+    if (!lastReaction || lastReaction.timestamp === lastShownReactionTsRef.current) return;
+    lastShownReactionTsRef.current = lastReaction.timestamp;
+    if (fullscreen && partiVisible && muse.enabled) {
+      setMuseBalloon({
+        text: lastReaction.reaction,
+        mood: lastReaction.mood,
+        vibeScore: lastReaction.vibeScore,
+        timestamp: lastReaction.timestamp,
+      });
+    }
+  }, [lastReaction, fullscreen, partiVisible, muse.enabled]);
+
+  // Gently auto-fade User word balloon after ~14s unless hovered
+  useEffect(() => {
+    if (!userBalloon || hoveredBalloon === 'user') return;
+    const id = window.setTimeout(() => {
+      setUserBalloon(null);
+    }, 14000);
+    return () => window.clearTimeout(id);
+  }, [userBalloon, hoveredBalloon]);
+
+  // Gently auto-fade Muse word balloon after ~15s unless hovered
+  useEffect(() => {
+    if (!museBalloon || hoveredBalloon === 'muse') return;
+    const id = window.setTimeout(() => {
+      setMuseBalloon(null);
+    }, 15000);
+    return () => window.clearTimeout(id);
+  }, [museBalloon, hoveredBalloon]);
+
+  // Auto-react once per track while Parti-ers are visible in the Visual Mix Circle room
+  useEffect(() => {
+    if (
+      !fullscreen ||
+      !partiVisible ||
+      !muse.enabled ||
+      !muse.autoReactOnTrackChange ||
+      muse.phoneLiteMode ||
+      muse.safewordTripped
+    ) {
+      return;
+    }
+    const trackId = currentTrack?.id ?? null;
+    if (!trackId || trackId === lastAutoReactTrackRef.current) return;
+    lastAutoReactTrackRef.current = trackId;
+
+    let cancelled = false;
+    setReacting(true);
+    setReactError(null);
+
+    void requestMuseReaction({
+      muse,
+      trackTitle: currentTrack?.title || 'Untitled Track',
+      trackArtist: currentTrack?.artist || 'Unknown Artist',
+      trackAlbum: currentTrack?.album || '',
+      trackGenre: currentTrack?.genre || '',
+      bpm: detectedBpm,
+      energy: {
+        bass: stemMetersRef.current.bass,
+        mid: stemMetersRef.current.pulse,
+        treble: stemMetersRef.current.air,
+      },
+      extraBiases: mookSnapshot?.customBiases ?? [],
+    })
+      .then((res) => {
+        if (!cancelled) onReactionResult(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setReactError(err instanceof Error ? err.message : 'Listener backend unavailable.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setReacting(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    fullscreen,
+    partiVisible,
+    currentTrack?.id,
+    muse.enabled,
+    muse.autoReactOnTrackChange,
+    muse.phoneLiteMode,
+    muse.safewordTripped,
+  ]);
+
+  // Keyboard navigation in Full-Screen Visual Mix Circle Room
   useEffect(() => {
     if (!fullscreen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          target.getAttribute('role') === 'slider')
+      ) {
+        return;
+      }
       if (e.key === 'Escape') {
-        setFullscreen(false);
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        setStemIdx((i) => (i + 1) % STEM_VIEWS.length);
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        setStemIdx((i) => (i - 1 + STEM_VIEWS.length) % STEM_VIEWS.length);
+        if (inspectedAvatar) {
+          setInspectedAvatar(null);
+        } else if (composerOpen) {
+          setComposerOpen(false);
+        } else {
+          setFullscreen(false);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreen]);
+  }, [fullscreen, inspectedAvatar, composerOpen]);
 
   // Mini Canvas Renderer (top-left compact reactive bar & wave)
   useEffect(() => {
@@ -176,7 +406,6 @@ export function TopLeftMiniVisuals({
           const idx = Math.min(freq.length - 1, Math.floor(2 + Math.pow(i / bars, 1.55) * 170));
           level = freq[idx] / 255;
         } else if (currentTrack) {
-          // Gentle reactive idle breath when a song is loaded/chosen
           const synthetic =
             0.16 +
             0.14 * Math.sin(phase + i * 0.45) +
@@ -202,9 +431,9 @@ export function TopLeftMiniVisuals({
     return () => cancelAnimationFrame(rafId);
   }, [engine, enabled, playing, currentTrack]);
 
-  // Full-Screen Reactive Stem Canvas Renderer
+  // Optional Reactive Bass Circle Renderer (runs only when user toggles Bass Circle on)
   useEffect(() => {
-    if (!fullscreen) return;
+    if (!fullscreen || !bassCircleVisible) return;
     const canvas = fullCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -222,7 +451,8 @@ export function TopLeftMiniVisuals({
       canvas.height = Math.max(220, Math.floor(canvas.clientHeight * dpr));
     };
     resize();
-    window.addEventListener('resize', resize);
+    const ro = new ResizeObserver(resize);
+    ro.observe(canvas);
 
     const activeStem = STEM_VIEWS[stemIdx];
 
@@ -237,7 +467,6 @@ export function TopLeftMiniVisuals({
         '#E08E45';
       const stemColor = activeStem.id === 'all' ? themeAccent : activeStem.color;
 
-      // Subtle motion trail clear
       ctx.fillStyle = 'rgba(7, 9, 13, 0.24)';
       ctx.fillRect(0, 0, w, h);
 
@@ -259,8 +488,17 @@ export function TopLeftMiniVisuals({
       }
 
       frameCount++;
-      if (frameCount % 6 === 0) {
-        setStemMeters({ bass: bassE, pulse: pulseE, air: airE });
+      if (frameCount % 4 === 0) {
+        stemMetersRef.current = { bass: bassE, pulse: pulseE, air: airE };
+        if (bassMeterElRef.current) {
+          bassMeterElRef.current.style.width = `${Math.round(bassE * 100)}%`;
+        }
+        if (pulseMeterElRef.current) {
+          pulseMeterElRef.current.style.width = `${Math.round(pulseE * 100)}%`;
+        }
+        if (airMeterElRef.current) {
+          airMeterElRef.current.style.width = `${Math.round(airE * 100)}%`;
+        }
       }
 
       const focusEnergy =
@@ -274,7 +512,7 @@ export function TopLeftMiniVisuals({
 
       // Ambient radial energy halo
       const minDim = Math.min(w, h);
-      const baseR = minDim * (0.19 + focusEnergy * 0.11);
+      const baseR = minDim * (0.21 + focusEnergy * 0.1);
       const grad = ctx.createRadialGradient(cx, cy, baseR * 0.1, cx, cy, baseR * 2.4);
       grad.addColorStop(0, `${stemColor}44`);
       grad.addColorStop(0.5, `${stemColor}14`);
@@ -284,7 +522,7 @@ export function TopLeftMiniVisuals({
       ctx.arc(cx, cy, baseR * 2.4, 0, Math.PI * 2);
       ctx.fill();
 
-      // Concentric stem spectrum ring
+      // Concentric Visual Mix Circle Ring
       const radialBars = 96;
       ctx.lineWidth = Math.max(2, w / 340);
       for (let i = 0; i < radialBars; i++) {
@@ -300,7 +538,7 @@ export function TopLeftMiniVisuals({
               0.08,
               focusEnergy * (0.55 + 0.45 * Math.sin(phase * 2.4 + i * 0.35))
             );
-        const barLen = 14 + val * minDim * 0.24;
+        const barLen = 14 + val * minDim * 0.22;
         const x1 = cx + Math.cos(angle) * baseR;
         const y1 = cy + Math.sin(angle) * baseR;
         const x2 = cx + Math.cos(angle) * (baseR + barLen);
@@ -322,19 +560,19 @@ export function TopLeftMiniVisuals({
       }
       ctx.globalAlpha = 1;
 
-      // Live stem waveform ribbon across bottom third
+      // Live stem waveform ribbon across bottom fifth
       ctx.beginPath();
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.2;
       ctx.strokeStyle = stemColor;
       const samples = 160;
-      const waveY = h * 0.8;
+      const waveY = h * 0.84;
       for (let i = 0; i < samples; i++) {
         const x = (i / (samples - 1)) * w;
         const wIdx = Math.floor((i / samples) * (wave.length - 1));
         const normalized = hasSignal
           ? (wave[wIdx] - 128) / 128
           : Math.sin(phase * 3 + i * 0.16) * focusEnergy * 0.65;
-        const amp = activeStem.id === 'bass' ? 88 : activeStem.id === 'air' ? 46 : 66;
+        const amp = activeStem.id === 'bass' ? 78 : activeStem.id === 'air' ? 42 : 58;
         const y = waveY + normalized * amp * (0.45 + focusEnergy);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
@@ -347,11 +585,84 @@ export function TopLeftMiniVisuals({
     rafId = requestAnimationFrame(draw);
     return () => {
       cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
+      ro.disconnect();
     };
-  }, [fullscreen, engine, playing, stemIdx]);
+  }, [fullscreen, bassCircleVisible, engine, playing, stemIdx]);
 
-  const activeStem = STEM_VIEWS[stemIdx];
+  const handleSendToMuse = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const text = promptInput.trim();
+    setPromptInput('');
+    setReactError(null);
+
+    // Show user's own speech word balloon immediately whenever they type a comment
+    if (text) {
+      setUserBalloon({ text, timestamp: Date.now() });
+      setComposerOpen(false);
+    }
+
+    if (text && checkSafewordTrigger(text, muse.safeword)) {
+      onUpdateMuse({ ...muse, safewordTripped: true });
+      const res: MuseReactionResult = {
+        reaction: `Safeword "${muse.safeword}" triggered. Stepping out of character until you click Resume.`,
+        mood: 'paused',
+        vibeScore: 50,
+        counterTrackIdea: '',
+        backendUsed: muse.backend,
+        safewordTriggered: true,
+        timestamp: Date.now(),
+      };
+      onReactionResult(res);
+      return;
+    }
+
+    if (!muse.enabled || muse.safewordTripped) {
+      return;
+    }
+
+    setReacting(true);
+    try {
+      const res = await requestMuseReaction({
+        muse,
+        trackTitle: currentTrack?.title || 'Room Soundcheck',
+        trackArtist: currentTrack?.artist || 'Local Deck',
+        trackAlbum: currentTrack?.album || '',
+        trackGenre: currentTrack?.genre || '',
+        bpm: detectedBpm,
+        energy: {
+          bass: stemMetersRef.current.bass,
+          mid: stemMetersRef.current.pulse,
+          treble: stemMetersRef.current.air,
+        },
+        userPrompt: text,
+        extraBiases: mookSnapshot?.customBiases ?? [],
+      });
+      if (res.safewordTriggered) {
+        onUpdateMuse({ ...muse, safewordTripped: true });
+      }
+      onReactionResult(res);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Listener reaction failed.';
+      setReactError(errMsg);
+      onNotify(errMsg, 'warn');
+    } finally {
+      setReacting(false);
+    }
+  };
+
+  const triggerQuickUpload = (target: 'user' | 'muse') => {
+    quickUploadTargetRef.current = target;
+    quickUploadInputRef.current?.click();
+  };
+
+  const openCustomizerFor = (target: 'user' | 'muse') => {
+    setDrawerTarget(target);
+    setDrawerSection('avatar');
+    setCustomizeOpen(true);
+    setInspectedAvatar(null);
+  };
+
+  const show3DStageInCircle = true;
 
   return (
     <>
@@ -360,7 +671,7 @@ export function TopLeftMiniVisuals({
         className="flex items-center gap-1 rounded-lg bg-[#0B0C0E]/90 border border-white/12 px-1 py-0.5 shrink-0 shadow-inner"
         title={
           enabled
-            ? 'Mini Visuals active — tap canvas to open Full-Screen Stem Navigator'
+            ? 'Mini Visuals — tap to open Avatar & Parti Room'
             : 'Mini Visuals paused — click eye icon to enable'
         }
       >
@@ -383,11 +694,14 @@ export function TopLeftMiniVisuals({
           type="button"
           onClick={() => {
             setEnabled(true);
+            setRoomPresentation('blind');
+            setBassCircleVisible(false);
+            setPartiVisible(true);
             setFullscreen(true);
           }}
           className="group relative rounded overflow-hidden bg-[#07090D] border border-white/[0.08] hover:border-[#E08E45]/60 transition-colors flex items-center"
-          aria-label="Open full-screen stem visuals"
-          title="Tap for Full-Screen Visuals & Stem Navigator"
+          aria-label="Open Parti Avatar Room"
+          title="Open Parti Avatar Room"
         >
           <canvas
             ref={miniCanvasRef}
@@ -401,33 +715,49 @@ export function TopLeftMiniVisuals({
         </button>
       </div>
 
-      {/* Full-Screen Stem Navigator Overlay */}
+      {/* Half-Screen Drop-Blind (default) or Full-Screen Visual Mix Circle + Parti Room */}
       {fullscreen && (
         <div
-          className="fixed inset-0 z-[80] bg-[#07090D] flex flex-col overflow-hidden"
+          className={
+            roomPresentation === 'blind'
+              ? 'fixed top-0 left-0 right-0 z-[80] bg-[#07090D] flex flex-col overflow-hidden border-b border-[#22D3EE]/35 shadow-[0_24px_64px_rgba(0,0,0,0.86)] transition-[height] duration-150 ease-out'
+              : 'fixed inset-0 z-[80] bg-[#07090D] flex flex-col overflow-hidden'
+          }
+          style={roomPresentation === 'blind' ? { height: `${blindHeightVh}vh`, minHeight: 330 } : undefined}
           role="dialog"
-          aria-modal="true"
-          aria-label="Full-Screen Stem Visuals"
+          aria-modal={roomPresentation === 'full'}
+          aria-label="Visual Mix Circle and Parti Room"
         >
-          {/* Top Bar */}
-          <div className="px-5 py-3.5 border-b border-white/10 bg-black/50 backdrop-blur-md flex items-center justify-between gap-4 z-10">
+          {/* Top Bar (solid surface, zero blur over WebGL; Back button on left) */}
+          <div className="px-3.5 sm:px-5 py-2.5 border-b border-white/10 bg-[#0D1018] flex items-center justify-between gap-3 z-20 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
-              <Waves className="w-4 h-4 text-[#E08E45] shrink-0" />
+              <button
+                type="button"
+                onClick={() => setFullscreen(false)}
+                className="px-2.5 py-1.5 rounded-lg bg-[#161B26] border border-white/15 text-xs font-medium text-[#F3F4F6] hover:bg-[#202736] hover:border-[#22D3EE]/50 inline-flex items-center gap-1.5 transition-colors shrink-0"
+                aria-label="Back to player"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Back</span>
+              </button>
+              <Waves className="w-4 h-4 text-[#E08E45] shrink-0 hidden sm:block" />
               <div className="min-w-0">
                 <div className="text-sm font-display font-semibold text-[#F3F4F6] truncate">
-                  {currentTrack ? currentTrack.title : 'Live Reactive Visuals'}
+                  {currentTrack ? currentTrack.title : 'Parti Environment'}
                 </div>
                 <div className="text-[11px] text-[#9CA3AF] truncate">
-                  {currentTrack ? `${currentTrack.artist} · ${currentTrack.album}` : 'Select a song to drive live stem analysis'}
+                  {currentTrack
+                    ? `${currentTrack.artist} · ${currentTrack.album}`
+                    : 'Drop a .vrm or .glb avatar onto the stage · Lower player stays active below'}
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
                 type="button"
                 onClick={onPrev}
-                className="p-2 rounded-lg bg-white/[0.06] text-[#D1D5DB] hover:text-white hover:bg-white/12 transition-colors"
+                className="p-1.5 sm:p-2 rounded-lg bg-[#161B26] text-[#D1D5DB] hover:text-white hover:bg-[#1E2534] transition-colors"
                 aria-label="Previous track"
               >
                 <SkipBack className="w-4 h-4" />
@@ -435,7 +765,7 @@ export function TopLeftMiniVisuals({
               <button
                 type="button"
                 onClick={onTogglePlayPause}
-                className="w-9 h-9 rounded-full bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] flex items-center justify-center transition-colors"
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] flex items-center justify-center transition-colors"
                 aria-label={playing ? 'Pause' : 'Play'}
               >
                 {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
@@ -443,115 +773,724 @@ export function TopLeftMiniVisuals({
               <button
                 type="button"
                 onClick={onNext}
-                className="p-2 rounded-lg bg-white/[0.06] text-[#D1D5DB] hover:text-white hover:bg-white/12 transition-colors"
+                className="p-1.5 sm:p-2 rounded-lg bg-[#161B26] text-[#D1D5DB] hover:text-white hover:bg-[#1E2534] transition-colors"
                 aria-label="Next track"
               >
                 <SkipForward className="w-4 h-4" />
               </button>
               <button
                 type="button"
-                onClick={() => setFullscreen(false)}
-                className="ml-2 px-3 py-1.5 rounded-lg bg-white/[0.08] border border-white/15 text-xs font-medium text-[#F3F4F6] hover:bg-white/15 inline-flex items-center gap-1.5"
-                aria-label="Exit full-screen visuals"
+                onClick={() =>
+                  setRoomPresentation((m) => (m === 'blind' ? 'full' : 'blind'))
+                }
+                className="ml-1 px-2.5 py-1.5 rounded-lg bg-[#161B26] border border-white/12 text-xs font-medium text-[#D1D5DB] hover:text-white hover:bg-[#202736] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                title={
+                  roomPresentation === 'blind'
+                    ? 'Expand Parti room to full screen'
+                    : 'Return to half-screen drop-blind over the player'
+                }
               >
-                <X className="w-3.5 h-3.5" />
-                <span>Exit</span>
+                {roomPresentation === 'blind' ? (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Full</span>
+                  </>
+                ) : (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Half Blind</span>
+                  </>
+                )}
               </button>
             </div>
           </div>
 
-          {/* Reactive Full-Screen Stage */}
-          <div className="relative flex-1 min-h-0">
-            <canvas ref={fullCanvasRef} className="w-full h-full block" />
-
-            {/* Stem Prev / Next Side Arrows */}
-            <button
-              type="button"
-              onClick={() => setStemIdx((i) => (i - 1 + STEM_VIEWS.length) % STEM_VIEWS.length)}
-              className="absolute left-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-black/55 border border-white/15 text-white hover:border-[#E08E45] hover:bg-black/75 transition-colors"
-              aria-label="Previous stem view"
-              title="Previous Stem (Left Arrow)"
+          {/* Main Room Body: Visual Mix Circle + Same-Room 3D Avatars + Optional Calibration Drawer */}
+          <div className="flex-1 min-h-0 flex overflow-hidden relative">
+            {/* Reactive Visual Mix Circle + 3D Parti/Calibration Stage (supports direct .vrm / .glb drag-and-drop) */}
+            <div
+              className="relative flex-1 min-w-0 min-h-0 overflow-hidden"
+              onDragOver={(e) => {
+                if (!e.dataTransfer?.types?.includes('Files')) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+                const rect = e.currentTarget.getBoundingClientRect();
+                const onRightHalf = partiVisible && muse.enabled && e.clientX - rect.left > rect.width * 0.55;
+                setStageDragOver(onRightHalf || e.shiftKey ? 'muse' : 'user');
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setStageDragOver(null);
+              }}
+              onDrop={(e) => {
+                const file = e.dataTransfer?.files?.[0];
+                setStageDragOver(null);
+                if (!file) return;
+                if (!/\.(vrm|glb|gltf|png|jpe?g|webp)$/i.test(file.name)) {
+                  onNotify('Drop a .vrm, .glb, .gltf, or .png avatar file onto the stage.', 'warn');
+                  return;
+                }
+                e.preventDefault();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const onRightHalf = partiVisible && muse.enabled && e.clientX - rect.left > rect.width * 0.55;
+                if (onRightHalf || e.shiftKey) {
+                  onImportMuseModel(file);
+                } else {
+                  onImportUserModel(file);
+                }
+                setPartiVisible(true);
+              }}
             >
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setStemIdx((i) => (i + 1) % STEM_VIEWS.length)}
-              className="absolute right-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-black/55 border border-white/15 text-white hover:border-[#E08E45] hover:bg-black/75 transition-colors"
-              aria-label="Next stem view"
-              title="Next Stem (Right Arrow)"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
+              {/* Optional Layer 1: Live Radial Bass Circle (off by default so avatar is shown cleanly) */}
+              {bassCircleVisible && (
+                <canvas ref={fullCanvasRef} className="absolute inset-0 w-full h-full block" />
+              )}
 
-            {/* Active Stem Overlay Title */}
-            <div className="absolute top-5 left-1/2 -translate-x-1/2 text-center pointer-events-none">
-              <div
-                className="text-xs font-mono uppercase tracking-[0.2em]"
-                style={{ color: activeStem.color }}
-              >
-                {activeStem.bandLabel}
-              </div>
-              <div className="text-xl sm:text-2xl font-display font-bold text-white mt-0.5">
-                {activeStem.label}
-              </div>
-              <div className="text-xs text-[#9CA3AF] mt-1">{activeStem.desc}</div>
-            </div>
-          </div>
+              {/* Layer 2: Same-Room 3D MToon / VRM Avatar Stage (always visible when room opens) */}
+              {show3DStageInCircle && (
+                <div className="absolute inset-0 z-10">
+                  <PartiAvatarCanvas
+                    engine={engine}
+                    playing={playing}
+                    mode={
+                      customizeOpen && !partiVisible
+                        ? 'calibration'
+                        : roomPresentation === 'blind'
+                          ? 'parti-half'
+                          : 'parti-full'
+                    }
+                    transparentStage={bassCircleVisible}
+                    primaryActor={{
+                      id: 'user-circle-room',
+                      label: userAvatar.displayName,
+                      appearance: userAvatar.appearance,
+                      rig: userAvatar.rig,
+                      customModelUrl: userModelUrl,
+                      mood: 'absorbed',
+                    }}
+                    museActor={
+                      partiVisible && muse.enabled
+                        ? {
+                            id: muse.id,
+                            label: muse.name,
+                            appearance: muse.appearance,
+                            rig: muse.rig,
+                            customModelUrl: museModelUrl,
+                            mood: muse.safewordTripped ? 'paused' : lastReaction?.mood ?? 'absorbed',
+                          }
+                        : null
+                    }
+                  />
+                </div>
+              )}
 
-          {/* Stem Navigator Footer */}
-          <div className="px-5 py-3.5 border-t border-white/10 bg-black/65 backdrop-blur-md flex flex-wrap items-center justify-between gap-4 z-10">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {STEM_VIEWS.map((stem, idx) => {
-                const selected = idx === stemIdx;
+              {/* Drag-and-Drop VRM 1.0 / GLB Stage Indicator */}
+              {stageDragOver && (
+                <div className="absolute inset-3 z-30 rounded-xl border-2 border-dashed border-[#22D3EE] bg-[#070B14]/88 flex flex-col items-center justify-center gap-2 pointer-events-none">
+                  <Upload className="w-7 h-7 text-[#22D3EE]" />
+                  <div className="text-sm font-display font-semibold text-white">
+                    Drop .vrm or .glb to equip{' '}
+                    {stageDragOver === 'muse' ? muse.name : userAvatar.displayName}
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF]">
+                    VRM 1.0 &amp; 0.x MToon shaders, spring-bone physics &amp; audio-IK activate automatically
+                  </div>
+                </div>
+              )}
+
+              {/* Hidden File Input for Quick Swap from Avatar Info Cards */}
+              <input
+                ref={quickUploadInputRef}
+                type="file"
+                accept=".vrm,.glb,.gltf,.png,.jpg,.jpeg,.webp"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null;
+                  if (file) {
+                    if (quickUploadTargetRef.current === 'muse') {
+                      onImportMuseModel(file);
+                    } else {
+                      onImportUserModel(file);
+                    }
+                    setPartiVisible(true);
+                  }
+                  e.target.value = '';
+                }}
+              />
+
+              {/* Non-Intrusive Speech Word Balloons (appear ONLY when a user or avatar comments) */}
+              {show3DStageInCircle && (userBalloon || (partiVisible && muse.enabled && museBalloon)) && (
+                <div className="absolute inset-x-0 top-12 z-20 pointer-events-none px-4 sm:px-8">
+                  <div className="relative w-full max-w-4xl mx-auto">
+                    {/* User Avatar Speech Balloon (left in duo mode, centered in solo mode) */}
+                    {userBalloon && (
+                      <div
+                        onMouseEnter={() => setHoveredBalloon('user')}
+                        onMouseLeave={() => setHoveredBalloon(null)}
+                        className={`pointer-events-auto relative max-w-[260px] sm:max-w-[295px] rounded-2xl bg-[#111623] border border-[#E08E45]/55 px-3.5 py-2.5 shadow-[0_12px_28px_rgba(0,0,0,0.65)] transition-opacity duration-200 ${
+                          partiVisible && muse.enabled
+                            ? 'mr-auto ml-2 sm:ml-[6%]'
+                            : 'mx-auto'
+                        }`}
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="text-[10px] font-medium text-[#E08E45] truncate">
+                            <span>{userAvatar.displayName}</span>
+                            <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                            <span className="font-mono text-[#9CA3AF]">{ownerHandle}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setUserBalloon(null)}
+                            className="p-0.5 rounded text-[#6B7280] hover:text-white transition-colors shrink-0"
+                            aria-label="Dismiss comment balloon"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                        <p className="text-xs text-[#F3F4F6] leading-snug break-words">
+                          {userBalloon.text}
+                        </p>
+                        {/* Comic Speech Balloon Pointer Tail */}
+                        <svg
+                          viewBox="0 0 18 11"
+                          className="absolute -bottom-[10px] left-1/2 -translate-x-1/2 w-[18px] h-[11px] pointer-events-none"
+                          aria-hidden="true"
+                        >
+                          <path d="M1 0 L9 10 L17 0 Z" fill="#111623" />
+                          <path
+                            d="M1 0 L9 10 L17 0"
+                            fill="none"
+                            stroke="rgba(224,142,69,0.55)"
+                            strokeWidth="1.2"
+                          />
+                        </svg>
+                      </div>
+                    )}
+
+                    {/* Muse Avatar Speech Balloon (anchored over right avatar) */}
+                    {partiVisible && muse.enabled && museBalloon && (
+                      <div
+                        onMouseEnter={() => setHoveredBalloon('muse')}
+                        onMouseLeave={() => setHoveredBalloon(null)}
+                        className={`pointer-events-auto relative max-w-[270px] sm:max-w-[310px] rounded-2xl bg-[#111623] border border-[#22D3EE]/55 px-3.5 py-2.5 shadow-[0_12px_28px_rgba(0,0,0,0.65)] transition-opacity duration-200 ml-auto mr-2 sm:mr-[6%] ${
+                          userBalloon ? 'mt-3 sm:-mt-16' : ''
+                        }`}
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="text-[10px] font-medium text-[#22D3EE] truncate">
+                            <span>{muse.name}</span>
+                            <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                            <span className="font-mono text-[#9CA3AF]">
+                              {muse.mbti} · {muse.archetype || MBTI_PROFILES[muse.mbti].archetype}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setMuseBalloon(null)}
+                            className="p-0.5 rounded text-[#6B7280] hover:text-white transition-colors shrink-0"
+                            aria-label="Dismiss Listener comment balloon"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                        <p className="text-xs text-[#F3F4F6] leading-snug break-words">
+                          &ldquo;{museBalloon.text}&rdquo;
+                        </p>
+                        {museBalloon.mood && (
+                          <div className="mt-1 text-[10px] font-mono text-[#9CA3AF]">
+                            <span>{museBalloon.mood}</span>
+                            {typeof museBalloon.vibeScore === 'number' && (
+                              <>
+                                <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                                <span className="tabular-nums text-[#22D3EE]">{museBalloon.vibeScore}/100</span>
+                              </>
+                            )}
+                          </div>
+                        )}
+                        {/* Comic Speech Balloon Pointer Tail */}
+                        <svg
+                          viewBox="0 0 18 11"
+                          className="absolute -bottom-[10px] left-1/2 -translate-x-1/2 w-[18px] h-[11px] pointer-events-none"
+                          aria-hidden="true"
+                        >
+                          <path d="M1 0 L9 10 L17 0 Z" fill="#111623" />
+                          <path
+                            d="M1 0 L9 10 L17 0"
+                            fill="none"
+                            stroke="rgba(34,211,238,0.55)"
+                            strokeWidth="1.2"
+                          />
+                        </svg>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Compact Clickable Nameplates Under Each Active Avatar + Anchored Full Ownership Info Card */}
+              {show3DStageInCircle && (() => {
+                const userFmt = describeAvatarFormat(userAvatar.appearance);
+                const museFmt = describeAvatarFormat(muse.appearance);
+                const duoVisible = partiVisible && muse.enabled;
+                const combinedBiasLookup = [...(mookSnapshot?.customBiases ?? []), ...MUSE_BIAS_POOL];
+                const museBiasLabels = muse.biases
+                  .map((id) => combinedBiasLookup.find((b) => b.id === id)?.shortTag ?? id)
+                  .slice(0, 4);
+                const museBackendLabel =
+                  MUSE_BACKENDS.find((b) => b.id === muse.backend)?.shortLabel ?? muse.backend;
+
                 return (
-                  <button
-                    key={stem.id}
-                    type="button"
-                    onClick={() => setStemIdx(idx)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-                      selected
-                        ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
-                        : 'bg-white/[0.05] border-white/10 text-[#D1D5DB] hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    {stem.label}
-                  </button>
+                  <div className="absolute inset-x-0 bottom-3 z-20 pointer-events-none px-4">
+                    <div className="relative max-w-4xl mx-auto flex items-end justify-center">
+                      {/* Left / Solo Avatar Nameplate & Info Popover (Your Avatar) */}
+                      <div
+                        className={`relative pointer-events-auto ${
+                          duoVisible ? 'mr-auto ml-[6%] sm:ml-[18%]' : 'mx-auto'
+                        }`}
+                      >
+                        {inspectedAvatar === 'user' && (
+                          <div
+                            className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2.5 w-[276px] sm:w-[300px] rounded-xl bg-[#101522] border border-[#E08E45]/45 p-3.5 shadow-[0_18px_40px_rgba(0,0,0,0.82)] text-left space-y-2.5 z-30"
+                            role="dialog"
+                            aria-label={`${userAvatar.displayName} avatar info`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
+                                  {userAvatar.displayName}
+                                </div>
+                                <div className="text-[10px] text-[#9CA3AF] truncate mt-0.5">
+                                  <span>Owned by You</span>
+                                  <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                                  <span className="font-mono text-[#E08E45]">{ownerHandle}</span>
+                                  <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                                  <span>{ownerSignedIn ? 'Signed-In Host' : 'Local Host'}</span>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setInspectedAvatar(null)}
+                                className="p-0.5 rounded text-[#9CA3AF] hover:text-white"
+                                aria-label="Close avatar info"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <div className="border-t border-white/[0.08] pt-2 space-y-1 text-[11px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[#9CA3AF]">Format</span>
+                                <span className="font-mono text-[#22D3EE] truncate">{userFmt.formatLabel}</span>
+                              </div>
+                              {userFmt.isCustom && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[#9CA3AF]">File</span>
+                                  <span className="font-mono text-[#D1D5DB] truncate max-w-[175px]">
+                                    {userFmt.sourceLabel}
+                                  </span>
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[#9CA3AF]">EQ Rig</span>
+                                <span className="font-mono tabular-nums text-[#D1D5DB]">
+                                  B {Math.round(userAvatar.rig.bassGain * 100)}% · M{' '}
+                                  {Math.round(userAvatar.rig.midGain * 100)}% · T{' '}
+                                  {Math.round(userAvatar.rig.trebleGain * 100)}%
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[#9CA3AF]">EQ Preset</span>
+                                <span className="text-[#D1D5DB]">
+                                  {EQ_PRESETS[userAvatar.rig.linkedEqPreset]?.label ?? userAvatar.rig.linkedEqPreset}
+                                </span>
+                              </div>
+                            </div>
+
+                            <p className="text-[11px] text-[#9CA3AF] leading-relaxed border-t border-white/[0.07] pt-2">
+                              {userAvatar.bio?.trim()
+                                ? userAvatar.bio.trim()
+                                : userFmt.detail}
+                            </p>
+
+                            <div className="flex items-center gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => openCustomizerFor('user')}
+                                className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#1A2133] border border-white/12 text-[11px] font-semibold text-[#F3F4F6] hover:border-[#E08E45]/60 transition-colors whitespace-nowrap"
+                              >
+                                Customize
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => triggerQuickUpload('user')}
+                                className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[11px] font-semibold text-[#E0F2FE] hover:bg-[#22D3EE]/25 transition-colors whitespace-nowrap"
+                              >
+                                <Upload className="w-3 h-3 text-[#22D3EE]" />
+                                <span>Upload Format</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setInspectedAvatar((cur) => (cur === 'user' ? null : 'user'))
+                          }
+                          aria-expanded={inspectedAvatar === 'user'}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0D121D]/92 border text-[11px] transition-colors whitespace-nowrap shadow-md ${
+                            inspectedAvatar === 'user'
+                              ? 'border-[#E08E45] text-white'
+                              : 'border-white/15 text-[#E5E7EB] hover:border-[#E08E45]/60'
+                          }`}
+                          title="Click to view avatar format and owner details"
+                        >
+                          <span className="font-semibold text-[#F3F4F6] max-w-[110px] truncate">
+                            {userAvatar.displayName}
+                          </span>
+                          <span className="text-[#6B7280]" aria-hidden="true">·</span>
+                          <span className="font-mono text-[10px] text-[#E08E45]">{ownerHandle}</span>
+                          <Info className="w-3 h-3 text-[#9CA3AF] shrink-0" />
+                        </button>
+                      </div>
+
+                      {/* Right Avatar Nameplate & Info Popover (Muse Avatar) */}
+                      {duoVisible && (
+                        <div className="relative pointer-events-auto ml-auto mr-[6%] sm:mr-[18%]">
+                          {inspectedAvatar === 'muse' && (
+                            <div
+                              className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2.5 w-[276px] sm:w-[304px] rounded-xl bg-[#101522] border border-[#22D3EE]/45 p-3.5 shadow-[0_18px_40px_rgba(0,0,0,0.82)] text-left space-y-2.5 z-30"
+                              role="dialog"
+                              aria-label={`${muse.name} avatar info`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
+                                    {muse.name}
+                                  </div>
+                                  <div className="text-[10px] text-[#9CA3AF] truncate mt-0.5">
+                                    <span>AI Listener</span>
+                                    <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                                    <span className="font-mono text-[#22D3EE]">{muse.handle}</span>
+                                    <span className="mx-1 text-[#6B7280]" aria-hidden="true">·</span>
+                                    <span>Paired with {ownerHandle}</span>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedAvatar(null)}
+                                  className="p-0.5 rounded text-[#9CA3AF] hover:text-white"
+                                  aria-label="Close Listener info"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              <div className="border-t border-white/[0.08] pt-2 space-y-1 text-[11px]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[#9CA3AF]">Persona</span>
+                                  <span className="font-mono text-[#F3F4F6] truncate">
+                                    {muse.mbti} · {muse.archetype || MBTI_PROFILES[muse.mbti].archetype}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[#9CA3AF]">Format</span>
+                                  <span className="font-mono text-[#22D3EE] truncate">{museFmt.formatLabel}</span>
+                                </div>
+                                {museFmt.isCustom && (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[#9CA3AF]">File</span>
+                                    <span className="font-mono text-[#D1D5DB] truncate max-w-[175px]">
+                                      {museFmt.sourceLabel}
+                                    </span>
+                                  </div>
+                                )}
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[#9CA3AF]">Voice Engine</span>
+                                  <span className="text-[#D1D5DB]">{museBackendLabel}</span>
+                                </div>
+                              </div>
+
+                              <div className="border-t border-white/[0.07] pt-2 space-y-1">
+                                <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
+                                  {muse.musicStance || MBTI_PROFILES[muse.mbti].musicStance}
+                                </p>
+                                {museBiasLabels.length > 0 && (
+                                  <div className="text-[10px] text-[#9CA3AF] font-mono">
+                                    Filters: {museBiasLabels.join(' · ')}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openCustomizerFor('muse')}
+                                  className="flex-1 py-1.5 px-2.5 rounded-lg bg-[#1A2133] border border-white/12 text-[11px] font-semibold text-[#F3F4F6] hover:border-[#22D3EE]/60 transition-colors whitespace-nowrap"
+                                >
+                                  Customize
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => triggerQuickUpload('muse')}
+                                  className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[11px] font-semibold text-[#E0F2FE] hover:bg-[#22D3EE]/25 transition-colors whitespace-nowrap"
+                                >
+                                  <Upload className="w-3 h-3 text-[#22D3EE]" />
+                                  <span>Upload Format</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInspectedAvatar((cur) => (cur === 'muse' ? null : 'muse'))
+                            }
+                            aria-expanded={inspectedAvatar === 'muse'}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0D121D]/92 border text-[11px] transition-colors whitespace-nowrap shadow-md ${
+                              inspectedAvatar === 'muse'
+                                ? 'border-[#22D3EE] text-white'
+                                : 'border-white/15 text-[#E5E7EB] hover:border-[#22D3EE]/60'
+                            }`}
+                            title="Click to view Listener persona, owner pairing, and avatar format"
+                          >
+                            <span className="font-semibold text-[#F3F4F6] max-w-[110px] truncate">
+                              {muse.name}
+                            </span>
+                            <span className="text-[#6B7280]" aria-hidden="true">·</span>
+                            <span className="font-mono text-[10px] text-[#22D3EE]">
+                              AI Listener · {muse.mbti}
+                            </span>
+                            <Info className="w-3 h-3 text-[#9CA3AF] shrink-0" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 );
-              })}
+              })()}
+
+              {/* On-Demand Single-Line Speech Comment Composer (appears only when user clicks Comment) */}
+              {composerOpen && (
+                <form
+                  onSubmit={(e) => void handleSendToMuse(e)}
+                  className="absolute bottom-14 left-1/2 -translate-x-1/2 z-30 w-[min(420px,calc(100%-32px))] rounded-xl bg-[#101522] border border-[#22D3EE]/45 p-2 shadow-[0_14px_34px_rgba(0,0,0,0.8)] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={promptInput}
+                    maxLength={220}
+                    onChange={(e) => setPromptInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        setComposerOpen(false);
+                      }
+                    }}
+                    placeholder={
+                      muse.enabled
+                        ? `Drop a word balloon comment or talk to ${muse.name}...`
+                        : 'Drop a word balloon comment...'
+                    }
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#080B12] border border-white/[0.12] text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#22D3EE]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={reacting || !promptInput.trim()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] text-xs font-semibold disabled:opacity-45 shrink-0"
+                    aria-label="Post word balloon comment"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Say</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setComposerOpen(false)}
+                    className="p-1.5 rounded-lg text-[#9CA3AF] hover:text-white hover:bg-white/[0.08] shrink-0"
+                    aria-label="Close comment input"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              )}
+
+              {reactError && partiVisible && (
+                <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 max-w-sm rounded-lg bg-[#1B1410] border border-amber-400/40 px-3 py-1.5 text-[11px] text-amber-200 flex items-center gap-2">
+                  <span className="truncate">{reactError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setReactError(null)}
+                    className="text-amber-300 hover:text-white shrink-0"
+                    aria-label="Dismiss notice"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Live 3-Stem Energy Readout */}
-            <div className="flex items-center gap-4 text-[11px] font-mono tabular-nums text-[#D1D5DB]">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[#F97316]">BASS</span>
-                <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
-                  <div
-                    className="h-full bg-[#F97316] transition-[width] duration-75"
-                    style={{ width: `${Math.round(stemMeters.bass * 100)}%` }}
-                  />
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[#2DD4BF]">PULSE</span>
-                <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
-                  <div
-                    className="h-full bg-[#2DD4BF] transition-[width] duration-75"
-                    style={{ width: `${Math.round(stemMeters.pulse * 100)}%` }}
-                  />
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[#C084FC]">AIR</span>
-                <div className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
-                  <div
-                    className="h-full bg-[#C084FC] transition-[width] duration-75"
-                    style={{ width: `${Math.round(stemMeters.air * 100)}%` }}
-                  />
-                </div>
-              </div>
-            </div>
+            {/* Same-Room Customization & Calibration Drawer */}
+            {customizeOpen && (
+              <SameRoomCalibrationDrawer
+                engine={engine}
+                userAvatar={userAvatar}
+                ownerHandle={ownerHandle}
+                onUpdateUserAvatar={onUpdateUserAvatar}
+                onImportUserModel={onImportUserModel}
+                muse={muse}
+                onUpdateMuse={onUpdateMuse}
+                onImportMuseModel={onImportMuseModel}
+                mookSnapshot={mookSnapshot}
+                onMookSnapshotChange={onMookSnapshotChange}
+                onOpenFullBackendGuide={onOpenFullBackendGuide}
+                onNotify={onNotify}
+                onClose={() => setCustomizeOpen(false)}
+                initialSection={drawerSection}
+                initialTarget={drawerTarget}
+              />
+            )}
           </div>
+
+          {/* Clean Room Footer Bar: Bass Circle Toggle + Parti Duo + Comments + Customize */}
+          <div className="px-4 sm:px-5 py-2.5 border-t border-white/10 bg-[#0D1018] flex flex-wrap items-center justify-between gap-2.5 z-20 shrink-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {/* Optional Bass Circle Backdrop Toggle */}
+              <button
+                type="button"
+                onClick={() => setBassCircleVisible((v) => !v)}
+                aria-pressed={bassCircleVisible}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  bassCircleVisible
+                    ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                    : 'bg-[#151924] border-white/12 text-[#D1D5DB] hover:bg-[#1D2333] hover:text-white'
+                }`}
+                title="Toggle reactive Bass Circle visual behind avatars"
+              >
+                <Waves className="w-3.5 h-3.5" />
+                <span>{bassCircleVisible ? 'Bass Circle: On' : 'Bass Circle'}</span>
+              </button>
+
+              {/* Parti Duo Toggle (You + AI Listener vs Solo Avatar) */}
+              <button
+                type="button"
+                onClick={() => setPartiVisible((v) => !v)}
+                aria-pressed={partiVisible}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  partiVisible
+                    ? 'bg-[#22D3EE] border-[#22D3EE] text-[#081018]'
+                    : 'bg-[#151924] border-[#22D3EE]/40 text-[#22D3EE] hover:bg-[#22D3EE]/15'
+                }`}
+                title={
+                  partiVisible
+                    ? 'Switch to Solo Avatar view'
+                    : 'Show Listener companion alongside your avatar'
+                }
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>{partiVisible ? 'Parti: Duo' : 'Solo Avatar'}</span>
+              </button>
+
+              {/* On-Demand Speech Word Balloon Comment & Listener React Triggers */}
+              <button
+                type="button"
+                onClick={() => setComposerOpen((v) => !v)}
+                aria-pressed={composerOpen}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  composerOpen
+                    ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                    : 'bg-[#151924] border-white/15 text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50'
+                }`}
+                title="Drop a non-intrusive speech word balloon comment above your avatar"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Comment</span>
+              </button>
+
+              {partiVisible &&
+                muse.enabled &&
+                (muse.safewordTripped ? (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateMuse({ ...muse, safewordTripped: false })}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 whitespace-nowrap"
+                  >
+                    Resume {muse.name}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={reacting}
+                    onClick={() => void handleSendToMuse()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#151924] border border-[#22D3EE]/35 text-[#22D3EE] hover:bg-[#22D3EE]/15 disabled:opacity-50 whitespace-nowrap"
+                    title={`Let ${muse.name} drop a speech balloon reaction to this track`}
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span>{reacting ? 'Thinking...' : 'Listener React'}</span>
+                  </button>
+                ))}
+            </div>
+
+            {/* Simplified Customize Button */}
+            <button
+              type="button"
+              onClick={() => setCustomizeOpen((v) => !v)}
+              aria-pressed={customizeOpen}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                customizeOpen
+                  ? 'bg-[#A78BFA] border-[#A78BFA] text-[#0B0C0E]'
+                  : 'bg-[#151924] border-[#A78BFA]/40 text-[#D1D5DB] hover:text-white hover:border-[#A78BFA]'
+              }`}
+              title="Customize your avatar look or upload .vrm / .glb / .png"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Customize</span>
+            </button>
+          </div>
+
+          {/* Draggable Drop-Blind Bottom Pull Handle (only in half-screen blind mode) */}
+          {roomPresentation === 'blind' && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Drag to resize Parti drop-blind height or pull up to close"
+              title="Drag to resize Parti blind · Pull up to close"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                const startY = e.clientY;
+                const startVh = blindHeightVh;
+                const vhPx = Math.max(400, window.innerHeight || 800);
+                let latestVh = startVh;
+                const onMove = (ev: PointerEvent) => {
+                  const dy = ev.clientY - startY;
+                  latestVh = Math.max(18, Math.min(88, startVh + (dy / vhPx) * 100));
+                  setBlindHeightVh(Math.round(latestVh));
+                };
+                const onUp = () => {
+                  window.removeEventListener('pointermove', onMove);
+                  window.removeEventListener('pointerup', onUp);
+                  if (latestVh < 25) {
+                    setFullscreen(false);
+                    setBlindHeightVh(52);
+                  } else if (latestVh > 84) {
+                    setRoomPresentation('full');
+                    setBlindHeightVh(52);
+                  }
+                };
+                window.addEventListener('pointermove', onMove);
+                window.addEventListener('pointerup', onUp);
+              }}
+              className="h-4 bg-[#0B0E16] hover:bg-[#131927] border-t border-white/[0.08] flex items-center justify-center cursor-ns-resize select-none shrink-0 transition-colors"
+            >
+              <GripHorizontal className="w-5 h-3.5 text-[#22D3EE]/60" />
+            </div>
+          )}
         </div>
       )}
     </>

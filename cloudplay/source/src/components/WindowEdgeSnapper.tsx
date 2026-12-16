@@ -1,27 +1,54 @@
-import { useEffect, useState } from 'react';
-import {
-  Maximize2,
-  PanelBottom,
-  PanelLeft,
-  PanelRight,
-  PanelTop,
-} from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Maximize2 } from 'lucide-react';
 import { snapNativeWindowEdge, WindowSnapEdge } from '../utils/tauriWindow';
 
 interface WindowEdgeSnapperProps {
   snapEdge: WindowSnapEdge;
   onChangeSnapEdge: (edge: WindowSnapEdge) => void;
+  onNotify?: (message: string) => void;
   disabled?: boolean;
 }
 
+const EDGE_LABELS: Record<Exclude<WindowSnapEdge, 'none'>, string> = {
+  left: 'Left',
+  right: 'Right',
+  top: 'Top',
+  bottom: 'Bottom',
+};
+
+function isInteractiveElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(target.closest('button, input, select, textarea, a, [role="slider"]'));
+}
+
 /**
- * Edge-snapping rails along all 4 window edges when the application is not
- * fullscreen. Snaps natively via Tauri when running as a desktop app, and
- * smoothly edge-docks the viewport frame in standard web browsers.
+ * Determines which edge of the window is closest to the double-click coordinates.
+ */
+function resolveClosestEdge(clientX: number, clientY: number): Exclude<WindowSnapEdge, 'none'> {
+  const vw = window.innerWidth || 1;
+  const vh = window.innerHeight || 1;
+  const dLeft = Math.max(0, clientX);
+  const dRight = Math.max(0, vw - clientX);
+  const dTop = Math.max(0, clientY);
+  const dBottom = Math.max(0, vh - clientY);
+
+  const min = Math.min(dLeft, dRight, dTop, dBottom);
+  if (min === dLeft) return 'left';
+  if (min === dRight) return 'right';
+  if (min === dTop) return 'top';
+  return 'bottom';
+}
+
+/**
+ * Full-perimeter double-click edge-snapping zones active in every non-fullscreen mode.
+ * Double-clicking any edge sends the window flush to the closest edge of the monitor
+ * it was clicked from (natively in Tauri desktop or movable browser windows, with
+ * clean viewport-frame docking fallback in fixed browser tabs).
  */
 export function WindowEdgeSnapper({
   snapEdge,
   onChangeSnapEdge,
+  onNotify,
   disabled = false,
 }: WindowEdgeSnapperProps) {
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -35,90 +62,168 @@ export function WindowEdgeSnapper({
     return () => document.removeEventListener('fullscreenchange', check);
   }, []);
 
+  const triggerSnap = useCallback(
+    async (edge: WindowSnapEdge) => {
+      const next: WindowSnapEdge = edge !== 'none' && snapEdge === edge ? 'none' : edge;
+      const result = await snapNativeWindowEdge(next);
+      if (result.mode === 'tauri' || result.mode === 'browser-move') {
+        // The OS window itself moved flush against the monitor edge — keep full inner layout
+        onChangeSnapEdge('none');
+        onNotify?.(
+          next === 'none'
+            ? 'Restored window position'
+            : `Snapped window to ${EDGE_LABELS[next]} monitor edge`
+        );
+      } else {
+        onChangeSnapEdge(next);
+        onNotify?.(
+          next === 'none'
+            ? 'Restored window'
+            : `Snapped window to ${EDGE_LABELS[next]} edge (double-click edge to restore)`
+        );
+      }
+    },
+    [snapEdge, onChangeSnapEdge, onNotify]
+  );
+
+  // Backup perimeter double-click listener: if user double-clicks within 14px of any outer edge
+  // on non-interactive chrome/background, snap to the closest edge of the monitor immediately.
+  useEffect(() => {
+    if (disabled || isFullscreen) return;
+    const EDGE_THRESHOLD_PX = 14;
+    const onWindowDblClick = (e: MouseEvent) => {
+      if (isInteractiveElement(e.target)) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '[data-window-edge-rail="true"], [data-panel-edge-snap="true"], [data-bottom-parti-tab="true"]'
+        )
+      ) {
+        return;
+      }
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      if (vw <= 0 || vh <= 0) return;
+      // Reserve bottom-center 260px corridor exclusively for the Bottom Parti hover tab
+      if (vh - e.clientY <= 28 && Math.abs(e.clientX - vw / 2) <= 130) return;
+      const nearEdge =
+        e.clientX <= EDGE_THRESHOLD_PX ||
+        vw - e.clientX <= EDGE_THRESHOLD_PX ||
+        e.clientY <= EDGE_THRESHOLD_PX ||
+        vh - e.clientY <= EDGE_THRESHOLD_PX;
+      if (!nearEdge) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const closest = resolveClosestEdge(e.clientX, e.clientY);
+      void triggerSnap(closest);
+    };
+    window.addEventListener('dblclick', onWindowDblClick, true);
+    return () => window.removeEventListener('dblclick', onWindowDblClick, true);
+  }, [disabled, isFullscreen, triggerSnap]);
+
   if (disabled || isFullscreen) return null;
 
-  const triggerSnap = async (edge: WindowSnapEdge) => {
-    const next: WindowSnapEdge = snapEdge === edge ? 'none' : edge;
-    await snapNativeWindowEdge(next);
-    onChangeSnapEdge(next);
+  const handleEdgeDoubleClick = (
+    fallbackEdge: Exclude<WindowSnapEdge, 'none'>,
+    e: React.MouseEvent<HTMLDivElement>
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const closest = resolveClosestEdge(e.clientX, e.clientY) ?? fallbackEdge;
+    void triggerSnap(closest);
   };
 
   return (
     <>
-      {/* Left Edge Snap Rail */}
-      <div className="fixed left-0 top-1/2 -translate-y-1/2 z-[45] group hidden sm:flex items-center">
-        <button
-          type="button"
-          onClick={() => void triggerSnap('left')}
-          className={`h-24 w-2.5 group-hover:w-8 rounded-r-lg border-y border-r transition-all duration-150 flex items-center justify-center overflow-hidden ${
+      {/* Left Full-Edge Double-Click Snap Zone */}
+      <div
+        data-window-edge-rail="true"
+        onDoubleClick={(e) => handleEdgeDoubleClick('left', e)}
+        className="fixed inset-y-3 left-0 w-2.5 z-[60] group cursor-ew-resize"
+        title="Double-click edge to snap window to closest Left monitor edge"
+        aria-label="Double-click to snap window to left monitor edge"
+      >
+        <div
+          className={`h-full w-1 transition-all duration-150 ${
             snapEdge === 'left'
-              ? 'w-7 bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] shadow-lg'
-              : 'bg-white/[0.06] border-white/10 text-[#9CA3AF] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E]'
+              ? 'bg-[#E08E45] w-1.5 shadow-[0_0_12px_rgba(224,142,69,0.65)]'
+              : 'bg-transparent group-hover:bg-[#E08E45]/75 group-hover:w-1.5'
           }`}
-          title={snapEdge === 'left' ? 'Restore window from Left Edge' : 'Snap window to Left Edge'}
-          aria-label="Snap window to left edge"
-        >
-          <PanelLeft className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-        </button>
+        />
       </div>
 
-      {/* Right Edge Snap Rail */}
-      <div className="fixed right-0 top-1/2 -translate-y-1/2 z-[45] group hidden sm:flex items-center">
-        <button
-          type="button"
-          onClick={() => void triggerSnap('right')}
-          className={`h-24 w-2.5 group-hover:w-8 rounded-l-lg border-y border-l transition-all duration-150 flex items-center justify-center overflow-hidden ${
+      {/* Right Full-Edge Double-Click Snap Zone */}
+      <div
+        data-window-edge-rail="true"
+        onDoubleClick={(e) => handleEdgeDoubleClick('right', e)}
+        className="fixed inset-y-3 right-0 w-2.5 z-[60] group cursor-ew-resize flex justify-end"
+        title="Double-click edge to snap window to closest Right monitor edge"
+        aria-label="Double-click to snap window to right monitor edge"
+      >
+        <div
+          className={`h-full w-1 transition-all duration-150 ${
             snapEdge === 'right'
-              ? 'w-7 bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] shadow-lg'
-              : 'bg-white/[0.06] border-white/10 text-[#9CA3AF] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E]'
+              ? 'bg-[#E08E45] w-1.5 shadow-[0_0_12px_rgba(224,142,69,0.65)]'
+              : 'bg-transparent group-hover:bg-[#E08E45]/75 group-hover:w-1.5'
           }`}
-          title={snapEdge === 'right' ? 'Restore window from Right Edge' : 'Snap window to Right Edge'}
-          aria-label="Snap window to right edge"
-        >
-          <PanelRight className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-        </button>
+        />
       </div>
 
-      {/* Top Edge Snap Rail */}
-      <div className="fixed top-0 left-1/2 -translate-x-1/2 z-[45] group hidden sm:flex justify-center">
-        <button
-          type="button"
-          onClick={() => void triggerSnap('top')}
-          className={`w-24 h-2 group-hover:h-6 rounded-b-lg border-x border-b transition-all duration-150 flex items-center justify-center overflow-hidden ${
+      {/* Top Full-Edge Double-Click Snap Zone */}
+      <div
+        data-window-edge-rail="true"
+        onDoubleClick={(e) => handleEdgeDoubleClick('top', e)}
+        className="fixed inset-x-3 top-0 h-2.5 z-[60] group cursor-ns-resize"
+        title="Double-click edge to snap window to closest Top monitor edge"
+        aria-label="Double-click to snap window to top monitor edge"
+      >
+        <div
+          className={`w-full h-1 transition-all duration-150 ${
             snapEdge === 'top'
-              ? 'h-6 bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] shadow-lg'
-              : 'bg-white/[0.06] border-white/10 text-[#9CA3AF] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E]'
+              ? 'bg-[#E08E45] h-1.5 shadow-[0_0_12px_rgba(224,142,69,0.65)]'
+              : 'bg-transparent group-hover:bg-[#E08E45]/75 group-hover:h-1.5'
           }`}
-          title={snapEdge === 'top' ? 'Restore window from Top Edge' : 'Snap window to Top Edge'}
-          aria-label="Snap window to top edge"
-        >
-          <PanelTop className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-        </button>
+        />
       </div>
 
-      {/* Bottom Edge Snap Rail */}
-      <div className="fixed bottom-0 left-1/2 -translate-x-1/2 z-[45] group hidden sm:flex justify-center">
-        <button
-          type="button"
-          onClick={() => void triggerSnap('bottom')}
-          className={`w-24 h-2 group-hover:h-6 rounded-t-lg border-x border-t transition-all duration-150 flex items-center justify-center overflow-hidden ${
+      {/* Bottom Edge Double-Click Snap Zones (Split left/right to leave a clear center corridor for the Bottom Parti hover tab) */}
+      <div
+        data-window-edge-rail="true"
+        onDoubleClick={(e) => handleEdgeDoubleClick('bottom', e)}
+        className="fixed left-3 right-[calc(50%+130px)] bottom-0 h-2.5 z-[60] group cursor-ns-resize flex items-end"
+        title="Double-click edge to snap window to closest Bottom monitor edge"
+        aria-label="Double-click to snap window to bottom monitor edge (left)"
+      >
+        <div
+          className={`w-full h-1 transition-all duration-150 ${
             snapEdge === 'bottom'
-              ? 'h-6 bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] shadow-lg'
-              : 'bg-white/[0.06] border-white/10 text-[#9CA3AF] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E]'
+              ? 'bg-[#E08E45] h-1.5 shadow-[0_0_12px_rgba(224,142,69,0.65)]'
+              : 'bg-transparent group-hover:bg-[#E08E45]/75 group-hover:h-1.5'
           }`}
-          title={snapEdge === 'bottom' ? 'Restore window from Bottom Edge' : 'Snap window to Bottom Edge'}
-          aria-label="Snap window to bottom edge"
-        >
-          <PanelBottom className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-        </button>
+        />
+      </div>
+      <div
+        data-window-edge-rail="true"
+        onDoubleClick={(e) => handleEdgeDoubleClick('bottom', e)}
+        className="fixed left-[calc(50%+130px)] right-3 bottom-0 h-2.5 z-[60] group cursor-ns-resize flex items-end"
+        title="Double-click edge to snap window to closest Bottom monitor edge"
+        aria-label="Double-click to snap window to bottom monitor edge (right)"
+      >
+        <div
+          className={`w-full h-1 transition-all duration-150 ${
+            snapEdge === 'bottom'
+              ? 'bg-[#E08E45] h-1.5 shadow-[0_0_12px_rgba(224,142,69,0.65)]'
+              : 'bg-transparent group-hover:bg-[#E08E45]/75 group-hover:h-1.5'
+          }`}
+        />
       </div>
 
-      {/* Floating Restore Button when snapped */}
+      {/* Floating Restore Button when viewport-snapped in a standard browser tab */}
       {snapEdge !== 'none' && (
         <button
           type="button"
           onClick={() => void triggerSnap('none')}
-          className="fixed top-2 right-2 z-[46] px-2.5 py-1 rounded-md bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-[11px] font-semibold shadow-xl inline-flex items-center gap-1.5"
+          className="fixed top-2 right-2 z-[61] px-2.5 py-1 rounded-md bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-[11px] font-semibold shadow-xl inline-flex items-center gap-1.5"
           title="Restore full studio window"
         >
           <Maximize2 className="w-3 h-3" />

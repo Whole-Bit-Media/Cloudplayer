@@ -4,9 +4,11 @@ import {
   ArrowDownAZ,
   ArrowLeft,
   ArrowUpZA,
+  AudioWaveform,
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
   Disc3,
   ExternalLink,
   Film,
@@ -17,6 +19,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   ListMusic,
+  ListOrdered,
   ListPlus,
   Loader2,
   Lock,
@@ -40,7 +43,18 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { RepeatMode } from '../queue/queue';
+import {
+  getTrackEffectiveGenre,
+  loadAllSonicProfiles,
+  loadLibraryRandomizerPrefs,
+  saveLibraryRandomizerPrefs,
+  scanTrackAudioUrlSonicProfile,
+  SONIC_TYPE_OPTIONS,
+  SonicTrackType,
+  subscribeSonicProfiles,
+  trackMatchesAllowedType,
+} from '../audio/sonicClassifier';
+import { PlayMode, RepeatMode } from '../queue/queue';
 import {
   clearActiveDraggedTrack,
   getActiveDraggedTrack,
@@ -198,6 +212,7 @@ interface LibraryViewProps {
   onLoopSelectionInfinitely?: (tracks: Track[]) => void;
   onAddToLoopSelection?: (tracks: Track[]) => void;
   onReleaseSelectionLoop?: () => void;
+  onEnqueueMoreLikeThis?: (tracks: Track[]) => void;
   onAddTracksToPlaylist?: (playlistId: string, tracks: Track[]) => void;
   onCreatePlaylistFromTracks?: (name: string, tracks: Track[]) => void;
   publicProfiles?: PublicProfileDoc[];
@@ -212,6 +227,11 @@ interface LibraryViewProps {
   onAddYouTubeLinks?: (rawInput: string, mode: 'play-now' | 'queue-next' | 'library-only') => Promise<boolean>;
   onSyncViewPlayhead?: (tracks: Track[], viewKind: 'audio' | 'video' | 'mixed') => void;
   onApplyOrderedQueue?: (orderedTracks: Track[], label: string) => void;
+  playMode?: PlayMode;
+  onApplyLibraryOrder?: (orderedTracks: Track[], randomized: boolean, label?: string) => void;
+  onResolveTrackAudioUrl?: (
+    track: Track
+  ) => Promise<{ url: string; revokeOnCleanup?: boolean } | null>;
   suspectTrackCount?: number;
   onOpenTrackRecovery?: () => void;
 }
@@ -372,6 +392,7 @@ export function LibraryView({
   onLoopSelectionInfinitely,
   onAddToLoopSelection,
   onReleaseSelectionLoop,
+  onEnqueueMoreLikeThis,
   onAddTracksToPlaylist,
   onCreatePlaylistFromTracks,
   publicProfiles = [],
@@ -386,6 +407,9 @@ export function LibraryView({
   onAddYouTubeLinks,
   onSyncViewPlayhead,
   onApplyOrderedQueue,
+  playMode = 'playlist',
+  onApplyLibraryOrder,
+  onResolveTrackAudioUrl,
   suspectTrackCount = 0,
   onOpenTrackRecovery,
 }: LibraryViewProps) {
@@ -397,6 +421,12 @@ export function LibraryView({
   const [newTabName, setNewTabName] = useState('');
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [renameTabDraft, setRenameTabDraft] = useState('');
+  const [confirmDeletePlaylistId, setConfirmDeletePlaylistId] = useState<string | null>(null);
+  const [playlistTabMenu, setPlaylistTabMenu] = useState<{
+    playlist: SavedPlaylist;
+    x: number;
+    y: number;
+  } | null>(null);
   const [dragOverPlaylistId, setDragOverPlaylistId] = useState<string | null>(null);
   const [dragOverNewPlaylist, setDragOverNewPlaylist] = useState(false);
   const [scrolledPastPlaylistTop, setScrolledPastPlaylistTop] = useState(false);
@@ -408,6 +438,20 @@ export function LibraryView({
   const [columnSortSeed, setColumnSortSeed] = useState<number>(() => makeShuffleSeed());
   const [songsSort, setSongsSort] = useState<SongsSortMode>('alpha-asc');
   const [songsShuffleSeed, setSongsShuffleSeed] = useState<number>(() => makeShuffleSeed());
+  const [sonicRev, setSonicRev] = useState(0);
+  const [randomizerPrefs, setRandomizerPrefs] = useState(() => loadLibraryRandomizerPrefs());
+  const allowedType = randomizerPrefs.allowedType;
+  const useSonicTrueType = randomizerPrefs.useSonicTrueType;
+  const [libraryRandomizeOn, setLibraryRandomizeOn] = useState<boolean>(() => playMode === 'random');
+  const [libraryShuffleSeed, setLibraryShuffleSeed] = useState<number>(() => makeShuffleSeed());
+  const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
+  const typeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [scanningSonic, setScanningSonic] = useState<{
+    active: boolean;
+    done: number;
+    total: number;
+  }>({ active: false, done: 0, total: 0 });
+  const scanAbortRef = useRef(false);
   const photoSize: ArtistPhotoSize =
     uiSizeMode === 'compact' ? 'sm' : uiSizeMode === 'large' ? 'lg' : 'md';
   const rowPadClass =
@@ -450,6 +494,7 @@ export function LibraryView({
   const [selectionContextMenu, setSelectionContextMenu] = useState<{
     x: number;
     y: number;
+    tracks: Track[];
   } | null>(null);
   const [showAddPlaylistSubmenu, setShowAddPlaylistSubmenu] = useState(false);
   const [creatingSelectionPlaylist, setCreatingSelectionPlaylist] = useState(false);
@@ -462,6 +507,35 @@ export function LibraryView({
   const marqueeActiveRef = useRef(false);
   const marqueeStartRef = useRef<{ x: number; y: number } | null>(null);
   const marqueeBaseIdsRef = useRef<Set<string>>(new Set());
+
+  // Refresh sonic classifications automatically when live FFT or batch audio DSP finishes a track
+  useEffect(() => {
+    return subscribeSonicProfiles(() => setSonicRev((r) => r + 1));
+  }, []);
+
+  // Keep Randomize / In Order button aligned with external transport playMode changes
+  useEffect(() => {
+    setLibraryRandomizeOn(playMode === 'random');
+  }, [playMode]);
+
+  // Dismiss Allowed Types radio dropdown on outside click or Escape
+  useEffect(() => {
+    if (!typeDropdownOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (typeDropdownRef.current && target && typeDropdownRef.current.contains(target)) return;
+      setTypeDropdownOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTypeDropdownOpen(false);
+    };
+    window.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [typeDropdownOpen]);
 
   useEffect(() => {
     if (forcedSubtab) {
@@ -482,22 +556,46 @@ export function LibraryView({
 
   // Track Shift key so Shift+Drag starts marquee selection instead of native row drag
   useEffect(() => {
+    let shiftDown = false;
+    const isTypingTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      return (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable
+      );
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') setShiftHeld(true);
-      if (e.key === 'Escape') {
-        setSelectionContextMenu(null);
-        setShowAddPlaylistSubmenu(false);
-        setCreatingSelectionPlaylist(false);
-        setSelectedTrackIds([]);
+      if (e.repeat) return;
+      if (isTypingTarget(e.target)) return;
+      if (e.key === 'Shift') {
+        if (!shiftDown) {
+          shiftDown = true;
+          setShiftHeld(true);
+        }
+      } else if (e.key === 'Escape') {
+        setSelectionContextMenu((prev) => (prev ? null : prev));
+        setShowAddPlaylistSubmenu((prev) => (prev ? false : prev));
+        setCreatingSelectionPlaylist((prev) => (prev ? false : prev));
+        setSelectedTrackIds((prev) => (prev.length > 0 ? [] : prev));
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') setShiftHeld(false);
+      if (e.key === 'Shift' && shiftDown) {
+        shiftDown = false;
+        setShiftHeld(false);
+      }
     };
     const onBlur = () => {
-      setShiftHeld(false);
-      marqueeActiveRef.current = false;
-      setMarqueeRect(null);
+      if (shiftDown) {
+        shiftDown = false;
+        setShiftHeld(false);
+      }
+      if (marqueeActiveRef.current) {
+        marqueeActiveRef.current = false;
+        setMarqueeRect(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -509,26 +607,36 @@ export function LibraryView({
     };
   }, []);
 
-  // Dismiss right-click menu on outside click
+  // Dismiss right-click menu on outside click (ignore right-click so right-clicking another track opens smoothly)
   useEffect(() => {
-    if (!selectionContextMenu) return;
+    if (!selectionContextMenu && !playlistTabMenu) return;
     const onDocDown = (e: MouseEvent) => {
+      if (e.button === 2) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-selection-context-menu="true"]')) return;
+      if (
+        target?.closest('[data-selection-context-menu="true"]') ||
+        target?.closest('[data-playlist-tab-menu="true"]')
+      ) {
+        return;
+      }
       setSelectionContextMenu(null);
+      setPlaylistTabMenu(null);
       setShowAddPlaylistSubmenu(false);
       setCreatingSelectionPlaylist(false);
     };
     window.addEventListener('mousedown', onDocDown);
     return () => window.removeEventListener('mousedown', onDocDown);
-  }, [selectionContextMenu]);
+  }, [selectionContextMenu, playlistTabMenu]);
 
   // Keep selected playlist tab valid if a playlist is deleted or added
   useEffect(() => {
     if (allPlaylists.length > 0 && !allPlaylists.some((p) => p.id === selectedPlaylistTabId)) {
       setSelectedPlaylistTabId(allPlaylists[0].id);
     }
-  }, [allPlaylists, selectedPlaylistTabId]);
+    if (confirmDeletePlaylistId && !allPlaylists.some((p) => p.id === confirmDeletePlaylistId)) {
+      setConfirmDeletePlaylistId(null);
+    }
+  }, [allPlaylists, selectedPlaylistTabId, confirmDeletePlaylistId]);
 
   useEffect(() => {
     setVisibleCount(200);
@@ -564,12 +672,18 @@ export function LibraryView({
     }
   }, [activePlaylist?.id]);
 
-  // When an artist is selected from outside (e.g. Now Playing bar or Playlist row), ensure we are out of Notes/Playlists grid
+  // When an artist/album is selected from outside (e.g. Now Playing bar, Queue, or Playlist row),
+  // ensure we are out of Notes/Playlists/Images grid and scroll straight to the top of the Artist/Album header
   useEffect(() => {
-    if (selectedArtist && (subtab === 'notes' || subtab === 'playlists')) {
-      setSubtab('artists');
+    if (selectedArtist) {
+      if (subtab === 'notes' || subtab === 'playlists' || subtab === 'images') {
+        setSubtab('artists');
+      }
+      if (listScrollRef.current) {
+        listScrollRef.current.scrollTop = 0;
+      }
     }
-  }, [selectedArtist, subtab]);
+  }, [selectedArtist, selectedAlbum, subtab]);
 
   // Defensive deduplication so double recordings never appear in library grids, artist/album pages, or genre drilldowns
   const uniqueTracks = useMemo(() => deduplicateTracks(tracks), [tracks]);
@@ -666,27 +780,40 @@ export function LibraryView({
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [uniqueTracks]);
 
-  // Strict genre-eligible pool: excludes numbered/untitled files, unknown artists, images, and "Other"/uncategorized files
-  const genreEligibleTracks = useMemo(
-    () => uniqueTracks.filter((t) => isGenreDrilldownEligible(t)),
-    [uniqueTracks]
-  );
+  // Strict genre-eligible pool: excludes numbered/untitled files, unknown artists, images, and uncategorized files;
+  // when True Sonic Detection is active, also respects acoustic DSP & Ambient-rescue fingerprints!
+  const genreEligibleTracks = useMemo(() => {
+    void sonicRev;
+    return uniqueTracks.filter(
+      (t) =>
+        !isImageTrack(t) &&
+        !isVideoTrack(t) &&
+        (isGenreDrilldownEligible(t) ||
+          (useSonicTrueType &&
+            !isUntitledOrNumberedTrack(t) &&
+            Boolean(getTrackEffectiveGenre(t, true))))
+    );
+  }, [uniqueTracks, useSonicTrueType, sonicRev]);
 
   const excludedFromGenreCount = useMemo(
-    () => uniqueTracks.filter((t) => !isImageTrack(t) && !isGenreDrilldownEligible(t)).length,
-    [uniqueTracks]
+    () =>
+      uniqueTracks.filter(
+        (t) => !isImageTrack(t) && !isVideoTrack(t) && !genreEligibleTracks.includes(t)
+      ).length,
+    [uniqueTracks, genreEligibleTracks]
   );
 
-  // Aggregate strict canonical genres ONLY (no "Other", "Uncategorized", "Unknown", or loose keyword bleed)
+  // Aggregate strict canonical genres using true sonic classification when enabled
   const genreEntries = useMemo(() => {
+    void sonicRev;
     const counts = new Map<string, number>();
     for (const t of genreEligibleTracks) {
-      const g = getTrackCleanGenre(t);
+      const g = getTrackEffectiveGenre(t, useSonicTrueType);
       if (!g) continue;
       counts.set(g, (counts.get(g) ?? 0) + 1);
     }
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [genreEligibleTracks]);
+  }, [genreEligibleTracks, useSonicTrueType, sonicRev]);
 
   // Reset selectedGenre if that genre bucket is no longer present after refresh/filter changes
   useEffect(() => {
@@ -787,15 +914,32 @@ export function LibraryView({
   };
 
   const baseFilteredTracks = useMemo(() => {
+    void sonicRev;
     if (selectedArtist) {
       let list = selectedArtistTracks;
       if (selectedAlbum) {
         const targetAlbumLower = selectedAlbum.trim().toLowerCase();
-        list = list.filter(
-          (t) => (t.album || 'Singles & Loose Tracks').trim().toLowerCase() === targetAlbumLower
-        );
+        const matchesAlbum = (t: Track) => {
+          const alb = (t.album || 'Singles & Loose Tracks').trim().toLowerCase();
+          const orig = (t.sourceOrigin || '').trim().toLowerCase();
+          return alb === targetAlbumLower || (orig.length > 0 && orig === targetAlbumLower);
+        };
+        const artistMatches = list.filter(matchesAlbum);
+        if (artistMatches.length > 0) {
+          list = artistMatches;
+        } else {
+          // Fallback for compilations / multi-artist albums or folder-origin albums
+          const catalogMatches = catalogPool.filter(matchesAlbum);
+          if (catalogMatches.length > 0) {
+            list = catalogMatches;
+          }
+        }
       }
-      return list;
+      return list.filter((t) =>
+        isImageTrack(t) || isVideoTrack(t)
+          ? allowedType === 'all'
+          : trackMatchesAllowedType(t, allowedType, useSonicTrueType, { allowSpokenInAll: true })
+      );
     }
 
     let list = uniqueTracks;
@@ -825,35 +969,64 @@ export function LibraryView({
     } else if (subtab === 'podcasts') {
       list = list.filter((t) => isPodcastTrack(t));
     } else if (subtab === 'video') {
-      list = list.filter((t) => isVideoTrack(t));
+      return list.filter((t) => isVideoTrack(t));
     } else if (subtab === 'images') {
-      list = list.filter((t) => isImageTrack(t));
+      return list.filter((t) => isImageTrack(t));
     } else if (subtab === 'untitled') {
       list = list.filter((t) => isUntitledOrVariousTrack(t));
     } else if (subtab === 'genre') {
       list = selectedGenre
-        ? genreEligibleTracks.filter((t) => getTrackCleanGenre(t) === selectedGenre)
+        ? genreEligibleTracks.filter(
+            (t) => getTrackEffectiveGenre(t, useSonicTrueType) === selectedGenre
+          )
         : genreEligibleTracks;
     }
 
-    return list;
+    if (subtab === 'notes') return list;
+
+    return list.filter((t) => {
+      if (isImageTrack(t) || isVideoTrack(t)) {
+        return allowedType === 'all' && !activePlaylist ? true : allowedType === 'all';
+      }
+      return trackMatchesAllowedType(t, allowedType, useSonicTrueType, {
+        allowSpokenInAll: subtab === 'podcasts' || Boolean(activePlaylist),
+      });
+    });
   }, [
     uniqueTracks,
     deduplicatedSongs,
     genreEligibleTracks,
     selectedArtistTracks,
+    catalogPool,
+    activePlaylist,
     subtab,
     selectedArtist,
     selectedAlbum,
     selectedGenre,
     songsSort,
     songsShuffleSeed,
+    allowedType,
+    useSonicTrueType,
+    sonicRev,
   ]);
 
-  const filteredTracks = useMemo(
-    () => sortListByColumn(baseFilteredTracks, columnSortKey, columnSortDir, columnSortSeed),
-    [baseFilteredTracks, columnSortKey, columnSortDir, columnSortSeed]
-  );
+  const filteredTracks = useMemo(() => {
+    if (columnSortKey) {
+      return sortListByColumn(baseFilteredTracks, columnSortKey, columnSortDir, columnSortSeed);
+    }
+    if (libraryRandomizeOn && subtab !== 'images' && subtab !== 'notes') {
+      return fisherYatesShuffle(baseFilteredTracks, libraryShuffleSeed);
+    }
+    return baseFilteredTracks;
+  }, [
+    baseFilteredTracks,
+    columnSortKey,
+    columnSortDir,
+    columnSortSeed,
+    libraryRandomizeOn,
+    libraryShuffleSeed,
+    subtab,
+  ]);
 
   const handleColumnHeaderClick = (col: ColumnSortKey) => {
     let nextDir: ColumnSortDir;
@@ -872,7 +1045,10 @@ export function LibraryView({
     }
 
     const ordered = sortListByColumn(baseFilteredTracks, col, nextDir, nextSeed);
-    const playable = ordered.filter((t) => !isImageTrack(t));
+    const playable =
+      subtab === 'video'
+        ? ordered.filter((t) => isVideoTrack(t))
+        : ordered.filter((t) => !isImageTrack(t) && !isVideoTrack(t));
     const colName =
       col === 'title' ? 'Song' : col === 'artist' ? 'Artist' : col === 'album' ? 'Album' : 'Date';
     const dirLabel =
@@ -947,62 +1123,364 @@ export function LibraryView({
     }
   };
 
-  // Compute the exact track list for a library view & sync the playhead (unless user drilled into album/artist)
-  const syncPlayheadForView = (targetSubtab: LibrarySubtab, targetGenre: string | null = null) => {
-    if (!onSyncViewPlayhead) return;
-    let list: Track[] = [];
-    let viewKind: 'audio' | 'video' | 'mixed' = 'audio';
+  // Resolve the unfiltered playable track pool for any Library tab / setting
+  const getUnfilteredSettingPool = (
+    targetSubtab: LibrarySubtab,
+    targetGenre: string | null = null,
+    options?: { useCurrentContext?: boolean; useSonic?: boolean }
+  ): { tracks: Track[]; viewKind: 'audio' | 'video'; label: string } => {
+    const sonic = options?.useSonic ?? useSonicTrueType;
+    if (options?.useCurrentContext && activePlaylist) {
+      return {
+        tracks: uniqueTracks.filter((t) => !isImageTrack(t) && !isVideoTrack(t)),
+        viewKind: 'audio',
+        label: activePlaylist.name,
+      };
+    }
+    if (options?.useCurrentContext && selectedArtist) {
+      let list = selectedArtistTracks.filter((t) => !isImageTrack(t) && !isVideoTrack(t));
+      if (selectedAlbum) {
+        const targetAlbumLower = selectedAlbum.trim().toLowerCase();
+        const albumMatches = list.filter(
+          (t) =>
+            (t.album || 'Singles & Loose Tracks').trim().toLowerCase() === targetAlbumLower ||
+            (t.sourceOrigin || '').trim().toLowerCase() === targetAlbumLower
+        );
+        if (albumMatches.length > 0) list = albumMatches;
+      }
+      return {
+        tracks: list,
+        viewKind: 'audio',
+        label: selectedAlbum ? `${selectedArtist} · ${selectedAlbum}` : selectedArtist,
+      };
+    }
 
+    if (targetSubtab === 'playlists') {
+      const activeTabPl =
+        allPlaylists.find((p) => p.id === selectedPlaylistTabId) ?? allPlaylists[0] ?? null;
+      const plTracks =
+        activeTabPl && activeTabPl.tracks.length > 0
+          ? deduplicateTracks(activeTabPl.tracks).filter((t) => !isImageTrack(t) && !isVideoTrack(t))
+          : deduplicatedSongs;
+      return {
+        tracks: plTracks,
+        viewKind: 'audio',
+        label: activeTabPl ? `Playlist · ${activeTabPl.name}` : 'Playlists',
+      };
+    }
     if (targetSubtab === 'songs') {
-      viewKind = 'audio';
-      if (songsSort === 'shuffle') {
-        list = fisherYatesShuffle(deduplicatedSongs, songsShuffleSeed);
-      } else {
-        const dir = songsSort === 'alpha-desc' ? -1 : 1;
-        list = [...deduplicatedSongs].sort((a, b) => {
-          const cmp = (a.title || '').localeCompare(b.title || '', undefined, {
+      const dir = songsSort === 'alpha-desc' ? -1 : 1;
+      const sorted = [...deduplicatedSongs].sort((a, b) => {
+        const cmp = (a.title || '').localeCompare(b.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+        if (cmp !== 0) return cmp * dir;
+        return (
+          (a.artist || '').localeCompare(b.artist || '', undefined, {
             sensitivity: 'base',
             numeric: true,
-          });
-          if (cmp !== 0) return cmp * dir;
-          return (
-            (a.artist || '').localeCompare(b.artist || '', undefined, {
-              sensitivity: 'base',
-              numeric: true,
-            }) * dir
-          );
-        });
-      }
-    } else if (targetSubtab === 'recent') {
-      viewKind = 'mixed';
-      list = [...uniqueTracks].sort(
-        (a, b) => (b.addedAt ?? b.fileModifiedAt ?? 0) - (a.addedAt ?? a.fileModifiedAt ?? 0)
-      );
-    } else if (targetSubtab === 'podcasts') {
-      viewKind = 'audio';
-      list = uniqueTracks.filter((t) => isPodcastTrack(t));
-    } else if (targetSubtab === 'video') {
-      viewKind = 'video';
-      list = uniqueTracks.filter((t) => isVideoTrack(t));
-    } else if (targetSubtab === 'genre') {
-      viewKind = 'audio';
-      list = targetGenre
-        ? genreEligibleTracks.filter((t) => getTrackCleanGenre(t) === targetGenre)
+          }) * dir
+        );
+      });
+      return { tracks: sorted, viewKind: 'audio', label: 'Songs' };
+    }
+    if (targetSubtab === 'recent') {
+      const sorted = [...uniqueTracks]
+        .filter((t) => !isImageTrack(t) && !isVideoTrack(t))
+        .sort((a, b) => (b.addedAt ?? b.fileModifiedAt ?? 0) - (a.addedAt ?? a.fileModifiedAt ?? 0));
+      return { tracks: sorted, viewKind: 'audio', label: 'Recently Added' };
+    }
+    if (targetSubtab === 'podcasts') {
+      return {
+        tracks: uniqueTracks.filter((t) => isPodcastTrack(t) && !isVideoTrack(t) && !isImageTrack(t)),
+        viewKind: 'audio',
+        label: 'Podcasts',
+      };
+    }
+    if (targetSubtab === 'video') {
+      return {
+        tracks: uniqueTracks.filter((t) => isVideoTrack(t)),
+        viewKind: 'video',
+        label: 'Video',
+      };
+    }
+    if (targetSubtab === 'genre') {
+      const list = targetGenre
+        ? genreEligibleTracks.filter((t) => getTrackEffectiveGenre(t, sonic) === targetGenre)
         : genreEligibleTracks;
-    } else if (targetSubtab === 'untitled') {
-      viewKind = 'mixed';
-      list = uniqueTracks.filter((t) => isUntitledOrVariousTrack(t));
-    } else if (targetSubtab === 'all') {
-      viewKind = 'mixed';
-      list = uniqueTracks;
-    } else {
+      return {
+        tracks: list,
+        viewKind: 'audio',
+        label: targetGenre ? `Genre · ${targetGenre}` : 'Genre',
+      };
+    }
+    if (targetSubtab === 'untitled') {
+      return {
+        tracks: uniqueTracks.filter(
+          (t) => isUntitledOrVariousTrack(t) && !isImageTrack(t) && !isVideoTrack(t)
+        ),
+        viewKind: 'audio',
+        label: 'Untitled / Various',
+      };
+    }
+    if (targetSubtab === 'artists') {
+      return { tracks: deduplicatedSongs, viewKind: 'audio', label: 'Artists' };
+    }
+    if (targetSubtab === 'albums') {
+      return { tracks: deduplicatedSongs, viewKind: 'audio', label: 'Albums' };
+    }
+    if (targetSubtab === 'all') {
+      return {
+        tracks: uniqueTracks.filter((t) => !isImageTrack(t) && !isVideoTrack(t)),
+        viewKind: 'audio',
+        label: 'All Library',
+      };
+    }
+    return { tracks: [], viewKind: 'audio', label: '' };
+  };
+
+  // Compute allowed & ordered (or freshly shuffled) queue for a library setting and apply it live
+  const applyLibrarySettingOrder = (
+    targetSubtab: LibrarySubtab,
+    targetGenre: string | null = null,
+    options?: {
+      useCurrentContext?: boolean;
+      randomized?: boolean;
+      allowedTypeOverride?: SonicTrackType;
+      useSonicOverride?: boolean;
+      seed?: number;
+      silent?: boolean;
+    }
+  ) => {
+    const isRand = options?.randomized ?? libraryRandomizeOn;
+    const typeFilter = options?.allowedTypeOverride ?? allowedType;
+    const sonic = options?.useSonicOverride ?? useSonicTrueType;
+    const seed = options?.seed ?? (isRand ? makeShuffleSeed() : libraryShuffleSeed);
+    if (isRand) {
+      setLibraryShuffleSeed(seed);
+    }
+
+    const { tracks: rawPool, viewKind, label } = getUnfilteredSettingPool(
+      targetSubtab,
+      targetGenre,
+      { useCurrentContext: options?.useCurrentContext, useSonic: sonic }
+    );
+    if (rawPool.length === 0) return;
+
+    if (viewKind === 'video') {
+      const videoList = isRand ? fisherYatesShuffle(rawPool, seed) : rawPool;
+      if (onSyncViewPlayhead) {
+        onSyncViewPlayhead(videoList, 'video');
+      }
       return;
     }
 
-    if (list.length > 0) {
-      onSyncViewPlayhead(list, viewKind);
+    const filtered = rawPool.filter((t) =>
+      trackMatchesAllowedType(t, typeFilter, sonic, {
+        allowSpokenInAll: targetSubtab === 'podcasts' || Boolean(options?.useCurrentContext && activePlaylist),
+      })
+    );
+
+    if (filtered.length === 0) {
+      if (!options?.silent) {
+        const typeLabel =
+          SONIC_TYPE_OPTIONS.find((o) => o.id === typeFilter)?.shortLabel ?? typeFilter;
+        onNotify?.(`No "${typeLabel}" tracks found in ${label}`);
+      }
+      return;
+    }
+
+    const ordered = isRand ? fisherYatesShuffle(filtered, seed) : filtered;
+    const typeLabel =
+      SONIC_TYPE_OPTIONS.find((o) => o.id === typeFilter)?.shortLabel ?? 'All Music';
+    const notice = options?.silent
+      ? undefined
+      : `${isRand ? 'Reshuffled' : 'In Order'} · ${label} (${typeLabel} · ${ordered.length} tracks)`;
+
+    if (onApplyLibraryOrder) {
+      onApplyLibraryOrder(ordered, isRand, notice);
+    } else if (onSyncViewPlayhead) {
+      onSyncViewPlayhead(ordered, viewKind);
+      if (notice) onNotify?.(notice);
     }
   };
+
+  // Compute the exact track list for a library view & sync the playhead (reshuffling if Randomize is active)
+  const syncPlayheadForView = (targetSubtab: LibrarySubtab, targetGenre: string | null = null) => {
+    applyLibrarySettingOrder(targetSubtab, targetGenre, {
+      useCurrentContext: false,
+      randomized: libraryRandomizeOn,
+      seed: libraryRandomizeOn ? makeShuffleSeed() : libraryShuffleSeed,
+      silent: !libraryRandomizeOn,
+    });
+  };
+
+  const handleToggleLibraryOrderMode = () => {
+    const nextRandomized = !libraryRandomizeOn;
+    const nextSeed = makeShuffleSeed();
+    setLibraryRandomizeOn(nextRandomized);
+    setLibraryShuffleSeed(nextSeed);
+    if (columnSortKey) {
+      setColumnSortKey(null);
+    }
+    applyLibrarySettingOrder(subtab, selectedGenre, {
+      useCurrentContext: true,
+      randomized: nextRandomized,
+      seed: nextSeed,
+      silent: false,
+    });
+  };
+
+  const handleSelectAllowedType = (nextType: SonicTrackType) => {
+    const nextPrefs = { allowedType: nextType, useSonicTrueType };
+    setRandomizerPrefs(nextPrefs);
+    saveLibraryRandomizerPrefs(nextPrefs);
+    setTypeDropdownOpen(false);
+    const nextSeed = makeShuffleSeed();
+    applyLibrarySettingOrder(subtab, selectedGenre, {
+      useCurrentContext: true,
+      randomized: libraryRandomizeOn,
+      allowedTypeOverride: nextType,
+      useSonicOverride: useSonicTrueType,
+      seed: nextSeed,
+      silent: false,
+    });
+  };
+
+  const handleToggleUseSonicTrueType = () => {
+    const nextUseSonic = !useSonicTrueType;
+    const nextPrefs = { allowedType, useSonicTrueType: nextUseSonic };
+    setRandomizerPrefs(nextPrefs);
+    saveLibraryRandomizerPrefs(nextPrefs);
+    const nextSeed = makeShuffleSeed();
+    applyLibrarySettingOrder(subtab, selectedGenre, {
+      useCurrentContext: true,
+      randomized: libraryRandomizeOn,
+      allowedTypeOverride: allowedType,
+      useSonicOverride: nextUseSonic,
+      seed: nextSeed,
+      silent: false,
+    });
+  };
+
+  const handleScanAudioSpectra = async () => {
+    if (scanningSonic.active) {
+      scanAbortRef.current = true;
+      return;
+    }
+    if (!onResolveTrackAudioUrl) {
+      onNotify?.('Audio spectrum scanner is unavailable for this source.');
+      return;
+    }
+    const { tracks: pool } = getUnfilteredSettingPool(subtab, selectedGenre, {
+      useCurrentContext: true,
+    });
+    const existing = loadAllSonicProfiles();
+    const candidates = pool
+      .filter((t) => {
+        if (t.isLiveStream || t.youtubeVideoId || isImageTrack(t) || isVideoTrack(t)) return false;
+        const prof = existing[t.id];
+        return !prof || prof.source !== 'dsp-audio';
+      })
+      .slice(0, 20);
+
+    if (candidates.length === 0) {
+      onNotify?.('All audio tracks in this view are already acoustically analyzed.');
+      return;
+    }
+
+    scanAbortRef.current = false;
+    setScanningSonic({ active: true, done: 0, total: candidates.length });
+    let classifiedCount = 0;
+
+    for (let i = 0; i < candidates.length; i++) {
+      if (scanAbortRef.current) break;
+      const track = candidates[i];
+      try {
+        const resolved = await onResolveTrackAudioUrl(track);
+        if (resolved?.url) {
+          try {
+            const prof = await scanTrackAudioUrlSonicProfile(track, resolved.url);
+            if (prof) classifiedCount++;
+          } finally {
+            if (resolved.revokeOnCleanup) {
+              try {
+                URL.revokeObjectURL(resolved.url);
+              } catch {
+                // Ignore revoke errors
+              }
+            }
+          }
+        }
+      } catch {
+        // Continue scanning remaining tracks
+      }
+      setScanningSonic({ active: true, done: i + 1, total: candidates.length });
+    }
+
+    setScanningSonic({ active: false, done: 0, total: 0 });
+    setSonicRev((r) => r + 1);
+    onNotify?.(
+      classifiedCount > 0
+        ? `Analyzed ${classifiedCount} ${classifiedCount === 1 ? 'track' : 'tracks'} by true audio texture & rhythm`
+        : 'Could not decode remote/protected audio streams — local files & playing tracks auto-classify live'
+    );
+  };
+
+  // Live counts per Allowed Track Type for the active library setting (powers radio dropdown badges)
+  const currentSettingTypeCounts = useMemo(() => {
+    void sonicRev;
+    const { tracks: pool } = getUnfilteredSettingPool(subtab, selectedGenre, {
+      useCurrentContext: true,
+    });
+    const counts: Record<SonicTrackType, number> = {
+      all: 0,
+      ambient: 0,
+      electronic: 0,
+      chill: 0,
+      hiphop: 0,
+      'rnb-jazz': 0,
+      'rock-indie': 0,
+      'acoustic-classical': 0,
+      'pop-world': 0,
+      spoken: 0,
+    };
+    const allowSpoken = subtab === 'podcasts' || Boolean(activePlaylist);
+    for (const t of pool) {
+      if (isImageTrack(t) || isVideoTrack(t)) continue;
+      for (const opt of SONIC_TYPE_OPTIONS) {
+        if (
+          trackMatchesAllowedType(t, opt.id, useSonicTrueType, {
+            allowSpokenInAll: allowSpoken,
+          })
+        ) {
+          counts[opt.id] += 1;
+        }
+      }
+    }
+    return counts;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    uniqueTracks,
+    deduplicatedSongs,
+    genreEligibleTracks,
+    selectedArtistTracks,
+    allPlaylists,
+    selectedPlaylistTabId,
+    activePlaylist,
+    selectedArtist,
+    selectedAlbum,
+    subtab,
+    selectedGenre,
+    useSonicTrueType,
+    sonicRev,
+  ]);
+
+  const sonicFingerprintedCount = useMemo(() => {
+    void sonicRev;
+    return Object.keys(loadAllSonicProfiles()).length;
+  }, [sonicRev]);
 
   const handleSelectLibrarySubtab = (tabId: LibrarySubtab) => {
     const wasDrilledIn = Boolean(selectedArtist || selectedAlbum);
@@ -1015,7 +1493,7 @@ export function LibraryView({
       listScrollRef.current.scrollTop = 0;
       setScrolledPastPlaylistTop(false);
     }
-    if (!wasDrilledIn) {
+    if (!wasDrilledIn && tabId !== 'images' && tabId !== 'notes') {
       syncPlayheadForView(tabId, nextGenre);
     }
   };
@@ -1083,10 +1561,24 @@ export function LibraryView({
   const activeTabPlaylist =
     allPlaylists.find((p) => p.id === selectedPlaylistTabId) ?? allPlaylists[0] ?? null;
 
-  const activeTabPlaylistTracks = useMemo(
-    () => (activeTabPlaylist ? deduplicateTracks(activeTabPlaylist.tracks) : []),
-    [activeTabPlaylist]
-  );
+  const activeTabPlaylistTracks = useMemo(() => {
+    void sonicRev;
+    if (!activeTabPlaylist) return [];
+    const base = deduplicateTracks(activeTabPlaylist.tracks);
+    const filtered = base.filter((t) =>
+      isImageTrack(t) || isVideoTrack(t)
+        ? allowedType === 'all'
+        : trackMatchesAllowedType(t, allowedType, useSonicTrueType, { allowSpokenInAll: true })
+    );
+    return libraryRandomizeOn ? fisherYatesShuffle(filtered, libraryShuffleSeed) : filtered;
+  }, [
+    activeTabPlaylist,
+    allowedType,
+    useSonicTrueType,
+    libraryRandomizeOn,
+    libraryShuffleSeed,
+    sonicRev,
+  ]);
 
   const playableCatalogTracks = useMemo(
     () => uniqueTracks.filter((t) => !isImageTrack(t)),
@@ -1415,18 +1907,22 @@ export function LibraryView({
   const handleTrackRowContextMenu = (e: React.MouseEvent, track: Track) => {
     e.preventDefault();
     e.stopPropagation();
-    if (!selectedTrackIdSet.has(track.id)) {
+    let menuTracks: Track[];
+    if (selectedTrackIdSet.has(track.id) && selectedTracks.length > 1) {
+      menuTracks = selectedTracks;
+    } else {
       selectionAnchorIdRef.current = track.id;
       setSelectedTrackIds([track.id]);
+      menuTracks = [track];
     }
-    const menuW = 260;
-    const menuH = 310;
+    const menuW = 268;
+    const menuH = 440;
     const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
     const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
-    setShowAddPlaylistSubmenu(false);
+    setShowAddPlaylistSubmenu(true);
     setCreatingSelectionPlaylist(false);
     setSelectionPlaylistName('');
-    setSelectionContextMenu({ x, y });
+    setSelectionContextMenu({ x, y, tracks: menuTracks });
   };
 
   const handleTrackDragStart = (
@@ -1958,6 +2454,7 @@ export function LibraryView({
                           role="option"
                           aria-selected={isHighlighted}
                           onMouseEnter={() => setSearchHighlightIdx(idx)}
+                          onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
                           onClick={() => {
                             if (onSelectSearchTrack) {
                               onSelectSearchTrack(track);
@@ -2004,10 +2501,37 @@ export function LibraryView({
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11px] text-[#9CA3AF] truncate">
-                              {track.artist}
-                              <span className="mx-1 text-[#4B5563]" aria-hidden="true">·</span>
-                              <span className="text-[#6B7280]">{origin.primary}</span>
+                            <div className="text-[11px] text-[#9CA3AF] truncate flex items-center gap-1 min-w-0">
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSearchDropdownOpen(false);
+                                  onVisitArtist(track.artist, null);
+                                }}
+                                className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                title={`Go to artist: ${track.artist}`}
+                              >
+                                {track.artist}
+                              </button>
+                              <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSearchDropdownOpen(false);
+                                  onVisitArtist(
+                                    track.artist,
+                                    (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                                  );
+                                }}
+                                className="text-[#6B7280] hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                title={`Open album: ${track.album || origin.primary}`}
+                              >
+                                {origin.primary}
+                              </button>
                             </div>
                           </div>
 
@@ -2049,6 +2573,190 @@ export function LibraryView({
             )}
           </div>
 
+          {/* Single Randomize / In Order Toggle Button + Adjacent Allowed Types Radio Dropdown */}
+          {!showImagesGrid && !showNotesView && subtab !== 'video' && (
+            <div className="inline-flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleLibraryOrderMode}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                  libraryRandomizeOn
+                    ? 'bg-[#E08E45]/18 border-[#E08E45]/60 text-[#F5CFA0] hover:bg-[#E08E45]/25'
+                    : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-[#F3F4F6] hover:border-white/25'
+                }`}
+                title={
+                  libraryRandomizeOn
+                    ? 'Randomize ON — click to switch to In Order for this library tab'
+                    : 'In Order — click to reshuffle allowed tracks for this library tab'
+                }
+                aria-pressed={libraryRandomizeOn}
+              >
+                {libraryRandomizeOn ? (
+                  <Shuffle className="w-3.5 h-3.5 text-[#E08E45]" />
+                ) : (
+                  <ListOrdered className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                )}
+                <span>{libraryRandomizeOn ? 'Randomize' : 'In Order'}</span>
+              </button>
+
+              <div className="relative" ref={typeDropdownRef}>
+                <button
+                  type="button"
+                  onClick={() => setTypeDropdownOpen((o) => !o)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                    allowedType !== 'all'
+                      ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/20'
+                      : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-[#F3F4F6] hover:border-white/25'
+                  }`}
+                  title="Select allowed track types for this library tab & randomizer (uses true acoustic style, not broken genre tags)"
+                  aria-haspopup="menu"
+                  aria-expanded={typeDropdownOpen}
+                >
+                  <AudioWaveform
+                    className={`w-3.5 h-3.5 ${
+                      allowedType !== 'all' ? 'text-cyan-300' : 'text-[#9CA3AF]'
+                    }`}
+                  />
+                  <span>
+                    {SONIC_TYPE_OPTIONS.find((o) => o.id === allowedType)?.shortLabel ?? 'All Music'}
+                  </span>
+                  <ChevronDown
+                    className={`w-3 h-3 opacity-75 transition-transform ${
+                      typeDropdownOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {typeDropdownOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full mt-1.5 w-80 max-w-[90vw] rounded-xl bg-[#13161D] border border-white/15 shadow-2xl z-50 overflow-hidden"
+                  >
+                    <div className="px-3.5 py-2.5 border-b border-white/[0.08] bg-[#171B24] flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-[#F3F4F6]">
+                          Allowed Track Types
+                        </div>
+                        <div className="text-[11px] text-[#9CA3AF]">
+                          Reshuffles current library setting by true sonic type
+                        </div>
+                      </div>
+                      {allowedType !== 'all' && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectAllowedType('all')}
+                          className="text-[11px] text-[#E08E45] hover:underline shrink-0"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      role="radiogroup"
+                      aria-label="Allowed Track Types"
+                      className="max-h-72 overflow-y-auto py-1.5 divide-y divide-white/[0.04]"
+                    >
+                      {SONIC_TYPE_OPTIONS.map((opt) => {
+                        const checked = allowedType === opt.id;
+                        const count = currentSettingTypeCounts[opt.id] ?? 0;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={checked}
+                            onClick={() => handleSelectAllowedType(opt.id)}
+                            className={`w-full text-left px-3.5 py-2 flex items-start gap-2.5 transition-colors ${
+                              checked
+                                ? 'bg-[#E08E45]/12 text-[#F3F4F6]'
+                                : 'text-[#D1D5DB] hover:bg-white/[0.04]'
+                            }`}
+                          >
+                            <span
+                              className={`mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                                checked
+                                  ? 'border-[#E08E45] bg-[#E08E45]/20'
+                                  : 'border-white/30 bg-transparent'
+                              }`}
+                            >
+                              {checked && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#E08E45]" />
+                              )}
+                            </span>
+                            <span className="flex-1 min-w-0">
+                              <span className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-medium truncate">{opt.label}</span>
+                                <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
+                                  {count.toLocaleString()}
+                                </span>
+                              </span>
+                              <span className="block text-[10px] text-[#6B7280] leading-snug mt-0.5">
+                                {opt.description}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="px-3.5 py-2.5 border-t border-white/[0.08] bg-[#101319] space-y-2">
+                      <label className="flex items-start gap-2 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={useSonicTrueType}
+                          onChange={handleToggleUseSonicTrueType}
+                          className="mt-0.5 accent-[#E08E45] rounded"
+                        />
+                        <span className="text-[11px] leading-snug text-[#D1D5DB]">
+                          <span className="font-medium text-[#F3F4F6]">
+                            True Sonic Detection
+                          </span>{' '}
+                          <span className="text-[#9CA3AF]">
+                            (ignores bad Electronica labels; detects Ambient by onset density &amp; beat regularity)
+                          </span>
+                        </span>
+                      </label>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-[10px] font-mono tabular-nums text-[#6B7280]">
+                          {sonicFingerprintedCount > 0
+                            ? `${sonicFingerprintedCount} audio-verified`
+                            : 'Auto-learns as tracks play'}
+                        </span>
+                        {onResolveTrackAudioUrl && (
+                          <button
+                            type="button"
+                            onClick={() => void handleScanAudioSpectra()}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                              scanningSonic.active
+                                ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                                : 'bg-[#181B22] border-white/12 text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50'
+                            }`}
+                          >
+                            {scanningSonic.active ? (
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                                <span>
+                                  Scanning {scanningSonic.done}/{scanningSonic.total}…
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <AudioWaveform className="w-3 h-3 text-[#E08E45]" />
+                                <span>Scan Audio Spectra</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {filteredTracks.length > 0 &&
             !showArtistGrid &&
             !showAlbumGrid &&
@@ -2062,7 +2770,8 @@ export function LibraryView({
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>
-                  {subtab === 'songs' && !activePlaylist && !selectedArtist && songsSort === 'shuffle'
+                  {libraryRandomizeOn ||
+                  (subtab === 'songs' && !activePlaylist && !selectedArtist && songsSort === 'shuffle')
                     ? 'Play Shuffled'
                     : 'Play All'}
                 </span>
@@ -2110,15 +2819,40 @@ export function LibraryView({
             </button>
           )}
 
-          {activePlaylist && !activePlaylist.builtIn && !selectedArtist && (
-            <button
-              type="button"
-              onClick={() => onDeletePlaylist(activePlaylist.id)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-red-400 hover:bg-red-500/10 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete</span>
-            </button>
+          {activePlaylist && activePlaylist.id !== '__history__' && !selectedArtist && (
+            confirmDeletePlaylistId === activePlaylist.id ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-950/70 border border-red-500/40 text-xs whitespace-nowrap shrink-0">
+                <span className="text-red-200">Delete playlist?</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const idToDelete = activePlaylist.id;
+                    setConfirmDeletePlaylistId(null);
+                    onDeletePlaylist(idToDelete);
+                  }}
+                  className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold transition-colors"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeletePlaylistId(null)}
+                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#D1D5DB] transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeletePlaylistId(activePlaylist.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-red-500/30 text-red-400 hover:bg-red-500/15 hover:text-red-300 transition-colors whitespace-nowrap shrink-0"
+                title="Delete this playlist"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Playlist</span>
+              </button>
+            )
           )}
         </div>
       </div>
@@ -3156,6 +3890,16 @@ export function LibraryView({
                   return (
                     <div
                       key={pl.id}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedPlaylistTabId(pl.id);
+                        setPlaylistTabMenu({
+                          playlist: pl,
+                          x: Math.min(e.clientX, window.innerWidth - 210),
+                          y: Math.min(e.clientY, window.innerHeight - 190),
+                        });
+                      }}
                       onDragOver={(e) => {
                         if (!isTrackDragEvent(e.dataTransfer)) return;
                         e.preventDefault();
@@ -3165,7 +3909,7 @@ export function LibraryView({
                         if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
                       }}
                       onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
+                      className={`group inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
                         isDragTarget
                           ? 'bg-[#E08E45]/20 border-[#E08E45] text-[#F3F4F6]'
                           : isTabActive
@@ -3191,13 +3935,16 @@ export function LibraryView({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setSelectedPlaylistTabId(pl.id)}
+                          onClick={() => {
+                            setSelectedPlaylistTabId(pl.id);
+                            setConfirmDeletePlaylistId(null);
+                          }}
                           onDoubleClick={() => {
                             setRenamingTabId(pl.id);
                             setRenameTabDraft(pl.name);
                           }}
                           className="inline-flex items-center gap-1.5 min-w-0"
-                          title="Click to view · Double-click to rename · Drop tracks to add"
+                          title="Click to view · Double-click to rename · Right-click for options"
                         >
                           <ListMusic className="w-3 h-3 text-[#E08E45]/80 shrink-0" />
                           <span className="truncate max-w-[140px]">{pl.name}</span>
@@ -3221,26 +3968,39 @@ export function LibraryView({
                         </button>
                       )}
 
-                      {!pl.builtIn && isTabActive && !isRenaming && (
+                      {!isRenaming && (
                         <>
+                          {isTabActive && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRenamingTabId(pl.id);
+                                setRenameTabDraft(pl.name);
+                              }}
+                              className="p-0.5 rounded text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/10 transition-colors"
+                              title="Rename playlist"
+                              aria-label={`Rename ${pl.name}`}
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => {
-                              setRenamingTabId(pl.id);
-                              setRenameTabDraft(pl.name);
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedPlaylistTabId(pl.id);
+                              setConfirmDeletePlaylistId(pl.id);
                             }}
-                            className="p-0.5 text-[#6B7280] hover:text-[#F3F4F6]"
-                            title="Rename playlist tab"
+                            className={`p-0.5 rounded transition-colors ${
+                              isTabActive
+                                ? 'text-[#9CA3AF] hover:text-red-400 hover:bg-red-500/15'
+                                : 'text-[#6B7280] opacity-70 group-hover:opacity-100 hover:text-red-400 hover:bg-red-500/15'
+                            }`}
+                            title={`Delete "${pl.name}"`}
+                            aria-label={`Delete playlist ${pl.name}`}
                           >
-                            <Pencil className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeletePlaylist(pl.id)}
-                            className="p-0.5 text-[#6B7280] hover:text-red-400"
-                            title="Delete playlist tab"
-                          >
-                            <X className="w-3 h-3" />
+                            <Trash2 className="w-3 h-3" />
                           </button>
                         </>
                       )}
@@ -3426,6 +4186,41 @@ export function LibraryView({
                           </button>
                         </>
                       )}
+                      {confirmDeletePlaylistId === activeTabPlaylist.id ? (
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-950/70 border border-red-500/40 text-xs">
+                          <span className="text-red-200 whitespace-nowrap">
+                            Delete &ldquo;{activeTabPlaylist.name}&rdquo;?
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const idToDelete = activeTabPlaylist.id;
+                              setConfirmDeletePlaylistId(null);
+                              onDeletePlaylist(idToDelete);
+                            }}
+                            className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold transition-colors"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeletePlaylistId(null)}
+                            className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#D1D5DB] transition-colors"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeletePlaylistId(activeTabPlaylist.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-red-500/30 text-red-400 hover:bg-red-500/15 hover:text-red-300 transition-colors whitespace-nowrap"
+                          title={`Delete playlist "${activeTabPlaylist.name}"`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete Playlist</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -3528,8 +4323,39 @@ export function LibraryView({
                                     </span>
                                   )}
                                 </div>
-                                <div className="text-[11px] text-[#9CA3AF] truncate">
-                                  {track.artist} · {origin.primary} · {track.sourceName}
+                                <div className="text-[11px] text-[#9CA3AF] truncate flex items-center gap-1 min-w-0">
+                                  <button
+                                    type="button"
+                                    draggable={false}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onVisitArtist(track.artist, null);
+                                    }}
+                                    className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                    title={`Go to artist: ${track.artist}`}
+                                  >
+                                    {track.artist}
+                                  </button>
+                                  <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
+                                  <button
+                                    type="button"
+                                    draggable={false}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onVisitArtist(
+                                        track.artist,
+                                        (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                                      );
+                                    }}
+                                    className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                    title={`Open album: ${track.album || origin.primary}`}
+                                  >
+                                    {origin.primary}
+                                  </button>
+                                  <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
+                                  <span className="text-[#6B7280] truncate">{track.sourceName}</span>
                                 </div>
                               </div>
                             </div>
@@ -3627,8 +4453,39 @@ export function LibraryView({
                             <div className="text-xs font-medium text-[#9CA3AF] truncate">
                               {track.title}
                             </div>
-                            <div className="text-[11px] text-[#6B7280] truncate">
-                              {track.artist} · {origin.primary} · {track.sourceName}
+                            <div className="text-[11px] text-[#6B7280] truncate flex items-center gap-1 min-w-0">
+                              <button
+                                type="button"
+                                draggable={false}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onVisitArtist(track.artist, null);
+                                }}
+                                className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                title={`Go to artist: ${track.artist}`}
+                              >
+                                {track.artist}
+                              </button>
+                              <span className="shrink-0" aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                draggable={false}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onVisitArtist(
+                                    track.artist,
+                                    (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                                  );
+                                }}
+                                className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                title={`Open album: ${track.album || origin.primary}`}
+                              >
+                                {origin.primary}
+                              </button>
+                              <span className="shrink-0" aria-hidden="true">·</span>
+                              <span className="truncate">{track.sourceName}</span>
                             </div>
                           </div>
                         </div>
@@ -3859,7 +4716,9 @@ export function LibraryView({
                             <button
                               type="button"
                               onClick={() => onPlayTrack(matchedTrack)}
+                              onContextMenu={(e) => handleTrackRowContextMenu(e, matchedTrack)}
                               className="inline-flex items-center gap-1 text-[#E08E45] hover:text-[#EB9F59] font-medium"
+                              title="Click to play · Right-click for track options & Add to Playlist"
                             >
                               <Play className="w-3 h-3 fill-current" />
                               <span>Play</span>
@@ -4250,13 +5109,41 @@ export function LibraryView({
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] font-mono text-[#6B7280] truncate">
-                            <span className="sm:hidden font-sans text-[#9CA3AF] mr-1">
-                              {track.artist} ·
+                          <div className="text-[11px] font-mono text-[#6B7280] truncate flex items-center gap-1 flex-wrap">
+                            <button
+                              type="button"
+                              draggable={false}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onVisitArtist(track.artist, null);
+                              }}
+                              className="sm:hidden font-sans text-[#9CA3AF] hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-[140px]"
+                              title={`Go to artist: ${track.artist}`}
+                            >
+                              {track.artist}
+                            </button>
+                            <span className="sm:hidden">·</span>
+                            <span>
+                              {image ? `IMAGE · ${track.format || 'IMG'}` : video ? `VIDEO · ${track.format || 'VID'}` : track.format || 'AUDIO'}
+                              {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
                             </span>
-                            {image ? `IMAGE · ${track.format || 'IMG'}` : video ? `VIDEO · ${track.format || 'VID'}` : track.format || 'AUDIO'}
-                            {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
-                            <span className="hidden sm:inline md:hidden"> · {origin.primary}</span>
+                            <button
+                              type="button"
+                              draggable={false}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onVisitArtist(
+                                  track.artist,
+                                  (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                                );
+                              }}
+                              className="md:hidden font-sans text-[#9CA3AF] hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-[160px]"
+                              title={`Open album: ${track.album || origin.primary}`}
+                            >
+                              · {origin.primary}
+                            </button>
                             {track.isVariousArtists
                               ? ' · Various'
                               : track.isUntitledOrNumbered
@@ -4270,8 +5157,13 @@ export function LibraryView({
                     <td className="py-2.5 px-3 text-xs text-[#D1D5DB] max-w-[190px] truncate hidden sm:table-cell">
                       <button
                         type="button"
-                        onClick={() => onVisitArtist(track.artist, null)}
-                        className="hover:text-[#E08E45] hover:underline underline-offset-2 transition-colors truncate max-w-full text-left"
+                        draggable={false}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onVisitArtist(track.artist, null);
+                        }}
+                        className="hover:text-[#E08E45] hover:underline underline-offset-2 transition-colors truncate max-w-full text-left cursor-pointer"
                         title={`Visit ${track.artist} and view all albums`}
                       >
                         {track.artist}
@@ -4282,11 +5174,17 @@ export function LibraryView({
                       <div className="min-w-0">
                         <button
                           type="button"
-                          onClick={() =>
-                            onVisitArtist(track.artist, (track.album || 'Singles & Loose Tracks').trim())
-                          }
-                          className="text-[#D1D5DB] hover:text-[#E08E45] hover:underline underline-offset-2 transition-colors truncate max-w-full block text-left"
-                          title={`Open album "${track.album || 'Singles & Loose Tracks'}"`}
+                          draggable={false}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onVisitArtist(
+                              track.artist,
+                              (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                            );
+                          }}
+                          className="text-[#D1D5DB] hover:text-[#E08E45] hover:underline underline-offset-2 transition-colors truncate max-w-full block text-left cursor-pointer"
+                          title={`Open album "${track.album || origin.primary || 'Singles & Loose Tracks'}"`}
                         >
                           {origin.primary}
                         </button>
@@ -4432,17 +5330,22 @@ export function LibraryView({
         )}
       </div>
 
-      {/* Right-Click Multi-Selection Context Menu */}
-      {selectionContextMenu && selectedTracks.length > 0 && (
+      {/* Right-Click Track & Multi-Selection Context Menu */}
+      {selectionContextMenu && selectionContextMenu.tracks.length > 0 && (() => {
+        const menuTracks = selectionContextMenu.tracks;
+        const primaryTrack = menuTracks[0];
+        return (
         <div
           data-selection-context-menu="true"
           style={{ left: `${selectionContextMenu.x}px`, top: `${selectionContextMenu.y}px` }}
-          className="fixed z-50 w-64 rounded-xl bg-[#141822] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
+          className="fixed z-[95] w-68 rounded-xl bg-[#141822] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
           onContextMenu={(e) => e.preventDefault()}
         >
-          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between text-[11px]">
-            <span className="font-mono font-semibold text-[#E08E45]">
-              {selectedTracks.length} {selectedTracks.length === 1 ? 'track' : 'tracks'} selected
+          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-mono font-semibold text-[#E08E45] truncate">
+              {menuTracks.length === 1
+                ? primaryTrack.title
+                : `${menuTracks.length} tracks selected`}
             </span>
             <button
               type="button"
@@ -4450,28 +5353,110 @@ export function LibraryView({
                 setSelectionContextMenu(null);
                 setSelectedTrackIds([]);
               }}
-              className="text-[#6B7280] hover:text-white"
+              className="text-[#6B7280] hover:text-white shrink-0"
             >
-              Clear
+              Close
             </button>
           </div>
+
+          {primaryTrack && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  if (menuTracks.length === 1) {
+                    if (isImageTrack(primaryTrack)) onOpenImage(primaryTrack);
+                    else onPlayTrack(primaryTrack);
+                  } else {
+                    onPlayAll(menuTracks);
+                  }
+                  setSelectionContextMenu(null);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors font-medium text-[#F3F4F6]"
+              >
+                <Play className="w-3.5 h-3.5 text-[#E08E45] fill-current shrink-0" />
+                <span>{menuTracks.length === 1 ? 'Play Now' : `Play Selected (${menuTracks.length})`}</span>
+              </button>
+
+              {onQueueSearchTrackNext && !isImageTrack(primaryTrack) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    for (let i = menuTracks.length - 1; i >= 0; i--) {
+                      onQueueSearchTrackNext(menuTracks[i]);
+                    }
+                    setSelectionContextMenu(null);
+                  }}
+                  className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+                >
+                  <ListOrdered className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                  <span>Play Next (Add to Queue)</span>
+                </button>
+              )}
+
+              <div className="my-1 border-t border-white/[0.06]" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectionContextMenu(null);
+                  onVisitArtist(primaryTrack.artist, null);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+              >
+                <User className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span className="truncate">Go to Artist ({primaryTrack.artist})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const orig = getTrackOriginLabel(primaryTrack).primary;
+                  setSelectionContextMenu(null);
+                  onVisitArtist(primaryTrack.artist, (primaryTrack.album || orig || 'Singles & Loose Tracks').trim());
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+              >
+                <Disc3 className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span className="truncate">
+                  Go to Album ({primaryTrack.album || getTrackOriginLabel(primaryTrack).primary})
+                </span>
+              </button>
+              {onEnqueueMoreLikeThis && !isImageTrack(primaryTrack) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onEnqueueMoreLikeThis(menuTracks);
+                    setSelectionContextMenu(null);
+                  }}
+                  className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-[#E08E45]/15 hover:text-[#F5CFA0] transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2.5 min-w-0">
+                    <Sparkles className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                    <span className="truncate font-medium">More Like This · Enqueue</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-[#9CA3AF] shrink-0">up next</span>
+                </button>
+              )}
+              <div className="my-1 border-t border-white/[0.06]" />
+            </>
+          )}
 
           <button
             type="button"
             onClick={() => {
-              onLoopSelectionInfinitely?.(selectedTracks);
+              onLoopSelectionInfinitely?.(menuTracks);
               setSelectionContextMenu(null);
             }}
             className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-200 transition-colors"
           >
             <Repeat className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span>Loop selection infinitely (∞)</span>
+            <span>Loop infinitely (∞)</span>
           </button>
 
           <button
             type="button"
             onClick={() => {
-              onAddToLoopSelection?.(selectedTracks);
+              onAddToLoopSelection?.(menuTracks);
               setSelectionContextMenu(null);
             }}
             className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-200 transition-colors"
@@ -4484,22 +5469,21 @@ export function LibraryView({
             type="button"
             onClick={() => {
               if (onSendTracksToFaze) {
-                onSendTracksToFaze(selectedTracks);
-              } else if (selectedTracks[0]) {
-                const t = selectedTracks[0];
+                onSendTracksToFaze(menuTracks);
+              } else if (primaryTrack) {
                 onSendToFaze({
-                  itemType: isImageTrack(t) ? 'image' : isVideoTrack(t) ? 'video' : 'track',
-                  title: t.title,
-                  artist: t.artist,
-                  album: t.album,
-                  sourceName: t.sourceName,
-                  sourceUrl: t.sourceUrl || t.streamHint,
-                  artworkUrl: t.artworkUrl,
-                  youtubeVideoId: t.youtubeVideoId,
-                  youtubePlaylistId: t.youtubePlaylistId,
-                  matchKey: t.matchKey,
-                  requiresLiveStream: t.sourceId === 'local',
-                  localTrackId: t.sourceId === 'local' ? t.id : '',
+                  itemType: isImageTrack(primaryTrack) ? 'image' : isVideoTrack(primaryTrack) ? 'video' : 'track',
+                  title: primaryTrack.title,
+                  artist: primaryTrack.artist,
+                  album: primaryTrack.album,
+                  sourceName: primaryTrack.sourceName,
+                  sourceUrl: primaryTrack.sourceUrl || primaryTrack.streamHint,
+                  artworkUrl: primaryTrack.artworkUrl,
+                  youtubeVideoId: primaryTrack.youtubeVideoId,
+                  youtubePlaylistId: primaryTrack.youtubePlaylistId,
+                  matchKey: primaryTrack.matchKey,
+                  requiresLiveStream: primaryTrack.sourceId === 'local',
+                  localTrackId: primaryTrack.sourceId === 'local' ? primaryTrack.id : '',
                 });
               }
               setSelectionContextMenu(null);
@@ -4510,12 +5494,11 @@ export function LibraryView({
               <Send className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
               <span>Send to user…</span>
             </span>
-            <span className="text-[10px] font-mono text-[#9CA3AF]">default 5 max</span>
           </button>
 
           <div className="my-1 border-t border-white/[0.06]" />
 
-          {/* Add to existing playlist */}
+          {/* Add to existing playlist (open immediately for 1-click access) */}
           <div>
             <button
               type="button"
@@ -4525,7 +5508,7 @@ export function LibraryView({
               }}
               className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-white/[0.06] transition-colors"
             >
-              <span className="inline-flex items-center gap-2.5">
+              <span className="inline-flex items-center gap-2.5 font-medium text-[#F3F4F6]">
                 <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
                 <span>Add to playlist</span>
               </span>
@@ -4533,27 +5516,33 @@ export function LibraryView({
             </button>
             {showAddPlaylistSubmenu && (
               <div className="bg-[#0D1017] border-y border-white/[0.06] max-h-36 overflow-y-auto py-1">
-                {allPlaylists.map((pl) => (
-                  <button
-                    key={pl.id}
-                    type="button"
-                    onClick={() => {
-                      if (onAddTracksToPlaylist) {
-                        onAddTracksToPlaylist(pl.id, selectedTracks);
-                      } else {
-                        for (const t of selectedTracks) {
-                          onAddTrackToPlaylist(pl.id, t, { triggerAi: false });
+                {allPlaylists.length === 0 ? (
+                  <div className="px-4 py-1.5 text-[11px] text-[#6B7280]">
+                    No playlists yet — create one below
+                  </div>
+                ) : (
+                  allPlaylists.map((pl) => (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => {
+                        if (onAddTracksToPlaylist) {
+                          onAddTracksToPlaylist(pl.id, menuTracks);
+                        } else {
+                          for (const t of menuTracks) {
+                            onAddTrackToPlaylist(pl.id, t, { triggerAi: false });
+                          }
                         }
-                      }
-                      setSelectionContextMenu(null);
-                      setShowAddPlaylistSubmenu(false);
-                    }}
-                    className="w-full px-4 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-white/[0.07] text-[#D1D5DB] hover:text-white"
-                  >
-                    <span className="truncate">{pl.name}</span>
-                    <span className="font-mono text-[10px] text-[#6B7280]">{pl.tracks.length}</span>
-                  </button>
-                ))}
+                        setSelectionContextMenu(null);
+                        setShowAddPlaylistSubmenu(false);
+                      }}
+                      className="w-full px-4 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-white/[0.07] text-[#D1D5DB] hover:text-white"
+                    >
+                      <span className="truncate">{pl.name}</span>
+                      <span className="font-mono text-[10px] text-[#6B7280]">{pl.tracks.length}</span>
+                    </button>
+                  ))
+                )}
               </div>
             )}
           </div>
@@ -4569,17 +5558,17 @@ export function LibraryView({
               className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
             >
               <ListMusic className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
-              <span>Create playlist</span>
+              <span>Create new playlist…</span>
             </button>
           ) : (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 if (onCreatePlaylistFromTracks) {
-                  onCreatePlaylistFromTracks(selectionPlaylistName.trim(), selectedTracks);
+                  onCreatePlaylistFromTracks(selectionPlaylistName.trim(), menuTracks);
                 } else {
                   const created = onCreatePlaylistTab(selectionPlaylistName.trim());
-                  for (const t of selectedTracks) {
+                  for (const t of menuTracks) {
                     onAddTrackToPlaylist(created.id, t, { triggerAi: false });
                   }
                 }
@@ -4609,11 +5598,77 @@ export function LibraryView({
                   type="submit"
                   className="px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] text-[11px] font-semibold hover:bg-[#EB9F59]"
                 >
-                  Create ({selectedTracks.length})
+                  Create ({menuTracks.length})
                 </button>
               </div>
             </form>
           )}
+        </div>
+        );
+      })()}
+
+      {playlistTabMenu && (
+        <div
+          data-playlist-tab-menu="true"
+          style={{ left: playlistTabMenu.x, top: playlistTabMenu.y }}
+          className="fixed z-50 w-52 rounded-xl bg-[#131722] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
+        >
+          <div className="px-3 py-1.5 border-b border-white/[0.07] text-[11px] font-medium text-[#9CA3AF] truncate">
+            {playlistTabMenu.playlist.name}
+          </div>
+          {playlistTabMenu.playlist.tracks.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onUsePlaylistAsQueue(playlistTabMenu.playlist);
+                  onPlayAll(playlistTabMenu.playlist.tracks);
+                  setPlaylistTabMenu(null);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.06] transition-colors"
+              >
+                <Play className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span>Play Mix</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUsePlaylistAsQueue(playlistTabMenu.playlist);
+                  setPlaylistTabMenu(null);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.06] transition-colors"
+              >
+                <ListMusic className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+                <span>Use as Queue</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setRenamingTabId(playlistTabMenu.playlist.id);
+              setRenameTabDraft(playlistTabMenu.playlist.name);
+              setPlaylistTabMenu(null);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-white/[0.06] transition-colors"
+          >
+            <Pencil className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+            <span>Rename Playlist</span>
+          </button>
+          <div className="my-1 border-t border-white/[0.07]" />
+          <button
+            type="button"
+            onClick={() => {
+              const idToDelete = playlistTabMenu.playlist.id;
+              setPlaylistTabMenu(null);
+              setConfirmDeletePlaylistId(null);
+              onDeletePlaylist(idToDelete);
+            }}
+            className="w-full px-3 py-2 text-left flex items-center gap-2 text-red-400 hover:bg-red-500/15 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Delete Playlist</span>
+          </button>
         </div>
       )}
       </div>

@@ -20,6 +20,7 @@ import {
   SAMPLE_M3U_CONTENT,
 } from '../importer/playlistParser';
 import { MusicSourceProvider, Track } from '../sources/types';
+import { SoundCloudBandcampLinker } from './SoundCloudBandcampLinker';
 
 interface SourcesAndImporterViewProps {
   providers: MusicSourceProvider[];
@@ -30,6 +31,7 @@ interface SourcesAndImporterViewProps {
   onAddYouTubeLinks?: (rawInput: string, mode: 'play-now' | 'queue-next' | 'library-only') => Promise<boolean>;
   onSaveImportedPlaylist: (name: string, tracks: Track[]) => void;
   onOpenRepoTab?: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 const INSTANT_SOURCE_IDS = new Set([
@@ -53,6 +55,7 @@ export function SourcesAndImporterView({
   onAddYouTubeLinks,
   onSaveImportedPlaylist,
   onOpenRepoTab,
+  onNotify,
 }: SourcesAndImporterViewProps) {
   const [expandedConfigId, setExpandedConfigId] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, Record<string, string>>>({});
@@ -338,6 +341,13 @@ export function SourcesAndImporterView({
             {connectError}
           </div>
         )}
+
+        {/* SoundCloud OAuth 2.0 & Bandcamp (Playlists incl. Private + Purchases Only) */}
+        <SoundCloudBandcampLinker
+          onImportPlaylist={onSaveImportedPlaylist}
+          onAddLocalFiles={onAddFiles}
+          onNotify={onNotify}
+        />
 
         {/* Tier 1: Works Right Now — No Account or API Key */}
         <section className="space-y-4">

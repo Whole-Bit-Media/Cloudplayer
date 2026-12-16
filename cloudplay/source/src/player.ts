@@ -1,6 +1,7 @@
 import { IAudioEngine } from './audio/types';
 import { YouTubeDeckController } from './audio/youtubeDeck';
 import { PlayMode, PlayQueue, QueueSnapshot, RepeatMode } from './queue/queue';
+import { isQueueMusicTrack, isTrackImage, isTrackVideo } from './sources/genres';
 import { deduplicateTracks, findAlternateCopies, getTrackDedupeKey } from './sources/match';
 import { searchTracksSmart } from './sources/search';
 import { MusicSourceProvider, Track } from './sources/types';
@@ -239,6 +240,16 @@ export class CloudPlayer {
       if (saved.enabledSourceIds.length > 0) {
         this.enabledSourceIds = new Set(saved.enabledSourceIds);
       }
+      const isSavedMusicQueue =
+        (!saved.current || !this.isAnyVideoTrack(saved.current)) &&
+        (!saved.selectionLoopTracks || saved.selectionLoopTracks.length === 0);
+      const sanitizedUpNext = isSavedMusicQueue
+        ? saved.upNext.filter((t) => isQueueMusicTrack(t))
+        : saved.upNext.filter((t) => !isTrackImage(t));
+      const sanitizedManualQueue = isSavedMusicQueue
+        ? saved.manualQueue.filter((t) => isQueueMusicTrack(t))
+        : saved.manualQueue.filter((t) => !isTrackImage(t));
+
       this.queue.restoreState({
         mode: saved.mode,
         repeatMode: saved.repeatMode,
@@ -246,9 +257,9 @@ export class CloudPlayer {
         loopsCompleted: saved.loopsCompleted,
         passTracksRemaining: saved.passTracksRemaining,
         current: saved.current,
-        upNext: saved.upNext,
+        upNext: sanitizedUpNext,
         past: saved.past,
-        manualQueue: saved.manualQueue,
+        manualQueue: sanitizedManualQueue,
         selectionLoopTracks: saved.selectionLoopTracks,
       });
       this.activeQueuePlaylistId = saved.activeQueuePlaylistId;
@@ -297,6 +308,19 @@ export class CloudPlayer {
     this.activeQueuePlaylistId = null;
     this.syncDeckLoopState();
     this.notify();
+  }
+
+  removeTracksFromQueue(trackIds: string[], options?: { includeCurrent?: boolean }): number {
+    const res = this.queue.removeTracksByIds(trackIds, options);
+    if (res.removedCurrent) {
+      this.stopPlayback();
+    }
+    if (res.removedCount > 0) {
+      this.syncDeckLoopState();
+      this.persistQueueState(true);
+      this.notify();
+    }
+    return res.removedCount;
   }
 
   persistQueueState(force = false): void {
@@ -350,7 +374,11 @@ export class CloudPlayer {
   }
 
   getActivePool(): Track[] {
-    const playable = this.allTracks.filter((t) => t.mediaKind !== 'image');
+    const cur = this.queue.getSnapshot().current;
+    const isVideoSession = Boolean(cur && this.isAnyVideoTrack(cur) && this.isPrimaryVideoActive());
+    const playable = isVideoSession
+      ? this.allTracks.filter((t) => isTrackVideo(t))
+      : this.allTracks.filter((t) => isQueueMusicTrack(t));
     if (this.queue.getMode() === 'sources') {
       return playable.filter((t) => this.enabledSourceIds.has(t.sourceId));
     }
@@ -387,6 +415,7 @@ export class CloudPlayer {
           album: entry.album || 'Listening History',
           artworkUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
           format: 'YT VIDEO',
+          mediaKind: 'video',
           youtubeVideoId: vid,
           streamHint: vid,
         });
@@ -400,6 +429,7 @@ export class CloudPlayer {
           artist: entry.artist,
           album: entry.album || 'YouTube Playlist Link',
           format: 'YT PLAYLIST',
+          mediaKind: 'video',
           youtubePlaylistId: pl,
           streamHint: pl,
         });
@@ -420,7 +450,7 @@ export class CloudPlayer {
 
   getCheckedCatalog(): Track[] {
     return this.allTracks.filter(
-      (t) => t.mediaKind !== 'image' && this.enabledSourceIds.has(t.sourceId)
+      (t) => isQueueMusicTrack(t) && this.enabledSourceIds.has(t.sourceId)
     );
   }
 
@@ -435,13 +465,13 @@ export class CloudPlayer {
   }
 
   setPlaylistAsQueue(tracks: Track[]): void {
-    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    const playable = tracks.filter((t) => !isTrackImage(t));
     this.queue.syncPlaylistQueue(playable);
     this.notify();
   }
 
   insertSimilarTracksRandomly(tracks: Track[]): Track[] {
-    const playable = tracks.filter((t) => t.mediaKind !== 'image');
+    const playable = tracks.filter((t) => isQueueMusicTrack(t));
     const inserted = this.queue.insertRandomly(playable, this.getActivePool());
     if (inserted.length > 0) {
       this.notify();
@@ -502,11 +532,70 @@ export class CloudPlayer {
   }
 
   applyOrderedQueue(tracks: Track[]): void {
-    const playable = deduplicateTracks(tracks.filter((t) => t.mediaKind !== 'image'));
+    const nonImages = tracks.filter((t) => !isTrackImage(t));
+    const audioOnly = nonImages.filter((t) => isQueueMusicTrack(t));
+    // If music is currently playing (or loaded) and user sorts/randomizes the Videos tab,
+    // only update the companion video list — NEVER disturb the active music queue!
+    if (audioOnly.length === 0 && nonImages.length > 0 && nonImages.every((t) => this.isAnyVideoTrack(t))) {
+      const cur = this.queue.getSnapshot().current;
+      const musicActiveOrLoaded =
+        this.isMusicCurrentlyPlaying() ||
+        Boolean(cur && !this.isAnyVideoTrack(cur) && !this.isPrimaryVideoActive());
+      if (musicActiveOrLoaded) {
+        this.bgVideoList = deduplicateTracks(nonImages);
+        return;
+      }
+    }
+    // Unless the user explicitly ordered a video-only list, keep videos out of the music queue
+    const playable = deduplicateTracks(audioOnly.length > 0 ? audioOnly : nonImages);
     if (playable.length === 0) return;
     this.queue.syncPlaylistQueue(playable);
     this.syncDeckLoopState();
     this.notify();
+  }
+
+  applyLibraryOrder(tracks: Track[], randomized: boolean): void {
+    const nonImages = tracks.filter((t) => !isTrackImage(t));
+    const audioOnly = nonImages.filter((t) => isQueueMusicTrack(t));
+    if (audioOnly.length === 0 && nonImages.length > 0 && nonImages.every((t) => this.isAnyVideoTrack(t))) {
+      const cur = this.queue.getSnapshot().current;
+      const musicActiveOrLoaded =
+        this.isMusicCurrentlyPlaying() ||
+        Boolean(cur && !this.isAnyVideoTrack(cur) && !this.isPrimaryVideoActive());
+      if (musicActiveOrLoaded) {
+        this.bgVideoList = deduplicateTracks(nonImages);
+        return;
+      }
+    }
+    const playable = deduplicateTracks(audioOnly.length > 0 ? audioOnly : nonImages);
+    if (playable.length === 0) return;
+    this.queue.syncLibraryOrder(playable, randomized);
+    this.syncDeckLoopState();
+    this.notify();
+  }
+
+  async resolveTrackAudioUrl(
+    track: Track
+  ): Promise<{ url: string; revokeOnCleanup?: boolean } | null> {
+    if (
+      !track ||
+      track.isLiveStream ||
+      track.mediaKind === 'image' ||
+      track.mediaKind === 'video' ||
+      track.youtubeVideoId ||
+      track.youtubePlaylistId
+    ) {
+      return null;
+    }
+    const provider = this.providers.get(track.sourceId);
+    if (!provider || provider.authState() !== 'connected') return null;
+    try {
+      const res = await provider.getStreamUrl(track);
+      if (!res?.url) return null;
+      return { url: res.url, revokeOnCleanup: res.revokeOnCleanup };
+    } catch {
+      return null;
+    }
   }
 
   private shouldTriggerAutoCrossfade(): boolean {
@@ -789,7 +878,7 @@ export class CloudPlayer {
 
   private isMusicCurrentlyPlaying(): boolean {
     const audioSnap = this.audio.getSnapshot();
-    return audioSnap.playing && !audioSnap.hasVideo && !this.isYouTubePrimary();
+    return (audioSnap.playing || audioSnap.loading) && !audioSnap.hasVideo && !this.isYouTubePrimary();
   }
 
   private syncMusicDucking(): void {
@@ -1176,14 +1265,19 @@ export class CloudPlayer {
     list: Track[],
     options?: { forceMode?: PlayMode }
   ): Promise<void> {
-    const playable = list.filter((t) => t.mediaKind !== 'image');
-    if (this.isMusicCurrentlyPlaying() && this.isAnyVideoTrack(track)) {
-      await this.playVideoAlongsideMusic(track, playable);
+    const isTargetVideo = this.isAnyVideoTrack(track);
+    if (this.isMusicCurrentlyPlaying() && isTargetVideo) {
+      const videoList = list.filter((t) => this.isAnyVideoTrack(t));
+      await this.playVideoAlongsideMusic(track, videoList);
       return;
     }
-    const idx = playable.findIndex((t) => t.id === track.id);
-    if (playable.length > 0 && idx >= 0) {
-      await this.playTrackList(playable, idx, options);
+    // Keep music sessions strictly audio-only and video sessions strictly videos
+    const scoped = isTargetVideo
+      ? list.filter((t) => this.isAnyVideoTrack(t))
+      : list.filter((t) => isQueueMusicTrack(t));
+    const idx = scoped.findIndex((t) => t.id === track.id);
+    if (scoped.length > 0 && idx >= 0) {
+      await this.playTrackList(scoped, idx, options);
       return;
     }
     await this.playTrack(track);
@@ -1194,11 +1288,16 @@ export class CloudPlayer {
     startIndex = 0,
     options?: { forceMode?: PlayMode }
   ): Promise<void> {
-    const rawPlayable = tracks.filter((t) => t.mediaKind !== 'image');
+    const rawPlayable = tracks.filter((t) => !isTrackImage(t));
     if (rawPlayable.length === 0) return;
     const requested = rawPlayable[Math.max(0, Math.min(startIndex, rawPlayable.length - 1))];
+    const targetIsVideo = this.isAnyVideoTrack(requested);
+    // Never leak videos into a music playback queue (or vice versa)
+    const scopedRaw = targetIsVideo
+      ? rawPlayable.filter((t) => this.isAnyVideoTrack(t))
+      : rawPlayable.filter((t) => isQueueMusicTrack(t));
     const requestedKey = getTrackDedupeKey(requested);
-    const playable = deduplicateTracks(rawPlayable);
+    const playable = deduplicateTracks(scopedRaw.length > 0 ? scopedRaw : [requested]);
     const target =
       playable.find((t) => t.id === requested.id) ??
       playable.find((t) => getTrackDedupeKey(t) === requestedKey) ??
@@ -1226,16 +1325,36 @@ export class CloudPlayer {
    * - If a video is currently playing and the user switches to an audio/music view, keeps the
    *   video playing undisturbed so it continues to the next video per the loop setting.
    * - NEVER alters the user's shuffle (`playMode`), `repeatMode`, or `loopCount` settings.
+   * - Strictly keeps videos out of non-video views so videos never leak into the music queue.
    */
   async applyViewContext(
     tracks: Track[],
     options: { viewKind: 'audio' | 'video' | 'mixed'; isDrilledIn?: boolean }
   ): Promise<void> {
     if (options.isDrilledIn) return;
-    if (this.isVideoCurrentlyPlaying() && options.viewKind === 'audio') {
+    if (this.isVideoCurrentlyPlaying() && options.viewKind !== 'video') {
       return;
     }
-    const playable = deduplicateTracks(tracks.filter((t) => t.mediaKind !== 'image'));
+    if (options.viewKind === 'video') {
+      // Cache the Videos tab order for companion video playback, but NEVER disturb playing music
+      // or an active music queue simply by navigating to the Videos tab!
+      const videoPool = deduplicateTracks(tracks.filter((t) => this.isAnyVideoTrack(t)));
+      if (videoPool.length > 0) {
+        this.bgVideoList = videoPool;
+      }
+      const cur = this.queue.getSnapshot().current;
+      const musicActiveOrLoaded =
+        this.isMusicCurrentlyPlaying() ||
+        Boolean(cur && !this.isAnyVideoTrack(cur) && !this.isPrimaryVideoActive());
+      if (musicActiveOrLoaded) {
+        return;
+      }
+    }
+    const playable = deduplicateTracks(
+      options.viewKind === 'video'
+        ? tracks.filter((t) => this.isAnyVideoTrack(t))
+        : tracks.filter((t) => isQueueMusicTrack(t))
+    );
     if (playable.length === 0) return;
 
     const audioSnap = this.audio.getSnapshot();

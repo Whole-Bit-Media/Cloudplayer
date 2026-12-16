@@ -49,6 +49,27 @@ export async function openExternalUrl(url: string): Promise<boolean> {
  * - layer = 'bottom' pins behind other windows as a transparent desktop fixture
  * - clickThrough lets mouse events pass through when desired
  */
+export async function setNativeIgnoreCursorEvents(ignore: boolean): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return false;
+  try {
+    await internals.invoke('set_cursor_pass_through', { ignore });
+    return true;
+  } catch {
+    // Fall back to built-in Tauri v2 window plugin command
+  }
+  try {
+    await internals.invoke('plugin:window|set_ignore_cursor_events', {
+      label: 'main',
+      value: ignore,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function applyNativeChameleonWindow(options: {
   enabled: boolean;
   layer: ChameleonLayer;
@@ -68,6 +89,15 @@ export async function applyNativeChameleonWindow(options: {
     });
     return { nativeApplied: true };
   } catch (err) {
+    // Fallback to direct plugin:window commands on older desktop builds
+    try {
+      await internals.invoke('plugin:window|set_ignore_cursor_events', {
+        label: 'main',
+        value: options.enabled && options.clickThrough,
+      });
+    } catch {
+      // ignore
+    }
     return {
       nativeApplied: false,
       error: err instanceof Error ? err.message : String(err),
@@ -226,20 +256,132 @@ export async function launchOrFocusNativeApp(target: {
 
 export type WindowSnapEdge = 'none' | 'left' | 'right' | 'top' | 'bottom';
 
-/**
- * Snaps the native Tauri window to a screen edge (or restores it) when running
- * inside the desktop build. Returns true if a native snap command succeeded.
- */
-export async function snapNativeWindowEdge(edge: WindowSnapEdge): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
-  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
-  if (!internals || typeof internals.invoke !== 'function') return false;
-  try {
-    await internals.invoke('snap_window_edge', { edge });
-    return true;
-  } catch {
-    return false;
-  }
+export interface WindowSnapResult {
+  snapped: boolean;
+  mode: 'tauri' | 'browser-move' | 'viewport';
+  edge: WindowSnapEdge;
 }
+
+let lastPreSnapNativePos: { x: number; y: number } | null = null;
+
+interface TauriMonitorInfo {
+  position?: { x: number; y: number };
+  size?: { width: number; height: number };
+  workArea?: { position?: { x: number; y: number }; size?: { width: number; height: number } };
+}
+
+/**
+ * Moves the native Tauri desktop window (or movable browser window) flush against
+ * the chosen edge of the monitor the window currently occupies, preserving the
+ * window's current size so compact/frameless modes are effortless to maneuver.
+ */
+export async function snapNativeWindowEdge(edge: WindowSnapEdge): Promise<WindowSnapResult> {
+  if (typeof window === 'undefined') {
+    return { snapped: false, mode: 'viewport', edge };
+  }
+
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === 'function') {
+    // 1. Prefer custom Rust command when present in the desktop binary
+    try {
+      await internals.invoke('snap_window_edge', { edge });
+      return { snapped: true, mode: 'tauri', edge };
+    } catch {
+      // Fall through to built-in Tauri v2 plugin:window commands
+    }
+
+    // 2. Built-in Tauri v2 window positioning fallback (works on all Tauri desktop builds)
+    try {
+      const monitor = (await internals.invoke('plugin:window|current_monitor', {
+        label: 'main',
+      })) as TauriMonitorInfo | null;
+      const pos = (await internals.invoke('plugin:window|outer_position', {
+        label: 'main',
+      })) as { x: number; y: number } | null;
+      const size = (await internals.invoke('plugin:window|outer_size', {
+        label: 'main',
+      })) as { width: number; height: number } | null;
+
+      if (monitor && pos && size) {
+        const areaPos = monitor.workArea?.position ?? monitor.position ?? { x: 0, y: 0 };
+        const areaSize = monitor.workArea?.size ?? monitor.size ?? { width: 1920, height: 1080 };
+        const minX = Math.round(areaPos.x);
+        const minY = Math.round(areaPos.y);
+        const maxX = Math.max(minX, Math.round(areaPos.x + areaSize.width - size.width));
+        const maxY = Math.max(minY, Math.round(areaPos.y + areaSize.height - size.height));
+
+        let targetX = Math.max(minX, Math.min(maxX, Math.round(pos.x)));
+        let targetY = Math.max(minY, Math.min(maxY, Math.round(pos.y)));
+
+        if (edge === 'none') {
+          if (lastPreSnapNativePos) {
+            targetX = Math.max(minX, Math.min(maxX, Math.round(lastPreSnapNativePos.x)));
+            targetY = Math.max(minY, Math.min(maxY, Math.round(lastPreSnapNativePos.y)));
+            lastPreSnapNativePos = null;
+          } else {
+            targetX = Math.round(areaPos.x + Math.max(0, (areaSize.width - size.width) / 2));
+            targetY = Math.round(areaPos.y + Math.max(0, (areaSize.height - size.height) / 2));
+          }
+        } else {
+          if (!lastPreSnapNativePos) {
+            lastPreSnapNativePos = { x: pos.x, y: pos.y };
+          }
+          if (edge === 'left') targetX = minX;
+          else if (edge === 'right') targetX = maxX;
+          else if (edge === 'top') targetY = minY;
+          else if (edge === 'bottom') targetY = maxY;
+        }
+
+        await internals.invoke('plugin:window|set_position', {
+          label: 'main',
+          value: { Physical: { x: targetX, y: targetY } },
+        });
+        return { snapped: true, mode: 'tauri', edge };
+      }
+    } catch {
+      // Fall through to browser fallback
+    }
+  }
+
+  // 3. Movable browser popup / desktop PWA window fallback using monitor work area
+  try {
+    const scr = window.screen as Screen & { availLeft?: number; availTop?: number };
+    const availLeft = typeof scr.availLeft === 'number' ? scr.availLeft : 0;
+    const availTop = typeof scr.availTop === 'number' ? scr.availTop : 0;
+    const availW = scr.availWidth || window.innerWidth;
+    const availH = scr.availHeight || window.innerHeight;
+    const outW = window.outerWidth || window.innerWidth;
+    const outH = window.outerHeight || window.innerHeight;
+    const isWindowSmallerThanMonitor = outW < availW - 24 || outH < availH - 24;
+
+    if (isWindowSmallerThanMonitor && typeof window.moveTo === 'function') {
+      const prevX = window.screenX;
+      const prevY = window.screenY;
+      const maxX = Math.max(availLeft, availLeft + availW - outW);
+      const maxY = Math.max(availTop, availTop + availH - outH);
+      let targetX = Math.max(availLeft, Math.min(maxX, prevX));
+      let targetY = Math.max(availTop, Math.min(maxY, prevY));
+
+      if (edge === 'left') targetX = availLeft;
+      else if (edge === 'right') targetX = maxX;
+      else if (edge === 'top') targetY = availTop;
+      else if (edge === 'bottom') targetY = maxY;
+      else {
+        targetX = Math.round(availLeft + Math.max(0, (availW - outW) / 2));
+        targetY = Math.round(availTop + Math.max(0, (availH - outH) / 2));
+      }
+
+      window.moveTo(targetX, targetY);
+      if (window.screenX !== prevX || window.screenY !== prevY) {
+        return { snapped: true, mode: 'browser-move', edge };
+      }
+    }
+  } catch {
+    // Ignore browser window.moveTo restrictions on standard tabs
+  }
+
+  return { snapped: false, mode: 'viewport', edge };
+}
+
 
 

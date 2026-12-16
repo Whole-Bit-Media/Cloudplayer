@@ -78,6 +78,7 @@ interface ChameleonMinimalOverlayProps {
   onSetLoopCount: (count: number) => void;
   onPlayTrack: (track: Track, list?: Track[]) => void;
   onGoToAlbum?: (track: Track) => void;
+  onTrackContextMenu?: (e: React.MouseEvent, track: Track) => void;
 
   // Playlists & Jams
   savedPlaylists: SavedPlaylist[];
@@ -192,6 +193,7 @@ export function ChameleonMinimalOverlay({
   onSetLoopCount,
   onPlayTrack,
   onGoToAlbum,
+  onTrackContextMenu,
   savedPlaylists,
   activeQueuePlaylistId,
   activeJam,
@@ -448,10 +450,81 @@ export function ChameleonMinimalOverlay({
     dragRef.current = null;
   }, []);
 
+  // Double-click any edge of a floating panel to send it flush to that closest edge of the monitor/viewport
+  const snapPanelToEdge = useCallback(
+    (
+      panel: 'left' | 'right' | 'stage',
+      edge: 'left' | 'right' | 'top' | 'bottom',
+      e: React.MouseEvent<HTMLDivElement>
+    ) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      const panelEl = e.currentTarget.parentElement;
+      const rect = panelEl?.getBoundingClientRect();
+      const w =
+        rect?.width ||
+        (panel === 'left'
+          ? Math.min(LEFT_W, vw - 24)
+          : panel === 'right'
+            ? Math.min(RIGHT_W, vw - 24)
+            : Math.min(920, vw - 24));
+      const h =
+        rect?.height || (panel === 'stage' ? Math.min(640, vh - 32) : Math.min(PANEL_H, vh - 36));
+      const pad = 8;
+
+      const applySnap = (prev: { x: number; y: number }) => {
+        const next = { ...prev };
+        if (edge === 'left') next.x = pad;
+        else if (edge === 'right') next.x = Math.max(pad, Math.round(vw - w - pad));
+        else if (edge === 'top') next.y = pad;
+        else if (edge === 'bottom') next.y = Math.max(pad, Math.round(vh - h - pad));
+        return clampPos(next.x, next.y, w, h);
+      };
+
+      if (panel === 'left') setLeftPos(applySnap);
+      else if (panel === 'right') setRightPos(applySnap);
+      else setStagePos(applySnap);
+    },
+    []
+  );
+
+  const renderPanelEdgeSnappers = (panel: 'left' | 'right' | 'stage') => (
+    <>
+      <div
+        data-panel-edge-snap="true"
+        onDoubleClick={(e) => snapPanelToEdge(panel, 'left', e)}
+        className="absolute inset-y-2 left-0 w-2 z-20 cursor-ew-resize hover:bg-[#E08E45]/70 transition-colors"
+        title="Double-click edge to snap window to Left screen edge"
+      />
+      <div
+        data-panel-edge-snap="true"
+        onDoubleClick={(e) => snapPanelToEdge(panel, 'right', e)}
+        className="absolute inset-y-2 right-0 w-2 z-20 cursor-ew-resize hover:bg-[#E08E45]/70 transition-colors"
+        title="Double-click edge to snap window to Right screen edge"
+      />
+      <div
+        data-panel-edge-snap="true"
+        onDoubleClick={(e) => snapPanelToEdge(panel, 'top', e)}
+        className="absolute inset-x-2 top-0 h-2 z-20 cursor-ns-resize hover:bg-[#E08E45]/70 transition-colors"
+        title="Double-click edge to snap window to Top screen edge"
+      />
+      <div
+        data-panel-edge-snap="true"
+        onDoubleClick={(e) => snapPanelToEdge(panel, 'bottom', e)}
+        className="absolute inset-x-2 bottom-0 h-2 z-20 cursor-ns-resize hover:bg-[#E08E45]/70 transition-colors"
+        title="Double-click edge to snap window to Bottom screen edge"
+      />
+    </>
+  );
+
   // Double-click anywhere on headers or empty backdrop returns to Full UI with NO Chameleon
   const handleDoubleClickToFullUi = useCallback(
     (e: React.MouseEvent) => {
       if (isInteractiveTarget(e.target)) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-panel-edge-snap="true"], [data-window-edge-rail="true"]')) return;
       e.stopPropagation();
       onExitToFullUi();
     },
@@ -556,9 +629,7 @@ export function ChameleonMinimalOverlay({
 
   return (
     <div
-      onDoubleClick={handleDoubleClickToFullUi}
-      className="fixed inset-0 z-30 overflow-hidden select-none"
-      title="Double-click open space or any panel header to return to Full UI (Chameleon off)"
+      className="fixed inset-0 z-30 overflow-hidden select-none pointer-events-none"
     >
       {/* DUAL OPPOSITE-SIDE MOVABLE PANELS: LIBRARY & JAMS */}
       {!isSingleStageMode && (
@@ -573,8 +644,9 @@ export function ChameleonMinimalOverlay({
               width: `min(${LEFT_W}px, calc(100vw - 24px))`,
               maxHeight: 'calc(100dvh - 36px)',
             }}
-            className="fixed rounded-2xl border border-[#E08E45]/45 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
+            className="fixed pointer-events-auto rounded-2xl border border-[#E08E45]/45 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
           >
+            {renderPanelEdgeSnappers('left')}
             {/* Draggable Header Bar (Double-click -> Full UI without Chameleon) */}
             <div
               onPointerDown={(e) => startPanelDrag('left', e)}
@@ -720,12 +792,16 @@ export function ChameleonMinimalOverlay({
                           type="button"
                           onClick={() => onPlayTrack(track, activeJamPlaylist.tracks)}
                           onContextMenu={(e) => {
+                            if (onTrackContextMenu) {
+                              onTrackContextMenu(e, track);
+                              return;
+                            }
                             if (!onGoToAlbum) return;
                             e.preventDefault();
                             e.stopPropagation();
                             onGoToAlbum(track);
                           }}
-                          title="Click to play · Right-click to go to album"
+                          title="Click to play · Right-click for track options & Add to Playlist"
                           className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left transition-colors ${
                             isCurrent
                               ? 'bg-[#E08E45]/20 border border-[#E08E45]/55 text-[#F3F4F6]'
@@ -771,12 +847,16 @@ export function ChameleonMinimalOverlay({
                           type="button"
                           onClick={() => onPlayTrack(t)}
                           onContextMenu={(e) => {
+                            if (onTrackContextMenu) {
+                              onTrackContextMenu(e, t);
+                              return;
+                            }
                             if (!onGoToAlbum) return;
                             e.preventDefault();
                             e.stopPropagation();
                             onGoToAlbum(t);
                           }}
-                          title="Click to play · Right-click to go to album"
+                          title="Click to play · Right-click for track options & Add to Playlist"
                           className="w-full px-2.5 py-1 rounded-md text-left hover:bg-white/[0.06] transition-colors opacity-75 hover:opacity-100"
                         >
                           <div className="text-[11px] text-[#D1D5DB] truncate">{t.title}</div>
@@ -789,12 +869,17 @@ export function ChameleonMinimalOverlay({
                   {queueSnap.current ? (
                     <div
                       onContextMenu={(e) => {
-                        if (!onGoToAlbum || !queueSnap.current) return;
+                        if (!queueSnap.current) return;
+                        if (onTrackContextMenu) {
+                          onTrackContextMenu(e, queueSnap.current);
+                          return;
+                        }
+                        if (!onGoToAlbum) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onGoToAlbum(queueSnap.current);
                       }}
-                      title="Right-click to go to album"
+                      title="Right-click for track options & Add to Playlist"
                       className="px-2.5 py-2 rounded-lg bg-[#E08E45]/18 border border-[#E08E45]/55 cursor-context-menu"
                     >
                       <div className="text-[10px] font-mono uppercase text-[#E08E45]">
@@ -821,12 +906,16 @@ export function ChameleonMinimalOverlay({
                       type="button"
                       onClick={() => onPlayTrack(t)}
                       onContextMenu={(e) => {
+                        if (onTrackContextMenu) {
+                          onTrackContextMenu(e, t);
+                          return;
+                        }
                         if (!onGoToAlbum) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onGoToAlbum(t);
                       }}
-                      title="Click to play · Right-click to go to album"
+                      title="Click to play · Right-click for track options & Add to Playlist"
                       className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-white/[0.07] transition-colors"
                     >
                       <span className="w-4 font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
@@ -849,12 +938,17 @@ export function ChameleonMinimalOverlay({
                 <div
                   className="flex items-center justify-between gap-2 text-[11px]"
                   onContextMenu={(e) => {
-                    if (!onGoToAlbum || !currentTrack) return;
+                    if (!currentTrack) return;
+                    if (onTrackContextMenu) {
+                      onTrackContextMenu(e, currentTrack);
+                      return;
+                    }
+                    if (!onGoToAlbum) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onGoToAlbum(currentTrack);
                   }}
-                  title={currentTrack ? 'Right-click to go to album' : undefined}
+                  title={currentTrack ? 'Right-click for track options & Add to Playlist' : undefined}
                 >
                   <span className="font-medium text-[#F3F4F6] truncate">
                     {currentTrack ? currentTrack.title : 'Nothing Playing'}
@@ -1056,8 +1150,9 @@ export function ChameleonMinimalOverlay({
                 width: `min(${RIGHT_W}px, calc(100vw - 24px))`,
                 maxHeight: 'calc(100dvh - 36px)',
               }}
-              className="fixed rounded-2xl border border-[#E08E45]/45 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
+              className="fixed pointer-events-auto rounded-2xl border border-[#E08E45]/45 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
             >
+              {renderPanelEdgeSnappers('right')}
               {/* Draggable Header Bar (Double-click -> Full UI without Chameleon) */}
               <div
                 onPointerDown={(e) => startPanelDrag('right', e)}
@@ -1080,14 +1175,32 @@ export function ChameleonMinimalOverlay({
                     </span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={onExitToFullUi}
-                  className="px-2 py-0.5 rounded-md bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[10px] font-semibold text-[#F3F4F6] transition-colors whitespace-nowrap"
-                  title="Return to Full UI (Chameleon off) — or double-click header"
-                >
-                  Full UI
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSocialSettings({
+                        chameleonClickThrough: !socialSettings.chameleonClickThrough,
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                      socialSettings.chameleonClickThrough
+                        ? 'bg-[#22D3EE] text-[#081018]'
+                        : 'bg-white/[0.08] hover:bg-white/[0.15] text-[#D1D5DB]'
+                    }`}
+                    title="Let clicks pass through glass to apps below (Alt+Shift+G to toggle)"
+                  >
+                    {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onExitToFullUi}
+                    className="px-2 py-0.5 rounded-md bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[10px] font-semibold text-[#F3F4F6] transition-colors whitespace-nowrap"
+                    title="Return to Full UI (Chameleon off) — or double-click header"
+                  >
+                    Full UI
+                  </button>
+                </div>
               </div>
 
               {/* Body: Online Users when both you + peers are online and no ad is playing; else Ad Area */}
@@ -1243,8 +1356,9 @@ export function ChameleonMinimalOverlay({
             width: `min(${STAGE_W}px, calc(100vw - 24px))`,
             height: `min(${STAGE_H}px, calc(100dvh - 32px))`,
           }}
-          className="fixed rounded-2xl border border-[#E08E45]/50 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
+          className="fixed pointer-events-auto rounded-2xl border border-[#E08E45]/50 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
         >
+          {renderPanelEdgeSnappers('stage')}
           {/* Draggable Single-Window Header with Main Screen Media Cycler */}
           <div
             onPointerDown={(e) => startPanelDrag('stage', e)}
@@ -1336,6 +1450,23 @@ export function ChameleonMinimalOverlay({
                   </button>
                 </div>
               )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSocialSettings({
+                    chameleonClickThrough: !socialSettings.chameleonClickThrough,
+                  })
+                }
+                className={`px-2 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                  socialSettings.chameleonClickThrough
+                    ? 'bg-[#22D3EE] text-[#081018]'
+                    : 'bg-white/[0.08] hover:bg-white/[0.15] text-[#E5E7EB]'
+                }`}
+                title="Let clicks pass through glass to apps below (Alt+Shift+G to toggle)"
+              >
+                {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
+              </button>
 
               <button
                 type="button"

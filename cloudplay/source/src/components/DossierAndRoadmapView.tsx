@@ -50,12 +50,21 @@ const SHIPPED_GROUPS = [
     ],
   },
   {
+    title: 'Parti Drop-Blind Room & Open-Source VRM 1.0 Avatars',
+    items: [
+      'Resizable half-screen drop-blind Parti reveal keeping the lower music player live and clickable underneath',
+      'Native @pixiv/three-vrm (MIT) support for uploading .vrm (1.0/0.x), .glb/.gltf, and .png/.webp 2.5D character sheets directly from the customizer or stage drag-and-drop',
+      'Built-in House Pack with MToon Cel, Noir Silhouette & Designer Matte styles, spring-bone hair/scarf physics, and understated listening-lounge audio-IK',
+      'Non-intrusive speech Word Balloons that appear only when you or a Listener comments, plus clickable avatar Nameplates revealing owner identity, format, bio & EQ rig',
+    ],
+  },
+  {
     title: 'Low-Key Group 3D Starting Point',
     items: [
       'Furnishable 3D Proxy Room saved per user profile (sofa, monitors, synth desk, vinyl rack, lamps, wall art)',
-      'Customizable listener Avatars (Silhouette, Monolith, Prisma, Classic + accent color)',
       'Panoramic outside terrace displaying active users as cover-art collage silhouettes you can click to peek',
       'Chilled Voxel-Tetris Endless Runner + 5 interactive orbitable math/chaos 3D journey tunnels',
+      'Acoustic DSP + live FFT track classifier with Randomize / In Order toggle & Allowed Track Types filter',
     ],
   },
 ];
@@ -70,17 +79,17 @@ const ROADMAP_PHASES = [
   },
   {
     phase: 'Phase 2',
-    title: '100+ Virus Auto-Stations, Expanded AI Style Atlas Themes & Paid Cross-Site Mixing',
+    title: 'Open-Source VRM Ecosystem, Crowd Optimization & Zero-Fee Lip-Sync',
     status: 'Planned',
     detail:
-      'Auto-graduate 100-upvote Worm buckets into live community stations, expand user-selectable visual style packs inspired by the AI Style Atlas, and add OAuth priority mixing for Bandcamp, SoundCloud, and major catalogs.',
+      'Adopt CharacterStudio-style one-click VRM mesh/atlas merging (single draw call per avatar) for crowded multi-user Parti rooms, add MIT browser viseme lip-sync for MC Announcer and MBTI Listeners, support multi-user word balloons + ownership inspection across Firestore Jams, and graduate 100-upvote Worm buckets into live Virus stations.',
   },
   {
     phase: 'Phase 3',
-    title: 'Auto Beat-Match, Co-Vibrations & Phaser Rotator Schema',
+    title: 'Auto Beat-Match, Co-Vibrations, Paid Cross-Site Mixing & Phaser Rotator',
     status: 'Planned',
     detail:
-      'Shared BPM clock synchronization across Jam listeners, slow/fast co-vibration tempo transitions, live DJ handoffs, and dance-cam room switching.',
+      'Shared BPM clock synchronization across Jam listeners, OAuth priority mixing for Bandcamp/SoundCloud/major catalogs, slow/fast co-vibration tempo transitions, live DJ handoffs, and optional WebGL Gaussian Head (LAM) featured DJ/MC spotlights.',
   },
   {
     phase: 'Phase 4',
@@ -94,7 +103,7 @@ const ROADMAP_PHASES = [
     title: 'Optional Rhythm-Synced Visualizers & Vibe-Coded Mini-Games',
     status: 'Future Extra',
     detail:
-      'Intentionally kept as a secondary extra after the low-key 3D social room matures: collaborative room themes and an optional creator SDK for rhythm mini-games.',
+      'Intentionally kept as a secondary extra after the low-key 3D social room matures: collaborative room themes, curated Blender/MPFB2 House Pack outfits, and an optional creator SDK for rhythm mini-games.',
   },
 ];
 
@@ -136,7 +145,7 @@ export function DossierAndRoadmapView({
             <div className="space-y-2 max-w-2xl">
               <div className="inline-flex items-center gap-2 text-xs font-mono text-[#E08E45]">
                 <BrandEmblem className="w-6 h-4 text-[#E08E45]" />
-                <span>OFFICIAL GITHUB &amp; INVESTOR DOSSIER · v0.7.0</span>
+                <span>OFFICIAL GITHUB &amp; INVESTOR DOSSIER · v0.9.0</span>
               </div>
               <h1 className="text-2xl font-display font-semibold tracking-tight text-[#F3F4F6]">
                 {brandName} — Social Music Studio, Safety-First Jams &amp; Low-Key 3D Proxy Rooms
@@ -228,7 +237,7 @@ export function DossierAndRoadmapView({
           <div className="flex items-center gap-2 border-b border-white/[0.07] pb-3">
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
             <h2 className="text-lg font-display font-semibold text-[#F3F4F6]">
-              Working Today (v0.7.0 Shipped Scope)
+              Working Today (v0.9.0 Shipped Scope)
             </h2>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

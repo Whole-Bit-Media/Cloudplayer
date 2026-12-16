@@ -1743,6 +1743,7 @@ const DEFAULT_YOUTUBE_TRACKS: Track[] = [
     album: 'YouTube Live & Video',
     artworkUrl: 'https://i.ytimg.com/vi/jfKfPfyJRdk/hqdefault.jpg',
     format: 'YT VIDEO',
+    mediaKind: 'video',
     isLiveStream: true,
     youtubeVideoId: 'jfKfPfyJRdk',
     streamHint: 'jfKfPfyJRdk',
@@ -1758,6 +1759,7 @@ const DEFAULT_YOUTUBE_TRACKS: Track[] = [
     album: 'YouTube Live & Video',
     artworkUrl: 'https://i.ytimg.com/vi/4xDzrJKXOOY/hqdefault.jpg',
     format: 'YT VIDEO',
+    mediaKind: 'video',
     isLiveStream: true,
     youtubeVideoId: '4xDzrJKXOOY',
     streamHint: '4xDzrJKXOOY',
@@ -1773,6 +1775,7 @@ const DEFAULT_YOUTUBE_TRACKS: Track[] = [
     album: 'YouTube Video Deck',
     artworkUrl: 'https://i.ytimg.com/vi/n61ULEU7CO0/hqdefault.jpg',
     format: 'YT VIDEO',
+    mediaKind: 'video',
     youtubeVideoId: 'n61ULEU7CO0',
     streamHint: 'n61ULEU7CO0',
     sourceOrigin: 'YouTube Video',
@@ -1819,7 +1822,7 @@ export class YouTubeProvider implements MusicSourceProvider {
       if (raw) {
         const parsed = JSON.parse(raw) as Track[];
         if (Array.isArray(parsed) && parsed.length > 0) {
-          this.tracks = parsed;
+          this.tracks = parsed.map((t) => ({ ...t, mediaKind: 'video' as const }));
           return;
         }
       }
@@ -2183,6 +2186,7 @@ export class YouTubeProvider implements MusicSourceProvider {
             album: 'YouTube Watch History',
             artworkUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
             format: 'YT VIDEO',
+            mediaKind: 'video',
             youtubeVideoId: vid,
             streamHint: vid,
           };
@@ -2217,6 +2221,7 @@ export class YouTubeProvider implements MusicSourceProvider {
           album: 'YouTube Watch History',
           artworkUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
           format: 'YT VIDEO',
+          mediaKind: 'video',
           youtubeVideoId: vid,
           streamHint: vid,
         };
@@ -2232,6 +2237,7 @@ export class YouTubeProvider implements MusicSourceProvider {
           artist: 'YouTube Playlist',
           album: 'YouTube Playlist Link',
           format: 'YT PLAYLIST',
+          mediaKind: 'video',
           youtubePlaylistId: pl,
           streamHint: pl,
         };
@@ -2615,9 +2621,12 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
     return searchTracksSmart(this.tracks, query, 200);
   }
 
-  async getStreamUrl(): Promise<StreamResolution> {
+  async getStreamUrl(track: Track): Promise<StreamResolution> {
+    if (track.streamHint && /^https:\/\//i.test(track.streamHint)) {
+      return { url: track.streamHint, revokeOnCleanup: false };
+    }
     throw new Error(
-      `${this.descriptor.name} requires the Tauri desktop Rust loopback proxy (127.0.0.1) for authenticated audio streaming.`
+      `${this.descriptor.name}: direct stream URL unavailable for this item. Open it on ${this.descriptor.name} or import downloaded audio files.`
     );
   }
 

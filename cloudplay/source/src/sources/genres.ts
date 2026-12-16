@@ -615,6 +615,15 @@ export function isTrackVideo(t: Track): boolean {
 }
 
 /**
+ * Returns true strictly for audio/music/podcast tracks that belong in automatic
+ * or randomized music queues — excluding images, local videos, and YouTube videos
+ * (including non-music YouTube items) so videos never randomly enter the music queue.
+ */
+export function isQueueMusicTrack(t: Track): boolean {
+  return !isTrackImage(t) && !isTrackVideo(t);
+}
+
+/**
  * Returns the clean canonical genre for a track, or `null` if uncategorized /
  * "Other" / unknown / untitled.
  *
@@ -646,24 +655,18 @@ export function getTrackCleanGenre(track: Track): CanonicalGenre | null {
 /**
  * Determines whether a track belongs in a clean Genre drilldown flow.
  * Excludes:
- * - Images
+ * - Images & videos (local videos and YouTube videos)
  * - Numbered / untitled / voice-memo / camera files
  * - Unknown / generic-artist files (kept in Untitled / Various & All)
  * - Uncategorized / "Other" / non-genre files
- * - Raw local video files without a verified music genre
  */
 export function isGenreDrilldownEligible(track: Track): boolean {
-  if (isTrackImage(track)) return false;
+  if (isTrackImage(track) || isTrackVideo(track)) return false;
   if (isUntitledOrNumberedTrack(track)) return false;
   if (hasUnknownOrGenericArtist(track.artist)) return false;
 
   const cleanGenre = getTrackCleanGenre(track);
   if (!cleanGenre) return false;
-
-  // Keep raw non-music local videos (e.g. screen recordings / clips) out of music genre drilldowns
-  if (track.sourceId === 'local' && isTrackVideo(track) && track.genreSource !== 'tag') {
-    return false;
-  }
 
   return true;
 }

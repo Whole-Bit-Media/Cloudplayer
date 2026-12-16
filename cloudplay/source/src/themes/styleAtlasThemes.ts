@@ -270,7 +270,7 @@ export function getStudioTheme(themeId?: StudioThemeId): StudioThemeSpec {
 
 export function applyStudioThemeToDom(
   themeId: StudioThemeId,
-  chameleon: { enabled: boolean; opacity: number }
+  chameleon: { enabled: boolean; opacity: number; compact?: boolean; clickThrough?: boolean }
 ): void {
   if (typeof document === 'undefined') return;
   const spec = getStudioTheme(themeId);
@@ -300,5 +300,17 @@ export function applyStudioThemeToDom(
     root.classList.add('chameleon-active');
   } else {
     root.classList.remove('chameleon-active');
+  }
+
+  if (chameleon.enabled && chameleon.compact) {
+    root.classList.add('chameleon-compact');
+  } else {
+    root.classList.remove('chameleon-compact');
+  }
+
+  if (chameleon.enabled && chameleon.clickThrough) {
+    root.classList.add('chameleon-pass-through');
+  } else {
+    root.classList.remove('chameleon-pass-through');
   }
 }
