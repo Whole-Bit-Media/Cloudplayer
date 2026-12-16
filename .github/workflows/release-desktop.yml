@@ -38,11 +38,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: cloudplay/source/package-lock.json
       - name: Install frontend dependencies
         working-directory: cloudplay/source
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
       - name: Typecheck
         working-directory: cloudplay/source
         run: npm run typecheck
@@ -69,12 +67,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: cloudplay/source/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - name: Install frontend dependencies
         working-directory: cloudplay/source
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
       - name: Typecheck & build frontend
         working-directory: cloudplay/source
         run: npm run build
@@ -110,14 +106,12 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: cloudplay/source/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Install frontend dependencies
         working-directory: cloudplay/source
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
       - name: Typecheck & build frontend
         working-directory: cloudplay/source
         run: npm run build
@@ -150,14 +144,12 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: cloudplay/source/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Install frontend dependencies
         working-directory: cloudplay/source
-        run: npm ci --no-audit --no-fund
+        run: npm install --no-audit --no-fund
       - name: Typecheck & build frontend
         working-directory: cloudplay/source
         run: npm run build

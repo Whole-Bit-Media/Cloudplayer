@@ -1392,7 +1392,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
             }
 
             const model = vrm.scene;
-            model.traverse((node) => {
+            model.traverse((node: THREE.Object3D) => {
               const m = node as THREE.Mesh;
               if (m.isMesh) {
                 m.frustumCulled = false;
@@ -1462,7 +1462,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
 
           model.scale.setScalar(normScale);
           model.position.set(-center.x * normScale, -box.min.y * normScale, -center.z * normScale);
-          model.traverse((node) => {
+          model.traverse((node: THREE.Object3D) => {
             const m = node as THREE.Mesh;
             if (m.isMesh && !isSoftwareGl) {
               m.castShadow = true;
