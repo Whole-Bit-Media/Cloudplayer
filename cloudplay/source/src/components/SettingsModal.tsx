@@ -16,8 +16,12 @@ interface SettingsModalProps {
 }
 
 const LAYER_OPTIONS: Array<{ id: ChameleonLayer; label: string; desc: string }> = [
+  {
+    id: 'bottom',
+    label: 'Behind Windows (Default)',
+    desc: 'Flashes briefly in front on full-screen glass, then settles behind apps',
+  },
   { id: 'top', label: 'On Top of Windows', desc: 'Floats above other desktop apps' },
-  { id: 'bottom', label: 'Behind Windows', desc: 'Transparent fixture pinned to desktop' },
   { id: 'normal', label: 'Normal Layer', desc: 'Standard Z-order with glass transparency' },
 ];
 

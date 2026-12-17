@@ -29,6 +29,7 @@ import {
   ListMusic,
   ListPlus,
   LogIn,
+  Maximize2,
   Monitor,
   MoreHorizontal,
   MousePointerClick,
@@ -68,7 +69,7 @@ import {
   subscribeLibraryRandomizerPrefs,
   trackMatchesAllowedType,
 } from './audio/sonicClassifier';
-import { AudioStateSnapshot, EQ_PRESETS, EqPresetName } from './audio/types';
+import { AudioStateSnapshot, DEFAULT_EQ_GAINS, EQ_PRESETS, EqPresetName } from './audio/types';
 import { YouTubeDeckSnapshot } from './audio/youtubeDeck';
 import { AuthModal } from './components/AuthModal';
 import { ChameleonMinimalOverlay } from './components/ChameleonMinimalOverlay';
@@ -138,9 +139,11 @@ import {
   FirebaseAuthDiagnostic,
   isTauriDesktopHost,
   resolveGoogleRedirectSignIn,
+  signInWithEmail,
   signInWithGoogle,
   signInWithGoogleRedirect,
   signOutUser,
+  signUpWithEmail,
 } from './social/firebase';
 import {
   acceptReceiverLiveStream,
@@ -204,6 +207,7 @@ import {
 } from './social/socialService';
 import {
   AvatarStyle,
+  ChameleonLayer,
   encodeFurnitureItem,
   FazeShareDoc,
   FazeShareTarget,
@@ -259,7 +263,9 @@ import { applyStudioThemeToDom } from './themes/styleAtlasThemes';
 import {
   applyNativeChameleonWindow,
   closeNativeAppWindow,
+  isRunningInTauri,
   startNativeWindowDrag,
+  syncNativeTaskbarTransport,
 } from './utils/tauriWindow';
 import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
 import { VisualizerQuality } from './visualizers/types';
@@ -326,15 +332,27 @@ export default function App() {
     }
 
     const saved = loadSettings();
-    if (typeof saved.volume === 'number') player.setVolume(saved.volume);
+    const isCalibratedV2 = saved.eqCalibrationVersion === 2;
+    if (typeof saved.volume === 'number') {
+      // Gently normalize legacy uncalibrated 80%+ default volume down to practical studio listening level
+      const initialVol = !isCalibratedV2 && Math.abs(saved.volume - 0.8) < 0.01 ? 0.68 : saved.volume;
+      player.setVolume(initialVol);
+    }
     if (typeof saved.crossfadeEnabled === 'boolean') {
       player.setCrossfadeEnabled(saved.crossfadeEnabled);
     }
     if (typeof saved.crossfadeSeconds === 'number') {
       player.setCrossfadeSeconds(saved.crossfadeSeconds);
     }
-    if (Array.isArray(saved.eqGains) && saved.eqGains.length === 10) {
+    if (isCalibratedV2 && Array.isArray(saved.eqGains) && saved.eqGains.length === 10) {
       engine.setEqGains(saved.eqGains);
+    } else {
+      const balanced = [...DEFAULT_EQ_GAINS];
+      engine.setEqGains(balanced);
+      saveSettings({
+        eqGains: balanced,
+        eqCalibrationVersion: 2,
+      });
     }
     if (saved.playMode) {
       player.setMode(saved.playMode);
@@ -451,17 +469,10 @@ export default function App() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const videoAdMode: 'none' | 'playing' | 'full' =
-    mediaVideoDisplay.fullSize ||
-    ytVideoDisplay.fullSize ||
-    Boolean(windowStreamStatus.fullSize) ||
-    nativeFullscreen
-      ? 'full'
-      : mediaVideoDisplay.active ||
-          ytVideoDisplay.active ||
-          Boolean(windowStreamStatus.videoActive)
-        ? 'playing'
-        : 'none';
+  const [glassFlashActive, setGlassFlashActive] = useState(false);
+  const [glassFullscreenPullToken, setGlassFullscreenPullToken] = useState(0);
+  const glassFlashTimerRef = useRef<number | null>(null);
+  const glassEnteredBrowserFullscreenRef = useRef(false);
 
   const [activeStreamInvite, setActiveStreamInvite] = useState<WindowStreamInvite | null>(null);
   const [windowStreamJoinSignal, setWindowStreamJoinSignal] = useState<{
@@ -505,6 +516,17 @@ export default function App() {
   const [socialSettings, setSocialSettings] = useState<SocialUserSettings>(() =>
     loadLocalSocialSettings()
   );
+  const videoAdMode: 'none' | 'playing' | 'full' =
+    mediaVideoDisplay.fullSize ||
+    ytVideoDisplay.fullSize ||
+    Boolean(windowStreamStatus.fullSize) ||
+    (nativeFullscreen && !socialSettings.chameleonEnabled)
+      ? 'full'
+      : mediaVideoDisplay.active ||
+          ytVideoDisplay.active ||
+          Boolean(windowStreamStatus.videoActive)
+        ? 'playing'
+        : 'none';
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [trackRecoveryOpen, setTrackRecoveryOpen] = useState(false);
@@ -906,21 +928,77 @@ export default function App() {
     socialSettings.chameleonClickThrough,
   ]);
 
+  const triggerGlassFrontFlashEffect = useCallback(
+    (layer: ChameleonLayer) => {
+      if (glassFlashTimerRef.current !== null) {
+        window.clearTimeout(glassFlashTimerRef.current);
+      }
+      setGlassFlashActive(true);
+      setGlassFullscreenPullToken((n) => n + 1);
+      glassFlashTimerRef.current = window.setTimeout(() => {
+        glassFlashTimerRef.current = null;
+        setGlassFlashActive(false);
+      }, 950);
+      showNotice(
+        layer === 'bottom'
+          ? 'Glass Full Screen — flashed in front, settling behind windows'
+          : 'Glass Full Screen active'
+      );
+    },
+    [showNotice]
+  );
+
+  const requestGlassBrowserFullscreen = useCallback(() => {
+    if (isRunningInTauri()) return;
+    if (typeof document === 'undefined' || document.fullscreenElement) return;
+    const el = document.documentElement;
+    if (typeof el.requestFullscreen !== 'function') return;
+    void el
+      .requestFullscreen()
+      .then(() => {
+        glassEnteredBrowserFullscreenRef.current = true;
+      })
+      .catch(() => {
+        // Ignore browser iframe fullscreen restrictions
+      });
+  }, []);
+
   // Native Tauri Chameleon window flags — ONLY run when enabled/layer/clickThrough actually change
   // (avoids repeated DWM/WebView2 frame mutations when dragging opacity sliders or toggling Dual HUD).
   useEffect(() => {
-    if (socialSettings.chameleonEnabled || wasChameleonAppliedRef.current) {
+    const prevEnabled = wasChameleonAppliedRef.current;
+    const enteringGlass = socialSettings.chameleonEnabled && !prevEnabled;
+    const exitingGlass = !socialSettings.chameleonEnabled && prevEnabled;
+
+    if (socialSettings.chameleonEnabled || prevEnabled) {
       wasChameleonAppliedRef.current = socialSettings.chameleonEnabled;
       void applyNativeChameleonWindow({
         enabled: socialSettings.chameleonEnabled,
         layer: socialSettings.chameleonLayer,
         clickThrough: socialSettings.chameleonClickThrough,
+        pullFullscreen: enteringGlass,
+        flashFront: enteringGlass,
       });
+    }
+
+    if (enteringGlass) {
+      triggerGlassFrontFlashEffect(socialSettings.chameleonLayer);
+    } else if (exitingGlass) {
+      if (glassFlashTimerRef.current !== null) {
+        window.clearTimeout(glassFlashTimerRef.current);
+        glassFlashTimerRef.current = null;
+      }
+      setGlassFlashActive(false);
+      if (glassEnteredBrowserFullscreenRef.current && document.fullscreenElement) {
+        glassEnteredBrowserFullscreenRef.current = false;
+        void document.exitFullscreen().catch(() => {});
+      }
     }
   }, [
     socialSettings.chameleonEnabled,
     socialSettings.chameleonLayer,
     socialSettings.chameleonClickThrough,
+    triggerGlassFrontFlashEffect,
   ]);
 
   // Firebase Auth listener + Redirect Sign-In completion + Multi-Account Vault sync
@@ -1951,6 +2029,76 @@ export default function App() {
       setAuthError(null);
       try {
         await signInWithGoogleRedirect(loginHint);
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        setAuthModalOpen(true);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
+      }
+    },
+    [showNotice]
+  );
+
+  const handleSignInEmail = useCallback(
+    async (email: string, password: string) => {
+      setAuthError(null);
+      try {
+        const cred = await signInWithEmail(email, password);
+        setAuthError(null);
+        const firstTimeNonOwner =
+          !isOwnerEmail(cred.user.email) &&
+          !hasConfirmedCodename(cred.user.uid, cred.user.email);
+        if (firstTimeNonOwner) {
+          setNeedsFirstTimeCodename(true);
+          setAuthModalOpen(true);
+        } else {
+          setNeedsFirstTimeCodename(false);
+          setAuthModalOpen(false);
+          showNotice(`Signed in as ${cred.user.displayName || cred.user.email || 'Listener'}`);
+        }
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        setAuthModalOpen(true);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
+      }
+    },
+    [showNotice]
+  );
+
+  const handleSignUpEmail = useCallback(
+    async (email: string, password: string, codename?: string) => {
+      setAuthError(null);
+      try {
+        const cred = await signUpWithEmail(email, password, codename);
+        setAuthError(null);
+        if (codename && codename.trim()) {
+          const clean = codename.trim();
+          const normalized = normalizeFazeHandle(clean);
+          const updated = upsertGoogleAccount({
+            uid: cred.user.uid,
+            email: cred.user.email,
+            displayName: clean,
+            fazeHandle: normalized || undefined,
+          });
+          setSavedAccounts(updated);
+          markCodenameConfirmed(cred.user.uid);
+          setNeedsFirstTimeCodename(false);
+          setAuthModalOpen(false);
+          showNotice(`Account created — signed in as @${normalized || clean}`);
+          return;
+        }
+        const firstTimeNonOwner =
+          !isOwnerEmail(cred.user.email) &&
+          !hasConfirmedCodename(cred.user.uid, cred.user.email);
+        if (firstTimeNonOwner) {
+          setNeedsFirstTimeCodename(true);
+          setAuthModalOpen(true);
+        } else {
+          setNeedsFirstTimeCodename(false);
+          setAuthModalOpen(false);
+          showNotice(`Account created as ${cred.user.email || 'Listener'}`);
+        }
       } catch (err) {
         const diag = describeFirebaseAuthError(err);
         setAuthError(diag);
@@ -3887,12 +4035,13 @@ export default function App() {
   const handleResetMixdown = useCallback(() => {
     player.resetMixdown();
     saveSettings({
-      eqGains: [...EQ_PRESETS.flat.gains],
-      volume: 0.8,
+      eqGains: [...EQ_PRESETS.balanced.gains],
+      eqCalibrationVersion: 2,
+      volume: 0.68,
       crossfadeEnabled: true,
       crossfadeSeconds: 6,
     });
-    showNotice('Extended Mixdown reset to defaults');
+    showNotice('Extended Mixdown reset to Balanced standard');
   }, [player, showNotice]);
 
   const handleAdvancePlaylist = useCallback(() => {
@@ -4106,6 +4255,105 @@ export default function App() {
 
   const compactChameleon = socialSettings.chameleonEnabled && socialSettings.chameleonCompact;
 
+  // Keep latest transport callbacks accessible to Windows Taskbar Preview buttons & OS Media Session
+  const taskbarTransportRef = useRef({
+    togglePlayPause: () => {},
+    prev: () => {},
+    next: () => {},
+    toggleMute: () => {},
+  });
+  taskbarTransportRef.current = {
+    togglePlayPause: () => {
+      if (currentTrack) {
+        void player.togglePlayPause();
+      } else if (displayedTracks.length > 0) {
+        void player.playTrack(displayedTracks[0]);
+      }
+    },
+    prev: () => {
+      void player.prev();
+    },
+    next: () => {
+      void player.next();
+    },
+    toggleMute: () => {
+      player.setMuted(!audioSnap.muted);
+    },
+  };
+
+  // Receive clicks from the native Windows Taskbar thumbnail preview toolbar (Previous / Play-Pause / Next / Mute)
+  useEffect(() => {
+    const onTaskbarTransport = (ev: Event) => {
+      const action = (ev as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === 'prev') taskbarTransportRef.current.prev();
+      else if (action === 'toggle') taskbarTransportRef.current.togglePlayPause();
+      else if (action === 'next') taskbarTransportRef.current.next();
+      else if (action === 'mute') taskbarTransportRef.current.toggleMute();
+    };
+    window.addEventListener('fazer:taskbar-transport', onTaskbarTransport);
+    return () => window.removeEventListener('fazer:taskbar-transport', onTaskbarTransport);
+  }, []);
+
+  // Push live Play/Pause/Mute icons + taskbar progress + track metadata to Windows Taskbar & OS Media Session
+  const taskbarSecondBucket = Math.floor(timePos.currentTime);
+  useEffect(() => {
+    const title = currentTrack?.title ?? '';
+    const artist = currentTrack?.artist ?? '';
+    void syncNativeTaskbarTransport({
+      playing: effectivePlaying,
+      muted: audioSnap.muted,
+      currentTime: timePos.currentTime,
+      duration: timePos.duration,
+      title,
+      artist,
+    });
+    const retryTimer = window.setTimeout(() => {
+      void syncNativeTaskbarTransport({
+        playing: effectivePlaying,
+        muted: audioSnap.muted,
+        currentTime: timePos.currentTime,
+        duration: timePos.duration,
+        title,
+        artist,
+      });
+    }, 650);
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        if (typeof MediaMetadata !== 'undefined' && currentTrack) {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: currentTrack.title,
+            artist: currentTrack.artist || socialSettings.brandName,
+            album: currentTrack.album || '',
+            artwork: currentTrack.artworkUrl
+              ? [{ src: currentTrack.artworkUrl, sizes: '512x512', type: 'image/png' }]
+              : [],
+          });
+        }
+        navigator.mediaSession.playbackState = effectivePlaying ? 'playing' : 'paused';
+        navigator.mediaSession.setActionHandler('play', () => taskbarTransportRef.current.togglePlayPause());
+        navigator.mediaSession.setActionHandler('pause', () => taskbarTransportRef.current.togglePlayPause());
+        navigator.mediaSession.setActionHandler('previoustrack', () => taskbarTransportRef.current.prev());
+        navigator.mediaSession.setActionHandler('nexttrack', () => taskbarTransportRef.current.next());
+      } catch {
+        // Ignore browser/WebView MediaSession restrictions
+      }
+    }
+
+    return () => window.clearTimeout(retryTimer);
+  }, [
+    effectivePlaying,
+    audioSnap.muted,
+    taskbarSecondBucket,
+    timePos.duration,
+    currentTrack?.id,
+    currentTrack?.title,
+    currentTrack?.artist,
+    currentTrack?.album,
+    currentTrack?.artworkUrl,
+    socialSettings.brandName,
+  ]);
+
   // Passive live acoustic fingerprint learner: analyzes real audio FFT & waveform energy
   // while tracks play so mislabeled Ambient / Electronic / Spoken tracks auto-correct with zero overhead
   const liveSonicSamplerRef = useRef<LiveSonicSampler | null>(null);
@@ -4161,11 +4409,45 @@ export default function App() {
     });
   };
 
+  const handlePullGlassFullscreen = useCallback(
+    (layerOverride?: ChameleonLayer, clickThroughOverride?: boolean) => {
+      const targetLayer = layerOverride ?? socialSettings.chameleonLayer;
+      const targetClickThrough = clickThroughOverride ?? socialSettings.chameleonClickThrough;
+      requestGlassBrowserFullscreen();
+      if (!socialSettings.chameleonEnabled) {
+        handleUpdateSocialSettings({ chameleonEnabled: true });
+        return;
+      }
+      void applyNativeChameleonWindow({
+        enabled: true,
+        layer: targetLayer,
+        clickThrough: targetClickThrough,
+        pullFullscreen: true,
+        flashFront: true,
+      });
+      triggerGlassFrontFlashEffect(targetLayer);
+    },
+    [
+      socialSettings.chameleonEnabled,
+      socialSettings.chameleonLayer,
+      socialSettings.chameleonClickThrough,
+      requestGlassBrowserFullscreen,
+      handleUpdateSocialSettings,
+      triggerGlassFrontFlashEffect,
+    ]
+  );
+
   const handleEnterReducedChameleon = () => {
     if (activeTab === 'sources' || activeTab === 'dossier' || activeTab === 'repo') {
       setActiveTab('library');
     }
-    handleUpdateSocialSettings({ chameleonEnabled: true, chameleonCompact: true });
+    requestGlassBrowserFullscreen();
+    if (socialSettings.chameleonEnabled) {
+      handleUpdateSocialSettings({ chameleonCompact: true });
+      handlePullGlassFullscreen();
+    } else {
+      handleUpdateSocialSettings({ chameleonEnabled: true, chameleonCompact: true });
+    }
   };
 
   const handleExitChameleonToFullUi = useCallback(() => {
@@ -4769,6 +5051,9 @@ export default function App() {
             type="button"
             onClick={() => {
               const nextChameleon = !socialSettings.chameleonEnabled;
+              if (nextChameleon) {
+                requestGlassBrowserFullscreen();
+              }
               handleUpdateSocialSettings({
                 chameleonEnabled: nextChameleon,
                 chameleonCompact: false,
@@ -6858,11 +7143,11 @@ export default function App() {
           }}
           onEqBandChange={(idx, db) => {
             engine.setEqBand(idx, db);
-            saveSettings({ eqGains: engine.getSnapshot().eqGains });
+            saveSettings({ eqGains: engine.getSnapshot().eqGains, eqCalibrationVersion: 2 });
           }}
           onPresetSelect={(preset) => {
             engine.setEqGains(EQ_PRESETS[preset].gains);
-            saveSettings({ eqGains: EQ_PRESETS[preset].gains });
+            saveSettings({ eqGains: EQ_PRESETS[preset].gains, eqCalibrationVersion: 2 });
           }}
           onCrossfadeToggle={(enabled) => {
             player.setCrossfadeEnabled(enabled);
@@ -6889,6 +7174,16 @@ export default function App() {
             audioSnap.bgVideoActive ? player.getActiveDirectVideoTrack() : currentTrack
           }
           onStageVideoModeChange={setMinimalStageOwnsVideo}
+          onPullGlassFullscreen={() => handlePullGlassFullscreen()}
+          fullscreenPullToken={glassFullscreenPullToken}
+        />
+      )}
+
+      {/* Brief Front-Flash Edge Gleam when pulling into Full Screen Glass */}
+      {glassFlashActive && socialSettings.chameleonEnabled && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[92] pointer-events-none fazer-glass-flash-ring"
         />
       )}
 
@@ -6948,8 +7243,8 @@ export default function App() {
               <div className="inline-flex items-center rounded bg-black/60 border border-white/15 p-0.5 text-[10px]">
                 {(
                   [
-                    ['top', 'On Top'],
                     ['bottom', 'Behind'],
+                    ['top', 'On Top'],
                     ['normal', 'Normal'],
                   ] as const
                 ).map(([layer, label]) => (
@@ -6967,6 +7262,15 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              <button
+                type="button"
+                onClick={() => handlePullGlassFullscreen()}
+                className="px-2 py-0.5 rounded bg-white/[0.08] border border-white/15 text-[10px] font-semibold text-[#F3F4F6] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                title="Pull to Full Screen in Glass (flashes briefly in front if Behind Windows)"
+              >
+                <Maximize2 className="w-3 h-3" />
+                <span>Full Glass</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -7207,6 +7511,8 @@ export default function App() {
         }}
         onSignInGoogle={handleSignIn}
         onSignInRedirect={handleSignInRedirect}
+        onSignInEmail={handleSignInEmail}
+        onSignUpEmail={handleSignUpEmail}
         onSignOut={handleSignOut}
         onCreateLocalAccount={handleCreateLocalAccount}
         onSwitchAccount={handleSwitchAccount}
@@ -8273,11 +8579,11 @@ export default function App() {
         snapshot={audioSnap}
         onEqBandChange={(idx, db) => {
           engine.setEqBand(idx, db);
-          saveSettings({ eqGains: engine.getSnapshot().eqGains });
+          saveSettings({ eqGains: engine.getSnapshot().eqGains, eqCalibrationVersion: 2 });
         }}
         onPresetSelect={(preset: EqPresetName) => {
           engine.setEqGains(EQ_PRESETS[preset].gains);
-          saveSettings({ eqGains: EQ_PRESETS[preset].gains });
+          saveSettings({ eqGains: EQ_PRESETS[preset].gains, eqCalibrationVersion: 2 });
         }}
         onVolumeChange={(v) => {
           player.setVolume(v);
@@ -8480,14 +8786,33 @@ export default function App() {
         }}
       />
 
-      {/* Application Tray Mouseover Prev / Play-Pause / Next Popup Widget */}
+      {/* Application Tray Mouseover Media-Player-Style Transport Popup Widget */}
       <TrayHoverWidget
         currentTrack={currentTrack}
         playing={effectivePlaying}
-        onTogglePlayPause={() => void player.togglePlayPause()}
+        currentTime={timePos.currentTime}
+        duration={timePos.duration}
+        volume={audioSnap.volume}
+        muted={audioSnap.muted}
+        repeatMode={queueSnap.repeatMode}
+        onTogglePlayPause={() => taskbarTransportRef.current.togglePlayPause()}
         onBack={() => void player.prev()}
-        onStop={() => player.stopPlayback()}
         onForward={() => void player.next()}
+        onSeek={(sec) => player.seek(sec)}
+        onVolumeChange={(v) => {
+          player.setVolume(v);
+          saveSettings({ volume: v });
+        }}
+        onToggleMute={() => player.setMuted(!audioSnap.muted)}
+        onCycleRepeat={() => {
+          const nextMode: RepeatMode =
+            queueSnap.repeatMode === 'off'
+              ? 'all'
+              : queueSnap.repeatMode === 'all'
+                ? 'one'
+                : 'off';
+          handleSetRepeatMode(nextMode);
+        }}
       />
 
       {/* Subtle Toast Notification */}

@@ -1,14 +1,34 @@
 mod auth;
 mod history;
 mod loopback;
+mod taskbar;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::RwLock;
 
 use auth::TokenVault;
 use history::{append_history_record, HistoryRecord};
 use loopback::{start_loopback_server, LoopbackHandle};
+
+#[derive(Clone, Copy)]
+struct PreGlassWindowBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+static GLASS_FLASH_GEN: AtomicU64 = AtomicU64::new(0);
+static PRE_GLASS_BOUNDS: OnceLock<Mutex<Option<PreGlassWindowBounds>>> = OnceLock::new();
+
+fn pre_glass_bounds_slot() -> &'static Mutex<Option<PreGlassWindowBounds>> {
+    PRE_GLASS_BOUNDS.get_or_init(|| Mutex::new(None))
+}
 
 struct AppState {
     #[allow(dead_code)]
@@ -45,36 +65,125 @@ fn set_chameleon_window(
     enabled: bool,
     layer: String,
     click_through: bool,
+    pull_fullscreen: Option<bool>,
+    flash_front: Option<bool>,
 ) -> Result<(), String> {
     let currently_decorated = window.is_decorated().unwrap_or(!enabled);
+    let flash_gen = GLASS_FLASH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
     if enabled {
+        // Snapshot pre-glass window bounds once so exiting Glass restores the previous desktop frame
+        if let Ok(mut guard) = pre_glass_bounds_slot().lock() {
+            if guard.is_none() {
+                if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+                    *guard = Some(PreGlassWindowBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        maximized: window.is_maximized().unwrap_or(false),
+                        fullscreen: window.is_fullscreen().unwrap_or(false),
+                    });
+                }
+            }
+        }
+
         if currently_decorated {
             let _ = window.set_decorations(false);
             let _ = window.set_shadow(false);
         }
-        match layer.as_str() {
-            "top" => {
-                let _ = window.set_always_on_bottom(false);
-                let _ = window.set_always_on_top(true);
-            }
-            "bottom" => {
-                let _ = window.set_always_on_top(false);
-                let _ = window.set_always_on_bottom(true);
-            }
-            _ => {
-                let _ = window.set_always_on_top(false);
-                let _ = window.set_always_on_bottom(false);
+
+        // Pull into borderless full-screen glass across the active monitor while preserving DWM alpha transparency
+        if pull_fullscreen.unwrap_or(false) {
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                let work = monitor.work_area();
+                let full = monitor.size();
+                let mut target_w = work.size.width;
+                let mut target_h = work.size.height;
+                if target_w == full.width && target_h == full.height && target_h > 1 {
+                    target_h -= 1;
+                }
+                let _ = window.unmaximize();
+                let _ = window.set_position(tauri::Position::Physical(work.position));
+                let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    target_w, target_h,
+                )));
+            } else {
+                let _ = window.maximize();
             }
         }
+
+        let should_flash = flash_front.unwrap_or(false);
+        if should_flash && layer != "top" {
+            // Brief flash in front of all windows so the user sees Glass Full Screen appear before it settles behind
+            let _ = window.set_always_on_bottom(false);
+            let _ = window.set_always_on_top(true);
+            let _ = window.show();
+            let _ = window.set_focus();
+
+            let win_clone = window.clone();
+            let target_layer = layer.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(950)).await;
+                if GLASS_FLASH_GEN.load(Ordering::SeqCst) != flash_gen {
+                    return;
+                }
+                let _ = win_clone.set_always_on_top(false);
+                if target_layer == "bottom" {
+                    let _ = win_clone.set_always_on_bottom(true);
+                } else {
+                    let _ = win_clone.set_always_on_bottom(false);
+                }
+            });
+        } else {
+            match layer.as_str() {
+                "top" => {
+                    let _ = window.set_always_on_bottom(false);
+                    let _ = window.set_always_on_top(true);
+                    if should_flash {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+                "bottom" => {
+                    let _ = window.set_always_on_top(false);
+                    let _ = window.set_always_on_bottom(true);
+                }
+                _ => {
+                    let _ = window.set_always_on_top(false);
+                    let _ = window.set_always_on_bottom(false);
+                }
+            }
+        }
+
         let _ = window.set_ignore_cursor_events(click_through);
     } else {
         let _ = window.set_always_on_top(false);
         let _ = window.set_always_on_bottom(false);
+        let _ = window.set_ignore_cursor_events(false);
         if !currently_decorated {
             let _ = window.set_decorations(true);
             let _ = window.set_shadow(true);
         }
-        let _ = window.set_ignore_cursor_events(false);
+        let saved = pre_glass_bounds_slot()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(prev) = saved {
+            let _ = window.set_fullscreen(prev.fullscreen);
+            if prev.maximized {
+                let _ = window.maximize();
+            } else {
+                let _ = window.unmaximize();
+                let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    prev.width.max(375),
+                    prev.height.max(640),
+                )));
+                let _ = window.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(prev.x, prev.y),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -434,6 +543,28 @@ fn launch_or_focus_app(
     }
 }
 
+#[tauri::command]
+fn sync_taskbar_transport(
+    window: tauri::WebviewWindow,
+    playing: bool,
+    muted: Option<bool>,
+    current_time: Option<f64>,
+    duration: Option<f64>,
+    title: String,
+    artist: String,
+) -> Result<(), String> {
+    taskbar::update_taskbar_controls(
+        &window,
+        playing,
+        muted.unwrap_or(false),
+        current_time.unwrap_or(0.0),
+        duration.unwrap_or(0.0),
+        &title,
+        &artist,
+    );
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let vault = Arc::new(TokenVault::new());
@@ -449,6 +580,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let vault_clone = vault.clone();
+            if let Some(main_win) = app.get_webview_window("main") {
+                taskbar::init_taskbar_controls(&main_win);
+            }
             tauri::async_runtime::spawn(async move {
                 if let Ok(lb) = start_loopback_server(vault_clone).await {
                     let st = handle.state::<AppState>();
@@ -468,7 +602,8 @@ pub fn run() {
             snap_window_edge,
             list_system_windows,
             browse_system_apps,
-            launch_or_focus_app
+            launch_or_focus_app,
+            sync_taskbar_transport
         ])
         .run(tauri::generate_context!())
         .expect("error running CloudPlay desktop application");

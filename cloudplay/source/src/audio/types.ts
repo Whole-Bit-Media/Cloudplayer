@@ -1,6 +1,7 @@
 export const EQ_FREQUENCIES = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
 export type EqPresetName =
+  | 'balanced'
   | 'flat'
   | 'bass'
   | 'vocal'
@@ -9,14 +10,19 @@ export type EqPresetName =
   | 'lateNight'
   | 'electronic';
 
+export const DEFAULT_EQ_GAINS: readonly number[] = [
+  -1.5, 0.5, -0.5, -1.0, 0, 0.5, 0.5, -0.5, 1.0, 0.5,
+];
+
 export const EQ_PRESETS: Record<EqPresetName, { label: string; gains: number[] }> = {
+  balanced: { label: 'Balanced', gains: [...DEFAULT_EQ_GAINS] },
   flat: { label: 'Flat', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
-  bass: { label: 'Bass Boost', gains: [6.5, 5.5, 3.5, 1.5, 0, 0, 0.5, 1, 1.5, 1.5] },
-  vocal: { label: 'Vocal', gains: [-2, -1, 0, 2.5, 4.5, 4.5, 3, 1.5, 0, -1] },
-  treble: { label: 'Treble', gains: [0, 0, 0, 0, 0.5, 1.5, 3.5, 5, 6, 6.5] },
-  warm: { label: 'Studio Warm', gains: [3, 2.5, 1.5, 0.5, 0, -0.5, -0.5, 0.5, 1, 0] },
-  lateNight: { label: 'Late Night', gains: [-4, -2.5, -1, 1, 2, 1.5, 0.5, -1, -2.5, -3.5] },
-  electronic: { label: 'Electronic', gains: [5.5, 4, 1, -1, -1.5, 0.5, 2.5, 4, 5, 4.5] },
+  bass: { label: 'Bass Boost', gains: [4.5, 3.5, 2.0, 0.5, -0.5, 0, 0.5, 0.5, 1.0, 0.5] },
+  vocal: { label: 'Vocal', gains: [-2.0, -1.0, -0.5, 1.5, 3.0, 3.5, 2.5, 1.0, 0, -1.0] },
+  treble: { label: 'Treble', gains: [-1.0, -0.5, 0, 0, 0.5, 1.0, 2.5, 3.5, 4.5, 4.5] },
+  warm: { label: 'Studio Warm', gains: [1.5, 2.0, 1.0, 0, -0.5, -0.5, -0.5, 0, 0.5, 0] },
+  lateNight: { label: 'Late Night', gains: [-4.0, -2.5, -1.0, 1.0, 2.0, 1.5, 0.5, -1.0, -2.5, -3.5] },
+  electronic: { label: 'Electronic', gains: [3.5, 2.5, 0.5, -1.0, -1.0, 0.5, 2.0, 3.0, 3.5, 3.0] },
 };
 
 export interface AudioStateSnapshot {

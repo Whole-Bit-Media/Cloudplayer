@@ -126,6 +126,8 @@ interface ChameleonMinimalOverlayProps {
   videoCatalog: Track[];
   activeDirectVideoTrack: Track | null;
   onStageVideoModeChange?: (takingOverVideo: boolean) => void;
+  onPullGlassFullscreen?: () => void;
+  fullscreenPullToken?: number;
 }
 
 const MODE_LABELS: Record<PlayMode, string> = {
@@ -233,6 +235,8 @@ export function ChameleonMinimalOverlay({
   videoCatalog,
   activeDirectVideoTrack,
   onStageVideoModeChange,
+  onPullGlassFullscreen,
+  fullscreenPullToken = 0,
 }: ChameleonMinimalOverlayProps) {
   const isSingleStageMode = activeTab === 'visualizer' || activeTab === 'images';
   const [stageMedia, setStageMedia] = useState<MinimalStageMedia>(
@@ -349,18 +353,35 @@ export function ChameleonMinimalOverlay({
     return () => window.clearInterval(id);
   }, [isSingleStageMode, stageMedia, imageSlideshow, imageCatalog, activeImage, onNextImage, onOpenImage]);
 
-  // Opposite-side movable panel positions (Left & Right) + Single-window Stage position
+  // Opposite-side movable floater positions (Left & Right) + Single-window Stage position
   const LEFT_W = 324;
   const RIGHT_W = 276;
   const PANEL_H = 560;
   const STAGE_W = typeof window !== 'undefined' ? Math.min(920, window.innerWidth - 32) : 880;
   const STAGE_H = typeof window !== 'undefined' ? Math.min(640, window.innerHeight - 36) : 600;
 
-  const [leftPos, setLeftPos] = useState<{ x: number; y: number }>(() => ({ x: 16, y: 20 }));
-  const [rightPos, setRightPos] = useState<{ x: number; y: number }>(() => {
+  const computeOppositeSidePositions = useCallback(() => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    return { x: Math.max(16, vw - RIGHT_W - 16), y: 20 };
-  });
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const pad = 16;
+    const effectiveH = Math.min(PANEL_H, Math.max(300, vh - 36));
+    const centeredY = Math.max(pad, Math.round((vh - effectiveH) / 2));
+    const leftX = pad;
+    const rightX = Math.max(
+      leftX + LEFT_W + 16 <= vw - RIGHT_W - pad ? vw - RIGHT_W - pad : pad,
+      vw - RIGHT_W - pad
+    );
+    return {
+      left: clampPos(leftX, centeredY, LEFT_W, effectiveH),
+      right: clampPos(rightX, centeredY, RIGHT_W, effectiveH),
+    };
+  }, []);
+
+  const leftCustomDraggedRef = useRef(false);
+  const rightCustomDraggedRef = useRef(false);
+
+  const [leftPos, setLeftPos] = useState<{ x: number; y: number }>(() => computeOppositeSidePositions().left);
+  const [rightPos, setRightPos] = useState<{ x: number; y: number }>(() => computeOppositeSidePositions().right);
   const [stagePos, setStagePos] = useState<{ x: number; y: number }>(() => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
@@ -370,11 +391,23 @@ export function ChameleonMinimalOverlay({
     };
   });
 
-  // Keep panels clamped on window resize
+  const dockFloatersOppositeSides = useCallback(
+    (forceBoth: boolean) => {
+      const opp = computeOppositeSidePositions();
+      if (forceBoth) {
+        leftCustomDraggedRef.current = false;
+        rightCustomDraggedRef.current = false;
+      }
+      setLeftPos((p) => (forceBoth || !leftCustomDraggedRef.current ? opp.left : clampPos(p.x, p.y, LEFT_W, PANEL_H)));
+      setRightPos((p) => (forceBoth || !rightCustomDraggedRef.current ? opp.right : clampPos(p.x, p.y, RIGHT_W, PANEL_H)));
+    },
+    [computeOppositeSidePositions]
+  );
+
+  // Keep opposite-side floaters pinned cleanly to far-left and far-right on window resize & fullscreen transitions
   useEffect(() => {
     const onResize = () => {
-      setLeftPos((p) => clampPos(p.x, p.y, LEFT_W, PANEL_H));
-      setRightPos((p) => clampPos(p.x, p.y, RIGHT_W, PANEL_H));
+      dockFloatersOppositeSides(false);
       setStagePos((p) =>
         clampPos(
           p.x,
@@ -384,9 +417,32 @@ export function ChameleonMinimalOverlay({
         )
       );
     };
+    const onFsChange = () => {
+      dockFloatersOppositeSides(true);
+    };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
+    document.addEventListener('fullscreenchange', onFsChange);
+    const t1 = window.setTimeout(() => dockFloatersOppositeSides(false), 120);
+    const t2 = window.setTimeout(() => dockFloatersOppositeSides(false), 320);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [dockFloatersOppositeSides]);
+
+  // Whenever Glass pulls to Full Screen, re-dock both floaters onto opposite sides of the window
+  useEffect(() => {
+    if (fullscreenPullToken <= 0) return;
+    dockFloatersOppositeSides(true);
+    const t1 = window.setTimeout(() => dockFloatersOppositeSides(true), 120);
+    const t2 = window.setTimeout(() => dockFloatersOppositeSides(true), 320);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [fullscreenPullToken, dockFloatersOppositeSides]);
 
   // Generic click-and-drag hook helper
   const dragRef = useRef<{
@@ -443,9 +499,15 @@ export function ChameleonMinimalOverlay({
       drag.w,
       drag.h
     );
-    if (drag.panel === 'left') setLeftPos(next);
-    else if (drag.panel === 'right') setRightPos(next);
-    else setStagePos(next);
+    if (drag.panel === 'left') {
+      if (drag.moved) leftCustomDraggedRef.current = true;
+      setLeftPos(next);
+    } else if (drag.panel === 'right') {
+      if (drag.moved) rightCustomDraggedRef.current = true;
+      setRightPos(next);
+    } else {
+      setStagePos(next);
+    }
   }, []);
 
   const endPanelDrag = useCallback((e: React.PointerEvent<HTMLElement>) => {
@@ -1195,6 +1257,20 @@ export function ChameleonMinimalOverlay({
                   )}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
+                  {onPullGlassFullscreen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dockFloatersOppositeSides(true);
+                        onPullGlassFullscreen();
+                      }}
+                      className="p-1 rounded-md bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[#F3F4F6] transition-colors"
+                      title="Pull to Full Screen in Glass (flashes briefly in front if Behind Windows) & dock floaters on opposite sides"
+                      aria-label="Pull to Full Screen in Glass"
+                    >
+                      <Maximize2 className="w-3 h-3" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -1320,8 +1396,8 @@ export function ChameleonMinimalOverlay({
                   <div className="inline-flex items-center rounded-md bg-black/70 border border-white/12 p-0.5 text-[10px]">
                     {(
                       [
-                        ['top', 'On Top'],
                         ['bottom', 'Behind'],
+                        ['top', 'On Top'],
                         ['normal', 'Normal'],
                       ] as const
                     ).map(([layer, label]) => (
@@ -1488,11 +1564,23 @@ export function ChameleonMinimalOverlay({
                 {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
               </button>
 
+              {onPullGlassFullscreen && (
+                <button
+                  type="button"
+                  onClick={onPullGlassFullscreen}
+                  className="px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[#E5E7EB] inline-flex items-center gap-1 text-[11px] whitespace-nowrap transition-colors"
+                  title="Pull to Full Screen in Glass (flashes briefly in front if Behind Windows)"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>Full Glass</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => onSwitchTab('library')}
                 className="px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-[#E5E7EB] inline-flex items-center gap-1 text-[11px] whitespace-nowrap"
-                title="Switch back to Dual Panels (Library / Jams)"
+                title="Switch back to Dual Panels on opposite sides (Library / Jams)"
               >
                 <Columns2 className="w-3 h-3 text-[#E08E45]" />
                 <span>Dual Panels</span>

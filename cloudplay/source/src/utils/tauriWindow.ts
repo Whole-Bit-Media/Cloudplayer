@@ -70,28 +70,64 @@ export async function setNativeIgnoreCursorEvents(ignore: boolean): Promise<bool
   }
 }
 
+let fallbackFlashTimer: number | null = null;
+
 export async function applyNativeChameleonWindow(options: {
   enabled: boolean;
   layer: ChameleonLayer;
   clickThrough: boolean;
+  pullFullscreen?: boolean;
+  flashFront?: boolean;
 }): Promise<{ nativeApplied: boolean; error?: string }> {
   if (typeof window === 'undefined') return { nativeApplied: false };
   const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
   if (!internals || typeof internals.invoke !== 'function') {
     return { nativeApplied: false };
   }
+  const invoke = internals.invoke;
+
+  if (fallbackFlashTimer !== null) {
+    window.clearTimeout(fallbackFlashTimer);
+    fallbackFlashTimer = null;
+  }
 
   try {
-    await internals.invoke('set_chameleon_window', {
+    await invoke('set_chameleon_window', {
       enabled: options.enabled,
       layer: options.layer,
       clickThrough: options.clickThrough,
+      pullFullscreen: Boolean(options.pullFullscreen),
+      flashFront: Boolean(options.flashFront),
     });
     return { nativeApplied: true };
   } catch (err) {
     // Fallback to direct plugin:window commands on older desktop builds
     try {
-      await internals.invoke('plugin:window|set_ignore_cursor_events', {
+      if (options.enabled && options.pullFullscreen) {
+        await invoke('plugin:window|maximize', { label: 'main' }).catch(() => {});
+      }
+      if (options.enabled && options.flashFront && options.layer !== 'top') {
+        await invoke('plugin:window|set_always_on_bottom', { label: 'main', value: false }).catch(
+          () => {}
+        );
+        await invoke('plugin:window|set_always_on_top', { label: 'main', value: true }).catch(
+          () => {}
+        );
+        await invoke('plugin:window|set_focus', { label: 'main' }).catch(() => {});
+        fallbackFlashTimer = window.setTimeout(() => {
+          fallbackFlashTimer = null;
+          void invoke('plugin:window|set_always_on_top', { label: 'main', value: false }).catch(
+            () => {}
+          );
+          if (options.layer === 'bottom') {
+            void invoke('plugin:window|set_always_on_bottom', {
+              label: 'main',
+              value: true,
+            }).catch(() => {});
+          }
+        }, 950);
+      }
+      await invoke('plugin:window|set_ignore_cursor_events', {
         label: 'main',
         value: options.enabled && options.clickThrough,
       });
@@ -113,6 +149,36 @@ export async function startNativeWindowDrag(): Promise<void> {
     await internals.invoke('plugin:window|start_dragging', { label: 'main' });
   } catch {
     // Ignore outside Tauri or if unsupported
+  }
+}
+
+/**
+ * Syncs live Play/Pause icon state and track metadata to the native Windows
+ * Taskbar thumbnail preview toolbar (Previous / Play-Pause / Next buttons).
+ */
+export async function syncNativeTaskbarTransport(options: {
+  playing: boolean;
+  muted?: boolean;
+  currentTime?: number;
+  duration?: number;
+  title?: string;
+  artist?: string;
+}): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return false;
+  try {
+    await internals.invoke('sync_taskbar_transport', {
+      playing: options.playing,
+      muted: Boolean(options.muted),
+      currentTime: Number.isFinite(options.currentTime) ? options.currentTime : 0,
+      duration: Number.isFinite(options.duration) ? options.duration : 0,
+      title: options.title ?? '',
+      artist: options.artist ?? '',
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 

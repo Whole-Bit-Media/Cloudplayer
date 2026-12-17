@@ -2,6 +2,7 @@ import {
   AudioEngineEventMap,
   AudioEngineListener,
   AudioStateSnapshot,
+  DEFAULT_EQ_GAINS,
   EQ_FREQUENCIES,
   IAudioEngine,
 } from './types';
@@ -29,6 +30,8 @@ interface Deck {
  */
 export class WebAudioEngine implements IAudioEngine {
   private ctx: AudioContext | null = null;
+  private preampGain: GainNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private eqFilters: BiquadFilterNode[] = [];
@@ -45,12 +48,12 @@ export class WebAudioEngine implements IAudioEngine {
   private skipCrossfadeForCurrent = false;
   private seekGraceUntil = 0;
 
-  private volume = 0.8;
+  private volume = 0.68;
   private muted = false;
   private crossfadeEnabled = true;
   private crossfadeSeconds = 6;
   private suppressCrossfade = false;
-  private eqGains: number[] = EQ_FREQUENCIES.map(() => 0);
+  private eqGains: number[] = [...DEFAULT_EQ_GAINS];
   private playbackSpeed = 1.0;
   private toneShift = 0; // -12 .. +12
   private preserveTone = true;
@@ -149,13 +152,17 @@ export class WebAudioEngine implements IAudioEngine {
     const ctx = new AudioCtx();
     this.ctx = ctx;
 
+    // Preamp headroom stage: prevents hot modern masters and positive EQ boosts from clipping
+    this.preampGain = ctx.createGain();
+    this.preampGain.gain.value = this.computePreampLinearGain();
+
     // 10-band graphic EQ chain
     this.eqFilters = EQ_FREQUENCIES.map((freq, idx) => {
       const filter = ctx.createBiquadFilter();
       filter.type =
         idx === 0 ? 'lowshelf' : idx === EQ_FREQUENCIES.length - 1 ? 'highshelf' : 'peaking';
       filter.frequency.value = freq;
-      filter.Q.value = 1.4;
+      filter.Q.value = idx === 0 || idx === EQ_FREQUENCIES.length - 1 ? 0.85 : 1.25;
       filter.gain.value = this.eqGains[idx] ?? 0;
       return filter;
     });
@@ -177,31 +184,39 @@ export class WebAudioEngine implements IAudioEngine {
     this.toneHighShelf.type = 'highshelf';
     this.toneHighShelf.frequency.value = 3000;
 
+    // Transparent mastering safety limiter: catches transient peaks & crossfade sums cleanly
+    this.limiter = ctx.createDynamicsCompressor();
+    this.limiter.threshold.value = -2.5;
+    this.limiter.knee.value = 8;
+    this.limiter.ratio.value = 10;
+    this.limiter.attack.value = 0.003;
+    this.limiter.release.value = 0.16;
+
     this.masterGain = ctx.createGain();
-    this.masterGain.gain.value = this.muted
-      ? 0
-      : this.volume * (this.musicDucked ? 0.22 : 1);
+    this.masterGain.gain.value = this.computeMasterLinearGain();
 
     this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 2048;
     this.analyser.smoothingTimeConstant = 0.78;
 
+    this.preampGain.connect(this.eqFilters[0]);
     this.eqFilters[this.eqFilters.length - 1].connect(this.toneLowShelf);
     this.toneLowShelf.connect(this.toneMidPeak);
     this.toneMidPeak.connect(this.toneHighShelf);
-    this.toneHighShelf.connect(this.masterGain);
+    this.toneHighShelf.connect(this.limiter);
+    this.limiter.connect(this.masterGain);
     this.masterGain.connect(this.analyser);
     this.analyser.connect(ctx.destination);
 
     this.applyToneFilters();
 
-    // Connect both decks into EQ input
+    // Connect both decks into preamp -> EQ input
     for (const deck of this.decks) {
       deck.source = ctx.createMediaElementSource(deck.el);
       deck.gain = ctx.createGain();
       deck.gain.gain.value = deck === this.decks[this.activeIdx] ? 1 : 0;
       deck.source.connect(deck.gain);
-      deck.gain.connect(this.eqFilters[0]);
+      deck.gain.connect(this.preampGain);
       this.applyDeckPlaybackSettings(deck);
     }
   }
@@ -864,12 +879,37 @@ export class WebAudioEngine implements IAudioEngine {
     this.emit('timeupdate', { currentTime: deck.el.currentTime, duration: dur });
   }
 
+  private computePreampLinearGain(): number {
+    // Baseline -2.5 dB studio headroom plus automatic compensation for positive EQ / tone boosts
+    const maxEqBoost = this.eqGains.reduce((acc, g) => Math.max(acc, g), 0);
+    const toneBoostDb = Math.abs(this.toneShift) > 0 ? Math.abs(this.toneShift / 12) * 3.0 : 0;
+    const trimDb = -2.5 - Math.max(0, maxEqBoost) * 0.55 - toneBoostDb;
+    return Math.pow(10, Math.max(-14, trimDb) / 20);
+  }
+
+  private applyPreampGain(rampSec = 0.03): void {
+    if (this.preampGain && this.ctx) {
+      this.preampGain.gain.setTargetAtTime(
+        this.computePreampLinearGain(),
+        this.ctx.currentTime,
+        rampSec
+      );
+    }
+  }
+
+  private computeMasterLinearGain(): number {
+    if (this.muted || this.volume <= 0.001) return 0;
+    // Perceptual volume curve (matches human hearing; prevents 60-80% slider from sounding overblown)
+    const perceptual = Math.pow(Math.max(0, Math.min(1, this.volume)), 1.85);
+    return perceptual * (this.musicDucked ? 0.22 : 1);
+  }
+
   private applyMasterGain(rampSec = 0.02): void {
-    const target = this.muted ? 0 : this.volume * (this.musicDucked ? 0.22 : 1);
+    const target = this.computeMasterLinearGain();
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, rampSec);
     }
-    this.bgVideoEl.volume = this.muted ? 0 : this.volume;
+    this.bgVideoEl.volume = this.muted ? 0 : Math.pow(Math.max(0, Math.min(1, this.volume)), 1.6);
   }
 
   setVolume(value: number): void {
@@ -912,6 +952,7 @@ export class WebAudioEngine implements IAudioEngine {
     if (this.eqFilters[index] && this.ctx) {
       this.eqFilters[index].gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.02);
     }
+    this.applyPreampGain(0.03);
     this.emitState();
   }
 
@@ -923,6 +964,7 @@ export class WebAudioEngine implements IAudioEngine {
         this.eqFilters[i].gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.02);
       }
     }
+    this.applyPreampGain(0.03);
     this.emitState();
   }
 
@@ -1049,6 +1091,7 @@ export class WebAudioEngine implements IAudioEngine {
   setToneShift(semitones: number): void {
     const clamped = Math.max(-12, Math.min(12, Math.round(semitones * 2) / 2));
     this.toneShift = clamped;
+    this.applyPreampGain(0.03);
     this.applyToneFilters();
     this.applyAllDecksPlaybackSettings();
     this.emitState();
@@ -1081,10 +1124,10 @@ export class WebAudioEngine implements IAudioEngine {
   }
 
   resetMixdown(): void {
-    this.eqGains = EQ_FREQUENCIES.map(() => 0);
+    this.eqGains = [...DEFAULT_EQ_GAINS];
     for (let i = 0; i < this.eqFilters.length; i++) {
       if (this.ctx) {
-        this.eqFilters[i].gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
+        this.eqFilters[i].gain.setTargetAtTime(this.eqGains[i] ?? 0, this.ctx.currentTime, 0.02);
       }
     }
     this.playbackSpeed = 1.0;
@@ -1094,8 +1137,9 @@ export class WebAudioEngine implements IAudioEngine {
     this.targetBpm = 120;
     this.crossfadeEnabled = true;
     this.crossfadeSeconds = 6;
-    this.volume = 0.8;
+    this.volume = 0.68;
     this.muted = false;
+    this.applyPreampGain(0.03);
     this.applyMasterGain(0.02);
     this.applyToneFilters();
     this.applyAllDecksPlaybackSettings();

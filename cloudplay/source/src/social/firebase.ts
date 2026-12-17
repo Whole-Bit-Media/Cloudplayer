@@ -25,7 +25,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const HOSTED_STUDIO_URL =
-  'https://ais-pre-nvduhgkaigknuzipoo5d5j-538764748441.us-east5.run.app';
+  'https://ais-dev-nvduhgkaigknuzipoo5d5j-538764748441.us-east5.run.app';
 
 export function isTauriDesktopHost(): boolean {
   if (typeof window === 'undefined') return false;

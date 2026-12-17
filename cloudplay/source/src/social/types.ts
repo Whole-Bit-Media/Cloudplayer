@@ -193,7 +193,7 @@ export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
   mcAnnouncerEnabled: true,
   chameleonOpacity: 0.72,
   chameleonEnabled: false,
-  chameleonLayer: 'top',
+  chameleonLayer: 'bottom',
   chameleonClickThrough: false,
   chameleonCompact: false,
   safetyStrictness: 'standard',

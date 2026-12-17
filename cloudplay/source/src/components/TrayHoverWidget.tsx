@@ -1,28 +1,62 @@
 import { useRef, useState } from 'react';
-import { Pause, Play, Radio, SkipBack, SkipForward, Square } from 'lucide-react';
+import {
+  Pause,
+  Play,
+  Radio,
+  Repeat,
+  Repeat1,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { RepeatMode } from '../queue/queue';
 import { Track } from '../sources/types';
 
 interface TrayHoverWidgetProps {
   currentTrack: Track | null;
   playing: boolean;
+  currentTime: number;
+  duration: number;
+  volume: number;
+  muted: boolean;
+  repeatMode: RepeatMode;
   onTogglePlayPause: () => void;
   onBack: () => void;
-  onStop: () => void;
   onForward: () => void;
+  onSeek: (sec: number) => void;
+  onVolumeChange: (val: number) => void;
+  onToggleMute: () => void;
+  onCycleRepeat: () => void;
+}
+
+function formatClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
 /**
- * Application Tray Mouseover Transport Widget.
- * Hovering over the compact tray icon pops up an immediate
- * Previous / Play-Pause / Next mini deck (plus quick Stop) with the active track.
+ * Media-Player-Style Tray Mouseover Transport Deck.
+ * Hovering over the compact tray icon pops up a full mini transport bar
+ * with Previous, round Play/Pause, Next, Repeat, Volume slider, and live seek bar.
  */
 export function TrayHoverWidget({
   currentTrack,
   playing,
+  currentTime,
+  duration,
+  volume,
+  muted,
+  repeatMode,
   onTogglePlayPause,
   onBack,
-  onStop,
   onForward,
+  onSeek,
+  onVolumeChange,
+  onToggleMute,
+  onCycleRepeat,
 }: TrayHoverWidgetProps) {
   const [open, setOpen] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
@@ -38,8 +72,11 @@ export function TrayHoverWidget({
   const handleLeave = () => {
     closeTimerRef.current = window.setTimeout(() => {
       setOpen(false);
-    }, 220);
+    }, 260);
   };
+
+  const progress =
+    duration > 0 ? Math.min(1000, Math.max(0, Math.round((currentTime / duration) * 1000))) : 0;
 
   return (
     <div
@@ -47,78 +84,126 @@ export function TrayHoverWidget({
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
     >
-      {/* Mouseover Popup Transport Card */}
+      {/* Mouseover Media-Player-Style Transport Popup */}
       {open && (
         <div
-          className="mb-2 w-64 rounded-xl bg-[#111318]/95 backdrop-blur-md border border-[#E08E45]/45 shadow-2xl p-2.5 transition-all"
+          className="mb-2 w-[312px] rounded-xl bg-[#0D1424]/95 backdrop-blur-md border border-[#E08E45]/45 shadow-2xl px-3 py-2.5 space-y-2 transition-all"
           role="region"
-          aria-label="Tray quick transport controls"
+          aria-label="Tray quick media player controls"
         >
-          <div className="flex items-start justify-between gap-2 mb-2 px-1">
-            <div className="min-w-0">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45]">
-                {playing ? 'Playing' : 'Paused'}
-              </div>
-              <div className="text-xs font-display font-semibold text-[#F3F4F6] truncate mt-0.5">
-                {currentTrack ? currentTrack.title : 'No track loaded'}
-              </div>
-              {currentTrack && (
-                <div className="text-[11px] text-[#9CA3AF] truncate">
-                  {currentTrack.artist}
-                </div>
-              )}
+          {/* Active Track Header */}
+          <div className="min-w-0 px-0.5">
+            <div className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
+              {currentTrack ? currentTrack.title : 'Ready to Play'}
             </div>
-            <button
-              type="button"
-              onClick={onStop}
-              className="p-1.5 rounded-md bg-[#171A21] border border-white/10 text-[#9CA3AF] hover:border-red-400/60 hover:text-red-400 transition-colors shrink-0"
-              title="Stop and reset to 0:00"
-              aria-label="Stop"
-            >
-              <Square className="w-3 h-3 fill-current" />
-            </button>
+            {currentTrack && (
+              <div className="text-[10px] text-[#9CA3AF] truncate">{currentTrack.artist}</div>
+            )}
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5">
-            <button
-              type="button"
-              onClick={onBack}
-              className="py-1.5 px-2 rounded-lg bg-[#171A21] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45] hover:text-[#E08E45] flex items-center justify-center gap-1 text-[11px] font-medium transition-colors"
-              title="Previous track"
-              aria-label="Previous track"
-            >
-              <SkipBack className="w-3.5 h-3.5 shrink-0" />
-              <span>Prev</span>
-            </button>
-            <button
-              type="button"
-              onClick={onTogglePlayPause}
-              className="py-1.5 px-2 rounded-lg bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] flex items-center justify-center gap-1 text-[11px] font-semibold transition-colors"
-              title={playing ? 'Pause playback' : 'Play track'}
-              aria-label={playing ? 'Pause' : 'Play'}
-            >
-              {playing ? (
-                <>
-                  <Pause className="w-3.5 h-3.5 shrink-0 fill-current" />
-                  <span>Pause</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-3.5 h-3.5 shrink-0 fill-current" />
-                  <span>Play</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onForward}
-              className="py-1.5 px-2 rounded-lg bg-[#171A21] border border-white/10 text-[#F3F4F6] hover:border-[#E08E45] hover:text-[#E08E45] flex items-center justify-center gap-1 text-[11px] font-medium transition-colors"
-              title="Next track"
-              aria-label="Next track"
-            >
-              <span>Next</span>
-              <SkipForward className="w-3.5 h-3.5 shrink-0" />
-            </button>
+          {/* Transport Row: Prev · Round Play/Pause · Next · Repeat | Volume Slider */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onBack}
+                className="p-1.5 rounded-lg text-[#D1D5DB] hover:text-white hover:bg-white/[0.08] transition-colors"
+                title="Previous track"
+                aria-label="Previous track"
+              >
+                <SkipBack className="w-4 h-4 fill-current" />
+              </button>
+              <button
+                type="button"
+                onClick={onTogglePlayPause}
+                className="w-9 h-9 rounded-full bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] flex items-center justify-center shadow-md transition-colors shrink-0"
+                title={playing ? 'Pause' : 'Play'}
+                aria-label={playing ? 'Pause' : 'Play'}
+              >
+                {playing ? (
+                  <Pause className="w-4 h-4 fill-current" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onForward}
+                className="p-1.5 rounded-lg text-[#D1D5DB] hover:text-white hover:bg-white/[0.08] transition-colors"
+                title="Next track"
+                aria-label="Next track"
+              >
+                <SkipForward className="w-4 h-4 fill-current" />
+              </button>
+              <button
+                type="button"
+                onClick={onCycleRepeat}
+                className={`p-1.5 rounded-lg border transition-colors ${
+                  repeatMode !== 'off'
+                    ? 'border-[#E08E45]/60 bg-[#E08E45]/15 text-[#E08E45]'
+                    : 'border-white/10 text-[#9CA3AF] hover:text-white'
+                }`}
+                title={`Repeat: ${repeatMode}`}
+                aria-label="Cycle repeat mode"
+              >
+                {repeatMode === 'one' ? (
+                  <Repeat1 className="w-3.5 h-3.5" />
+                ) : (
+                  <Repeat className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 pl-2 border-l border-white/10">
+              <button
+                type="button"
+                onClick={onToggleMute}
+                className="p-1 rounded text-[#D1D5DB] hover:text-white transition-colors"
+                title={muted ? 'Unmute' : 'Mute'}
+                aria-label={muted ? 'Unmute' : 'Mute'}
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX className="w-3.5 h-3.5 text-[#E08E45]" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={muted ? 0 : Math.round(volume * 100)}
+                onChange={(e) => onVolumeChange(Number(e.target.value) / 100)}
+                className="studio-slider w-16"
+                aria-label="Tray volume"
+              />
+            </div>
+          </div>
+
+          {/* Live Scrubbable Progress Bar */}
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
+              {formatClock(currentTime)}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={1000}
+              step={1}
+              value={progress}
+              disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || duration <= 0}
+              onChange={(e) => {
+                if (duration > 0) {
+                  onSeek((Number(e.target.value) / 1000) * duration);
+                }
+              }}
+              className="studio-slider flex-1"
+              aria-label="Tray playback position"
+            />
+            <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
+              {currentTrack?.isLiveStream ? 'LIVE' : formatClock(duration)}
+            </span>
           </div>
         </div>
       )}
@@ -133,7 +218,7 @@ export function TrayHoverWidget({
             ? 'bg-[#15181F] border-[#E08E45]/60 text-[#E08E45]'
             : 'bg-[#111318]/90 border-white/15 text-[#9CA3AF] hover:text-[#F3F4F6] hover:border-white/30'
         }`}
-        title="Hover for Previous / Play-Pause / Next tray controls"
+        title="Hover for mini media player controls"
         aria-label="Application tray transport controls"
       >
         <Radio className="w-4 h-4" />
