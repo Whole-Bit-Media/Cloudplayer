@@ -1,14 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Headphones,
   LogIn,
   LogOut,
   Music2,
   Pencil,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   UserCheck,
@@ -18,11 +21,10 @@ import {
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   FirebaseAuthDiagnostic,
-  HOSTED_STUDIO_URL,
   isEmbeddedIframe,
   isTauriDesktopHost,
 } from '../social/firebase';
-import { isOwnerEmail, StoredAccountProfile } from '../social/accountVault';
+import { StoredAccountProfile } from '../social/accountVault';
 import {
   MusicalTasteProfile,
   TASTE_DISCOVERY_OPTIONS,
@@ -47,6 +49,7 @@ interface AuthModalProps {
   onSignInRedirect: (loginHint?: string) => Promise<void>;
   onSignInEmail: (email: string, password: string) => Promise<void>;
   onSignUpEmail: (email: string, password: string, codename?: string) => Promise<void>;
+  onResetPassword?: (email: string) => Promise<void>;
   onSignOut: () => Promise<void>;
   onCreateLocalAccount: (username: string) => void;
   onSwitchAccount: (account: StoredAccountProfile) => void;
@@ -70,6 +73,7 @@ export function AuthModal({
   onSignInRedirect,
   onSignInEmail,
   onSignUpEmail,
+  onResetPassword,
   onSignOut,
   onCreateLocalAccount,
   onSwitchAccount,
@@ -84,9 +88,18 @@ export function AuthModal({
   const [emailMode, setEmailMode] = useState<'signin' | 'signup'>('signin');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [emailCodenameInput, setEmailCodenameInput] = useState('');
+  const [showSwitchCloudForm, setShowSwitchCloudForm] = useState(false);
+  const [formNotice, setFormNotice] = useState<{ tone: 'error' | 'success'; text: string } | null>(
+    null
+  );
   const [busy, setBusy] = useState(false);
   const [copiedHost, setCopiedHost] = useState(false);
+
+  const prevOpenRef = useRef(false);
+  const backdropMouseDownRef = useRef(false);
+  const passwordFieldRef = useRef<HTMLInputElement | null>(null);
 
   const isCloudSignedIn = Boolean(user);
   const hasActiveLocalProfile = !user && Boolean(activeAccount);
@@ -95,8 +108,12 @@ export function AuthModal({
     activeAccount?.displayName || user?.displayName || activeEmail || 'Listener';
   const activeCodename = activeAccount?.fazeHandle || myFazeHandle || 'listener';
 
+  // Only reset transient modal UI state when opening transitions false -> true
+  // (never wipe user inputs or switch tabs mid-typing when account/profile props refresh).
   useEffect(() => {
-    if (open) {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (justOpened) {
       setDraftTaste(tasteProfile);
       setStep('account');
       setCodenameInput(
@@ -105,8 +122,22 @@ export function AuthModal({
           : activeAccount?.displayName || activeAccount?.fazeHandle || myFazeHandle || ''
       );
       setEditingCodename(false);
+      setShowSwitchCloudForm(false);
+      setFormNotice(null);
+      if (!emailInput && activeAccount?.email) {
+        setEmailInput(activeAccount.email);
+      }
     }
-  }, [open, tasteProfile, needsCodenamePrompt, activeAccount?.displayName, activeAccount?.fazeHandle, myFazeHandle]);
+  }, [
+    open,
+    tasteProfile,
+    needsCodenamePrompt,
+    activeAccount?.displayName,
+    activeAccount?.fazeHandle,
+    activeAccount?.email,
+    myFazeHandle,
+    emailInput,
+  ]);
 
   if (!open) return null;
 
@@ -139,7 +170,7 @@ export function AuthModal({
     typeof window !== 'undefined' ? window.location.hostname || window.location.origin : '';
 
   const handleGooglePopup = (hint?: string) => {
-    // Invoke popup synchronously in click handler before React re-renders so browser preserves user gesture
+    setFormNotice(null);
     const promise = onSignInGoogle(hint);
     setBusy(true);
     void promise.finally(() => {
@@ -148,6 +179,7 @@ export function AuthModal({
   };
 
   const handleGoogleRedirect = () => {
+    setFormNotice(null);
     const promise = onSignInRedirect();
     setBusy(true);
     void promise.finally(() => {
@@ -179,16 +211,36 @@ export function AuthModal({
 
   const handleCreateLocal = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!localHandle.trim()) return;
-    onCreateLocalAccount(localHandle.trim());
+    const clean = localHandle.trim();
+    if (!clean) return;
+    onCreateLocalAccount(clean);
     setLocalHandle('');
-    onClose();
+    setFormNotice({
+      tone: 'success',
+      text: `Local offline profile @${clean.replace(/^@+/, '')} activated. You can still sign into a Cloud Account above anytime.`,
+    });
   };
 
   const handleEmailAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFormNotice(null);
     const cleanEmail = emailInput.trim();
-    if (!cleanEmail || !passwordInput) return;
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setFormNotice({
+        tone: 'error',
+        text: 'Please enter a valid email address first.',
+      });
+      return;
+    }
+    if (passwordInput.length < 6) {
+      setFormNotice({
+        tone: 'error',
+        text: 'Password must be at least 6 characters long.',
+      });
+      passwordFieldRef.current?.focus();
+      return;
+    }
+
     setBusy(true);
     try {
       if (emailMode === 'signup') {
@@ -197,22 +249,62 @@ export function AuthModal({
         await onSignInEmail(cleanEmail, passwordInput);
       }
       setPasswordInput('');
+      setShowSwitchCloudForm(false);
     } finally {
       setBusy(false);
     }
   };
 
+  const handleForgotPassword = async () => {
+    setFormNotice(null);
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setFormNotice({
+        tone: 'error',
+        text: 'Enter your account email address above, then click "Forgot password?".',
+      });
+      return;
+    }
+    if (!onResetPassword) return;
+    setBusy(true);
+    try {
+      await onResetPassword(cleanEmail);
+      setFormNotice({
+        tone: 'success',
+        text: `Password reset link sent to ${cleanEmail}. Check your inbox (and spam folder).`,
+      });
+    } catch {
+      // Diagnostic error surfaced via authError
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const showCloudLoginSection = !isCloudSignedIn || showSwitchCloudForm;
+
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Account and Cloud Sign-In"
       className="fixed inset-0 z-[95] bg-black/75 flex items-center justify-center p-4"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
-        className="w-full max-w-lg rounded-2xl bg-[#111318] border border-white/15 shadow-2xl overflow-hidden"
+        className="w-full max-w-lg max-h-[88vh] flex flex-col rounded-2xl bg-[#111318] border border-white/15 shadow-2xl overflow-hidden"
+        onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-white/[0.08] bg-[#14171E] flex items-center justify-between gap-3">
+        <div className="px-5 py-4 border-b border-white/[0.08] bg-[#14171E] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             {step === 'taste' ? (
               <Headphones className="w-4 h-4 text-[#E08E45] shrink-0" />
@@ -225,9 +317,9 @@ export function AuthModal({
                   ? 'Choose Your UI Codename'
                   : step === 'taste'
                     ? 'What Do You Like to Hear?'
-                    : isCloudSignedIn || hasActiveLocalProfile
-                      ? 'Account & UI Codename'
-                      : 'Sign In & Profiles'}
+                    : isCloudSignedIn
+                      ? 'Cloud Account & UI Codename'
+                      : 'Sign In & Cloud Account'}
               </h2>
               <p className="text-[11px] text-[#9CA3AF] truncate">
                 {needsCodenamePrompt
@@ -235,10 +327,10 @@ export function AuthModal({
                   : step === 'taste'
                     ? 'Tells the player what to spin automatically for your listening pleasure.'
                     : isCloudSignedIn
-                      ? `Signed into Google as ${activeEmail || activeDisplay} · @${activeCodename}`
+                      ? `Cloud signed in as ${activeEmail || activeDisplay} · @${activeCodename}`
                       : hasActiveLocalProfile
-                        ? `Using local codename @${activeAccount!.fazeHandle}`
-                        : 'Sign in with Google or set an instant UI codename profile'}
+                        ? `Local offline profile @${activeAccount!.fazeHandle} — sign into Cloud below`
+                        : 'Sign in with Email & Password for Cloud sync and live Jams'}
               </p>
             </div>
           </div>
@@ -247,7 +339,7 @@ export function AuthModal({
               <button
                 type="button"
                 onClick={() => setStep((s) => (s === 'taste' ? 'account' : 'taste'))}
-                className="px-2.5 py-1 rounded-md bg-[#181B22] border border-white/10 text-[11px] text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors whitespace-nowrap"
+                className="px-2.5 py-1 rounded-md bg-[#181B22] border border-white/15 text-[11px] text-[#E5E7EB] hover:text-[#E08E45] hover:border-[#E08E45]/50 transition-colors whitespace-nowrap"
               >
                 {step === 'taste' ? 'Account' : 'Musical Taste'}
               </button>
@@ -263,9 +355,9 @@ export function AuthModal({
           </div>
         </div>
 
-        <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto text-xs">
+        <div className="p-5 space-y-4 flex-1 min-h-0 overflow-y-auto text-xs">
           {needsCodenamePrompt ? (
-            /* First-Time Sign-In Codename Setup (skipped automatically for terence.r.daniels@gmail.com) */
+            /* First-Time Sign-In Codename Setup */
             <form onSubmit={(e) => void handleCodenameSubmit(e)} className="space-y-4">
               <div className="rounded-xl bg-[#E08E45]/12 border border-[#E08E45]/40 p-3.5 space-y-1.5">
                 <div className="font-semibold text-[#F3F4F6]">
@@ -278,10 +370,10 @@ export function AuthModal({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[11px] font-semibold text-[#D1D5DB]">
+                <label className="block text-[11px] font-semibold text-[#E5E7EB]">
                   Your UI Codename
                 </label>
-                <div className="flex items-center rounded-lg bg-[#0B0C0E] border border-white/15 focus-within:border-[#E08E45] px-3 py-2">
+                <div className="flex items-center rounded-lg bg-[#0E131D] border border-white/25 focus-within:border-[#E08E45] px-3 py-2">
                   <span className="font-mono text-[#E08E45] mr-1.5">@</span>
                   <input
                     type="text"
@@ -291,7 +383,7 @@ export function AuthModal({
                     value={codenameInput}
                     onChange={(e) => setCodenameInput(e.target.value)}
                     placeholder="e.g. velvetwave, nightowl, nova…"
-                    className="flex-1 bg-transparent text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none font-mono"
+                    className="flex-1 bg-transparent text-xs text-white placeholder-[#94A3B8] focus:outline-none font-mono"
                   />
                 </div>
               </div>
@@ -300,7 +392,7 @@ export function AuthModal({
                 <button
                   type="submit"
                   disabled={busy || !codenameInput.trim()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-xs font-semibold disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-xs font-semibold disabled:opacity-45"
                 >
                   <Check className="w-3.5 h-3.5" />
                   <span>{busy ? 'Saving…' : 'Save Codename & Enter'}</span>
@@ -438,20 +530,20 @@ export function AuthModal({
             </div>
           ) : (
             <>
-              {/* Active Session Card (Google Cloud or Local Profile — ALWAYS includes working Sign Out) */}
+              {/* Active Session Card — clearly separates Cloud Signed-In vs Local Offline Profile */}
               {(isCloudSignedIn || hasActiveLocalProfile) && (
                 <div
-                  className={`rounded-xl p-4 space-y-3 border ${
+                  className={`rounded-xl p-3.5 space-y-2.5 border ${
                     isCloudSignedIn
                       ? 'bg-emerald-500/10 border-emerald-400/35'
-                      : 'bg-[#E08E45]/10 border-[#E08E45]/35'
+                      : 'bg-amber-500/10 border-amber-400/35'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <UserCheck
                         className={`w-5 h-5 shrink-0 ${
-                          isCloudSignedIn ? 'text-emerald-400' : 'text-[#E08E45]'
+                          isCloudSignedIn ? 'text-emerald-400' : 'text-amber-300'
                         }`}
                       />
                       <div className="min-w-0">
@@ -460,21 +552,33 @@ export function AuthModal({
                         </div>
                         <div
                           className={`text-[11px] font-mono truncate ${
-                            isCloudSignedIn ? 'text-emerald-300' : 'text-[#F5CFA0]'
+                            isCloudSignedIn ? 'text-emerald-300' : 'text-amber-200'
                           }`}
                         >
-                          @{activeCodename} · {isCloudSignedIn ? 'Google Cloud Synced' : 'Local Profile'}
+                          @{activeCodename} ·{' '}
+                          {isCloudSignedIn ? 'Cloud Signed In' : 'Local Only (Not Signed Into Cloud)'}
                         </div>
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {isCloudSignedIn && (
+                        <button
+                          type="button"
+                          onClick={() => setShowSwitchCloudForm((v) => !v)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#E5E7EB] hover:text-[#E08E45]"
+                          title="Sign into a different cloud account"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>{showSwitchCloudForm ? 'Hide Switch' : 'Switch Cloud'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
                           setCodenameInput(activeAccount?.displayName || activeCodename);
                           setEditingCodename((v) => !v);
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#E5E7EB] hover:text-white"
                         title="Edit your UI codename"
                       >
                         <Pencil className="w-3 h-3" />
@@ -482,11 +586,14 @@ export function AuthModal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void onSignOut()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white hover:border-red-400/50"
+                        onClick={() => {
+                          setFormNotice(null);
+                          void onSignOut();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#181B22] border border-white/15 text-[#E5E7EB] hover:text-white hover:border-red-400/50"
                       >
                         <LogOut className="w-3.5 h-3.5" />
-                        <span>Sign Out</span>
+                        <span>{isCloudSignedIn ? 'Sign Out' : 'Clear Local'}</span>
                       </button>
                     </div>
                   </div>
@@ -496,7 +603,7 @@ export function AuthModal({
                       onSubmit={(e) => void handleCodenameSubmit(e)}
                       className="flex items-center gap-2 pt-2 border-t border-white/10"
                     >
-                      <div className="flex-1 flex items-center rounded-lg bg-[#0B0C0E] border border-white/15 focus-within:border-[#E08E45] px-2.5 py-1.5">
+                      <div className="flex-1 flex items-center rounded-lg bg-[#0E131D] border border-white/25 focus-within:border-[#E08E45] px-2.5 py-1.5">
                         <span className="font-mono text-[#E08E45] mr-1">@</span>
                         <input
                           type="text"
@@ -505,13 +612,13 @@ export function AuthModal({
                           value={codenameInput}
                           onChange={(e) => setCodenameInput(e.target.value)}
                           placeholder="New UI codename…"
-                          className="flex-1 bg-transparent text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none font-mono"
+                          className="flex-1 bg-transparent text-xs text-white placeholder-[#94A3B8] focus:outline-none font-mono"
                         />
                       </div>
                       <button
                         type="submit"
                         disabled={busy || !codenameInput.trim()}
-                        className="px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59] disabled:opacity-40"
+                        className="px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59] disabled:opacity-45"
                       >
                         Save
                       </button>
@@ -520,244 +627,321 @@ export function AuthModal({
                 </div>
               )}
 
-              {/* Cloud Sign-In (Email & Password works natively inside Desktop App + Google Sign-In) */}
-              {!isCloudSignedIn && (
+              {/* Section 1: Native Cloud Account (Email & Password) */}
+              {showCloudLoginSection && (
                 <div className="space-y-3">
-                  {/* Email & Password Firebase Cloud Sign-In (Works 100% natively in Desktop App without popups) */}
-                  <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-2.5">
+                  <div className="rounded-xl bg-[#151821] border border-white/15 p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="font-semibold text-[#F3F4F6]">
+                      <div className="font-semibold text-[#F8FAFC]">
                         1. Cloud Account (Email &amp; Password)
                       </div>
-                      <div className="inline-flex rounded-lg bg-[#0B0C0E] border border-white/10 p-0.5 text-[11px]">
+                      <div className="inline-flex rounded-lg bg-[#0B0C0E] border border-white/15 p-0.5 text-[11px]">
                         <button
                           type="button"
-                          onClick={() => setEmailMode('signin')}
-                          className={`px-2 py-0.5 rounded-md transition-colors ${
+                          onClick={() => {
+                            setEmailMode('signin');
+                            setFormNotice(null);
+                            onClearAuthError();
+                          }}
+                          className={`px-2.5 py-1 rounded-md transition-colors ${
                             emailMode === 'signin'
                               ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                              : 'text-[#9CA3AF] hover:text-white'
+                              : 'text-[#CBD5E1] hover:text-white'
                           }`}
                         >
                           Sign In
                         </button>
                         <button
                           type="button"
-                          onClick={() => setEmailMode('signup')}
-                          className={`px-2 py-0.5 rounded-md transition-colors ${
+                          onClick={() => {
+                            setEmailMode('signup');
+                            setFormNotice(null);
+                            onClearAuthError();
+                          }}
+                          className={`px-2.5 py-1 rounded-md transition-colors ${
                             emailMode === 'signup'
                               ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                              : 'text-[#9CA3AF] hover:text-white'
+                              : 'text-[#CBD5E1] hover:text-white'
                           }`}
                         >
                           Create Account
                         </button>
                       </div>
                     </div>
-                    <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-                      Works directly inside the Windows desktop app and browser with full cloud sync &amp; live Jams — no popup required.
+
+                    <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
+                      Works natively inside the Windows desktop app and browser with full Cloud
+                      sync, live Jams, and direct drops — no browser popups needed.
                     </p>
-                    <form onSubmit={(e) => void handleEmailAuthSubmit(e)} className="space-y-2">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+
+                    <form
+                      noValidate
+                      onSubmit={(e) => void handleEmailAuthSubmit(e)}
+                      className="space-y-2.5"
+                    >
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="fazer-auth-email"
+                          className="block text-[11px] font-semibold text-[#E5E7EB]"
+                        >
+                          Email Address
+                        </label>
                         <input
+                          id="fazer-auth-email"
                           type="email"
-                          required
                           autoComplete="email"
                           value={emailInput}
-                          onChange={(e) => setEmailInput(e.target.value)}
-                          placeholder="Email address…"
-                          className="rounded-lg bg-[#0B0C0E] border border-white/15 focus:border-[#E08E45] px-2.5 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none"
-                        />
-                        <input
-                          type="password"
-                          required
-                          minLength={6}
-                          autoComplete={emailMode === 'signup' ? 'new-password' : 'current-password'}
-                          value={passwordInput}
-                          onChange={(e) => setPasswordInput(e.target.value)}
-                          placeholder="Password (6+ chars)…"
-                          className="rounded-lg bg-[#0B0C0E] border border-white/15 focus:border-[#E08E45] px-2.5 py-2 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none"
+                          onChange={(e) => {
+                            setEmailInput(e.target.value);
+                            if (formNotice) setFormNotice(null);
+                          }}
+                          placeholder="you@example.com"
+                          className="w-full rounded-lg bg-[#0E131D] border border-white/25 focus:border-[#E08E45] px-3 py-2 text-xs text-white placeholder-[#94A3B8] focus:outline-none"
                         />
                       </div>
-                      {emailMode === 'signup' && (
-                        <div className="flex items-center rounded-lg bg-[#0B0C0E] border border-white/15 focus-within:border-[#E08E45] px-2.5 py-1.5">
-                          <span className="font-mono text-[#E08E45] mr-1">@</span>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="fazer-auth-password"
+                            className="block text-[11px] font-semibold text-[#E5E7EB]"
+                          >
+                            Password (6+ characters)
+                          </label>
+                          {emailMode === 'signin' && onResetPassword && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleForgotPassword()}
+                              className="text-[11px] text-[#E08E45] hover:underline disabled:opacity-50"
+                            >
+                              Forgot password?
+                            </button>
+                          )}
+                        </div>
+                        <div className="relative flex items-center">
                           <input
-                            type="text"
-                            maxLength={24}
-                            value={emailCodenameInput}
-                            onChange={(e) => setEmailCodenameInput(e.target.value)}
-                            placeholder="Optional UI codename…"
-                            className="flex-1 bg-transparent text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none font-mono"
+                            ref={passwordFieldRef}
+                            id="fazer-auth-password"
+                            type={showPassword ? 'text' : 'password'}
+                            autoComplete={
+                              emailMode === 'signup' ? 'new-password' : 'current-password'
+                            }
+                            value={passwordInput}
+                            onChange={(e) => {
+                              setPasswordInput(e.target.value);
+                              if (formNotice) setFormNotice(null);
+                            }}
+                            placeholder="Enter password (minimum 6 characters)"
+                            className="w-full rounded-lg bg-[#0E131D] border border-white/25 focus:border-[#E08E45] pl-3 pr-9 py-2 text-xs text-white placeholder-[#94A3B8] focus:outline-none"
                           />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((v) => !v)}
+                            className="absolute right-2.5 p-1 text-[#CBD5E1] hover:text-white"
+                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                            title={showPassword ? 'Hide password' : 'Show password'}
+                          >
+                            {showPassword ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {emailMode === 'signup' && (
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="fazer-auth-codename"
+                            className="block text-[11px] font-semibold text-[#E5E7EB]"
+                          >
+                            UI Codename (optional)
+                          </label>
+                          <div className="flex items-center rounded-lg bg-[#0E131D] border border-white/25 focus-within:border-[#E08E45] px-3 py-2">
+                            <span className="font-mono text-[#E08E45] mr-1">@</span>
+                            <input
+                              id="fazer-auth-codename"
+                              type="text"
+                              maxLength={24}
+                              value={emailCodenameInput}
+                              onChange={(e) => setEmailCodenameInput(e.target.value)}
+                              placeholder="e.g. terry, nightowl…"
+                              className="flex-1 bg-transparent text-xs text-white placeholder-[#94A3B8] focus:outline-none font-mono"
+                            />
+                          </div>
                         </div>
                       )}
+
+                      {formNotice && (
+                        <div
+                          className={`rounded-lg px-3 py-2 text-[11px] border ${
+                            formNotice.tone === 'error'
+                              ? 'bg-red-500/15 border-red-400/40 text-red-100'
+                              : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-100'
+                          }`}
+                        >
+                          {formNotice.text}
+                        </div>
+                      )}
+
+                      {/* Live Firebase Auth Error Diagnostic — shown directly inside Section 1 */}
+                      {authError && (
+                        <div className="rounded-xl bg-[#261614] border border-red-500/45 p-3 space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-red-200 font-semibold">
+                              <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
+                              <span>{authError.title}</span>
+                              <span className="font-mono text-[10px] text-red-300/80">
+                                ({authError.code})
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={onClearAuthError}
+                              className="text-red-300/70 hover:text-white"
+                              aria-label="Dismiss auth error"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-red-100/90 leading-relaxed">
+                            {authError.detail}
+                          </p>
+                          <p className="text-[11px] text-amber-200 leading-relaxed">
+                            {authError.actionHint}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            {authError.consoleUrl && (
+                              <button
+                                type="button"
+                                onClick={() => void openExternalUrl(authError.consoleUrl!)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] text-[11px] font-semibold hover:bg-[#EB9F59]"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Open Firebase Sign-In Settings</span>
+                              </button>
+                            )}
+                            {inIframe && !isTauri && (
+                              <a
+                                href={window.location.href}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1E2430] border border-[#E08E45]/50 text-[#E08E45] text-[11px] font-semibold"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Open Full Tab</span>
+                              </a>
+                            )}
+                            {authError.currentHost && (
+                              <button
+                                type="button"
+                                onClick={handleCopyHost}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/35 border border-white/15 text-[11px] font-mono text-[#F3F4F6] hover:border-white/30"
+                              >
+                                {copiedHost ? (
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3 h-3 text-[#9CA3AF]" />
+                                )}
+                                <span>{copiedHost ? 'Copied!' : authError.currentHost}</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
                       <button
                         type="submit"
-                        disabled={busy || !emailInput.trim() || passwordInput.length < 6}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors disabled:opacity-45"
+                        disabled={busy}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors disabled:opacity-60"
                       >
                         <LogIn className="w-3.5 h-3.5" />
                         <span>
                           {busy
-                            ? 'Signing in…'
+                            ? emailMode === 'signup'
+                              ? 'Creating Account…'
+                              : 'Signing In…'
                             : emailMode === 'signup'
                               ? 'Create Cloud Account'
-                              : 'Sign In with Email'}
+                              : 'Sign In to Cloud'}
                         </span>
                       </button>
                     </form>
                   </div>
 
-                  {/* Google OAuth Sign-In */}
-                  <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-2.5">
-                    <div className="font-semibold text-[#F3F4F6]">
-                      2. Sign In with Google
-                    </div>
-                    <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-                      {isTauri
-                        ? 'Windows WebView2 blocks Google OAuth popups on tauri.localhost. Use Email & Password above right inside the app, or open the live web studio in Chrome/Edge.'
-                        : inIframe
-                          ? 'Sign in with Google for cloud sync & live Jams. First-time users will pick a UI codename right after signing in.'
-                          : 'Sign in with Google to sync cloud profiles and live Jams. First-time sign-ins choose a UI codename.'}
-                    </p>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {!isTauri ? (
-                        <>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleGooglePopup()}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1E2430] border border-[#E08E45]/60 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-50"
-                          >
-                            <LogIn className="w-3.5 h-3.5" />
-                            <span>{busy ? 'Opening Google…' : 'Sign In with Google'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleGoogleRedirect()}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#E5E7EB] hover:text-white disabled:opacity-50"
-                          >
-                            <span>Redirect Sign-In</span>
-                          </button>
-                          {inIframe && (
-                            <a
-                              href={window.location.href}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-[#E08E45]/45 text-[#E08E45] hover:bg-[#E08E45]/15"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Open Full Tab</span>
-                            </a>
-                          )}
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void openExternalUrl(HOSTED_STUDIO_URL)}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1E2430] border border-[#E08E45]/60 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors"
+                  {/* Section 2: Google Sign-In (standard web browsers only — hidden in Tauri desktop where WebView2 blocks Google OAuth popups) */}
+                  {!isTauri && (
+                    <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-2.5">
+                      <div className="font-semibold text-[#F3F4F6]">2. Sign In with Google</div>
+                      <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
+                        Sign in with Google for cloud sync &amp; live Jams. First-time users will
+                        pick a UI codename right after signing in.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleGooglePopup()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1E2430] border border-[#E08E45]/60 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-50"
+                        >
+                          <LogIn className="w-3.5 h-3.5" />
+                          <span>{busy ? 'Opening Google…' : 'Sign In with Google'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleGoogleRedirect()}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#E5E7EB] hover:text-white disabled:opacity-50"
+                        >
+                          <span>Redirect Sign-In</span>
+                        </button>
+                        {inIframe && (
+                          <a
+                            href={window.location.href}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-[#E08E45]/45 text-[#E08E45] hover:bg-[#E08E45]/15"
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
-                            <span>Open Web Studio in Chrome / Edge</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleGooglePopup()}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1C212C] border border-white/10 text-[#D1D5DB] hover:text-white"
-                          >
-                            <span>Try In-App Popup</span>
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Live Error Diagnostic Card */}
-              {authError && !user && (
-                <div className="rounded-xl bg-[#261614] border border-red-500/40 p-3.5 space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 text-red-200 font-semibold">
-                      <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                      <span>{authError.title}</span>
-                      <span className="font-mono text-[10px] text-red-300/80">
-                        ({authError.code})
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={onClearAuthError}
-                      className="text-red-300/70 hover:text-white"
-                      aria-label="Dismiss auth error"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-red-100/85 leading-relaxed">{authError.detail}</p>
-                  <p className="text-[11px] text-amber-200/90 leading-relaxed">
-                    {authError.actionHint}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {inIframe && (
-                      <a
-                        href={window.location.href}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#E08E45] text-[#0B0C0E] text-[11px] font-semibold"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        <span>Open in Full Tab for Google Sign-In</span>
-                      </a>
-                    )}
-                    {authError.currentHost && (
-                      <button
-                        type="button"
-                        onClick={handleCopyHost}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-black/35 border border-white/15 text-[11px] font-mono text-[#F3F4F6] hover:border-white/30"
-                      >
-                        {copiedHost ? (
-                          <Check className="w-3 h-3 text-emerald-400" />
-                        ) : (
-                          <Copy className="w-3 h-3 text-[#9CA3AF]" />
+                            <span>Open Full Tab</span>
+                          </a>
                         )}
-                        <span>{copiedHost ? 'Copied!' : authError.currentHost}</span>
-                      </button>
-                    )}
-                  </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Instant Local UI Codename Profile / Switcher */}
+              {/* Offline Local UI Codename Profile / Switcher */}
               <div className="rounded-xl bg-[#151821] border border-white/[0.08] p-4 space-y-3">
-                <div className="font-semibold text-[#F3F4F6]">
-                  {isCloudSignedIn || hasActiveLocalProfile
-                    ? 'Switch or Add UI Codename Profile'
-                    : '3. Instant UI Codename Profile'}
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[#F3F4F6]">
+                    {isTauri ? '2.' : '3.'} Offline Local UI Codename Profile
+                  </div>
+                  <p className="text-[11px] text-[#9CA3AF]">
+                    Stored only on this device for solo playback (does not sign into Cloud).
+                  </p>
                 </div>
                 <form onSubmit={handleCreateLocal} className="flex items-center gap-2">
-                  <div className="flex-1 flex items-center rounded-lg bg-[#0B0C0E] border border-white/15 focus-within:border-[#E08E45] px-2.5 py-1.5">
+                  <div className="flex-1 flex items-center rounded-lg bg-[#0E131D] border border-white/20 focus-within:border-[#E08E45] px-2.5 py-1.5">
                     <span className="font-mono text-[#E08E45] mr-1">@</span>
                     <input
                       type="text"
                       maxLength={24}
                       value={localHandle}
                       onChange={(e) => setLocalHandle(e.target.value)}
-                      placeholder="Enter a UI codename…"
-                      className="flex-1 bg-transparent text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none font-mono"
+                      placeholder="Enter a local codename…"
+                      className="flex-1 bg-transparent text-xs text-white placeholder-[#94A3B8] focus:outline-none font-mono"
                     />
                   </div>
                   <button
                     type="submit"
                     disabled={!localHandle.trim()}
-                    className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1E2430] border border-[#E08E45]/60 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-40 whitespace-nowrap"
+                    className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1E2430] border border-[#E08E45]/60 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors disabled:opacity-45 whitespace-nowrap"
                   >
-                    Use Codename
+                    Use Local
                   </button>
                 </form>
 
@@ -774,27 +958,40 @@ export function AuthModal({
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
                               isCurrent
                                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#F3F4F6]'
-                                : 'bg-[#0B0C0E] border-white/10 text-[#9CA3AF]'
+                                : 'bg-[#0B0C0E] border-white/10 text-[#CBD5E1]'
                             }`}
                           >
                             <button
                               type="button"
                               onClick={() => {
+                                if (isTauri && acc.kind === 'google' && acc.uid !== user?.uid) {
+                                  // Prefill email for native desktop Cloud sign-in instead of closing modal or firing a blocked popup
+                                  if (acc.email) {
+                                    setEmailInput(acc.email);
+                                  }
+                                  setEmailMode('signin');
+                                  setShowSwitchCloudForm(true);
+                                  setFormNotice({
+                                    tone: 'success',
+                                    text: `Enter your password above to sign into ${acc.email || `@${acc.fazeHandle}`}.`,
+                                  });
+                                  window.setTimeout(() => passwordFieldRef.current?.focus(), 30);
+                                  return;
+                                }
                                 onSwitchAccount(acc);
-                                onClose();
                               }}
                               className="flex items-center gap-1 hover:text-white"
                             >
                               <span className="font-mono text-[#E08E45]">@{acc.fazeHandle}</span>
-                              <span className="text-[10px] text-[#6B7280]">
-                                ({acc.kind === 'google' ? 'Google' : 'Local'})
+                              <span className="text-[10px] text-[#9CA3AF]">
+                                ({acc.kind === 'google' ? 'Cloud' : 'Local'})
                               </span>
                             </button>
                             {!isCurrentCloud && (
                               <button
                                 type="button"
                                 onClick={() => onRemoveAccount(acc.id)}
-                                className="text-[#6B7280] hover:text-red-400 ml-0.5"
+                                className="text-[#9CA3AF] hover:text-red-400 ml-0.5"
                                 title="Remove saved profile"
                               >
                                 ×

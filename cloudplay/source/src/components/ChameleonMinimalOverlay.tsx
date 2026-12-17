@@ -1265,7 +1265,7 @@ export function ChameleonMinimalOverlay({
                         onPullGlassFullscreen();
                       }}
                       className="p-1 rounded-md bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[#F3F4F6] transition-colors"
-                      title="Pull to Full Screen in Glass (flashes briefly in front if Behind Windows) & dock floaters on opposite sides"
+                      title="Pull to Full Screen in Glass & dock floaters on opposite sides"
                       aria-label="Pull to Full Screen in Glass"
                     >
                       <Maximize2 className="w-3 h-3" />
@@ -1569,7 +1569,7 @@ export function ChameleonMinimalOverlay({
                   type="button"
                   onClick={onPullGlassFullscreen}
                   className="px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[#E5E7EB] inline-flex items-center gap-1 text-[11px] whitespace-nowrap transition-colors"
-                  title="Pull to Full Screen in Glass (flashes briefly in front if Behind Windows)"
+                  title="Pull to Full Screen in Glass"
                 >
                   <Maximize2 className="w-3 h-3" />
                   <span>Full Glass</span>

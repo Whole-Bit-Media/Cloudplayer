@@ -138,6 +138,7 @@ import {
   describeFirebaseAuthError,
   FirebaseAuthDiagnostic,
   isTauriDesktopHost,
+  resetPasswordWithEmail,
   resolveGoogleRedirectSignIn,
   signInWithEmail,
   signInWithGoogle,
@@ -469,9 +470,7 @@ export default function App() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  const [glassFlashActive, setGlassFlashActive] = useState(false);
   const [glassFullscreenPullToken, setGlassFullscreenPullToken] = useState(0);
-  const glassFlashTimerRef = useRef<number | null>(null);
   const glassEnteredBrowserFullscreenRef = useRef(false);
 
   const [activeStreamInvite, setActiveStreamInvite] = useState<WindowStreamInvite | null>(null);
@@ -928,25 +927,10 @@ export default function App() {
     socialSettings.chameleonClickThrough,
   ]);
 
-  const triggerGlassFrontFlashEffect = useCallback(
-    (layer: ChameleonLayer) => {
-      if (glassFlashTimerRef.current !== null) {
-        window.clearTimeout(glassFlashTimerRef.current);
-      }
-      setGlassFlashActive(true);
-      setGlassFullscreenPullToken((n) => n + 1);
-      glassFlashTimerRef.current = window.setTimeout(() => {
-        glassFlashTimerRef.current = null;
-        setGlassFlashActive(false);
-      }, 950);
-      showNotice(
-        layer === 'bottom'
-          ? 'Glass Full Screen — flashed in front, settling behind windows'
-          : 'Glass Full Screen active'
-      );
-    },
-    [showNotice]
-  );
+  const notifyGlassFullscreenActive = useCallback(() => {
+    setGlassFullscreenPullToken((n) => n + 1);
+    showNotice('Glass Full Screen active');
+  }, [showNotice]);
 
   const requestGlassBrowserFullscreen = useCallback(() => {
     if (isRunningInTauri()) return;
@@ -977,18 +961,12 @@ export default function App() {
         layer: socialSettings.chameleonLayer,
         clickThrough: socialSettings.chameleonClickThrough,
         pullFullscreen: enteringGlass,
-        flashFront: enteringGlass,
       });
     }
 
     if (enteringGlass) {
-      triggerGlassFrontFlashEffect(socialSettings.chameleonLayer);
+      notifyGlassFullscreenActive();
     } else if (exitingGlass) {
-      if (glassFlashTimerRef.current !== null) {
-        window.clearTimeout(glassFlashTimerRef.current);
-        glassFlashTimerRef.current = null;
-      }
-      setGlassFlashActive(false);
       if (glassEnteredBrowserFullscreenRef.current && document.fullscreenElement) {
         glassEnteredBrowserFullscreenRef.current = false;
         void document.exitFullscreen().catch(() => {});
@@ -998,7 +976,7 @@ export default function App() {
     socialSettings.chameleonEnabled,
     socialSettings.chameleonLayer,
     socialSettings.chameleonClickThrough,
-    triggerGlassFrontFlashEffect,
+    notifyGlassFullscreenActive,
   ]);
 
   // Firebase Auth listener + Redirect Sign-In completion + Multi-Account Vault sync
@@ -2104,6 +2082,22 @@ export default function App() {
         setAuthError(diag);
         setAuthModalOpen(true);
         showNotice(`${diag.title} (${diag.code})`, 'warning');
+      }
+    },
+    [showNotice]
+  );
+
+  const handleResetPassword = useCallback(
+    async (email: string) => {
+      setAuthError(null);
+      try {
+        await resetPasswordWithEmail(email);
+        showNotice(`Password reset email sent to ${email}`);
+      } catch (err) {
+        const diag = describeFirebaseAuthError(err);
+        setAuthError(diag);
+        showNotice(`${diag.title} (${diag.code})`, 'warning');
+        throw err;
       }
     },
     [showNotice]
@@ -4423,9 +4417,8 @@ export default function App() {
         layer: targetLayer,
         clickThrough: targetClickThrough,
         pullFullscreen: true,
-        flashFront: true,
       });
-      triggerGlassFrontFlashEffect(targetLayer);
+      notifyGlassFullscreenActive();
     },
     [
       socialSettings.chameleonEnabled,
@@ -4433,7 +4426,7 @@ export default function App() {
       socialSettings.chameleonClickThrough,
       requestGlassBrowserFullscreen,
       handleUpdateSocialSettings,
-      triggerGlassFrontFlashEffect,
+      notifyGlassFullscreenActive,
     ]
   );
 
@@ -4894,22 +4887,24 @@ export default function App() {
             }`}
             title={
               isSignedInSession
-                ? `Logged on as ${user?.email || activeAccount?.email || `@${activeLibraryUsername || myFazeHandle}`} — edit UI codename or switch account`
-                : 'Sign in with Google or set a UI codename profile'
+                ? `Cloud signed in as ${user?.email || `@${activeLibraryUsername || myFazeHandle}`} — manage account or switch`
+                : activeAccount
+                  ? `Local profile @${activeAccount.fazeHandle} (not signed into Cloud) — click to sign in`
+                  : 'Sign in with Email & Password for Cloud sync and live Jams'
             }
           >
             {isSignedInSession ? (
               <>
                 <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono text-[11px] max-w-[82px] sm:max-w-[104px] truncate">
-                  @{activeLibraryUsername || myFazeHandle || 'Online'}
+                <span className="font-mono text-[11px] max-w-[96px] sm:max-w-[120px] truncate">
+                  Cloud · @{activeLibraryUsername || myFazeHandle || 'Online'}
                 </span>
               </>
             ) : (
               <>
                 <LogIn className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline">
-                  {activeAccount ? `@${activeAccount.fazeHandle}` : 'Sign In'}
+                <span className="hidden xl:inline max-w-[130px] truncate">
+                  {activeAccount ? `Sign In · @${activeAccount.fazeHandle}` : 'Sign In'}
                 </span>
                 <span className="xl:hidden">Sign In</span>
               </>
@@ -6315,6 +6310,7 @@ export default function App() {
                 activeAccount={activeAccount}
                 onSignIn={handleSignIn}
                 onSignInRedirect={handleSignInRedirect}
+                onOpenAuthModal={() => setAuthModalOpen(true)}
                 onClearAuthError={() => setAuthError(null)}
                 onSignOut={handleSignOut}
                 onSwitchAccount={handleSwitchAccount}
@@ -7179,14 +7175,6 @@ export default function App() {
         />
       )}
 
-      {/* Brief Front-Flash Edge Gleam when pulling into Full Screen Glass */}
-      {glassFlashActive && socialSettings.chameleonEnabled && (
-        <div
-          aria-hidden="true"
-          className="fixed inset-0 z-[92] pointer-events-none fazer-glass-flash-ring"
-        />
-      )}
-
       {/* Chameleon Transparent Rim-Gleam Desktop Fixture HUD (Full Chameleon mode — high-contrast Play Mode + Dual Panels button) */}
       {socialSettings.chameleonEnabled && !compactChameleon && (
         <div
@@ -7266,7 +7254,7 @@ export default function App() {
                 type="button"
                 onClick={() => handlePullGlassFullscreen()}
                 className="px-2 py-0.5 rounded bg-white/[0.08] border border-white/15 text-[10px] font-semibold text-[#F3F4F6] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-                title="Pull to Full Screen in Glass (flashes briefly in front if Behind Windows)"
+                title="Pull to Full Screen in Glass"
               >
                 <Maximize2 className="w-3 h-3" />
                 <span>Full Glass</span>
@@ -7513,6 +7501,7 @@ export default function App() {
         onSignInRedirect={handleSignInRedirect}
         onSignInEmail={handleSignInEmail}
         onSignUpEmail={handleSignUpEmail}
+        onResetPassword={handleResetPassword}
         onSignOut={handleSignOut}
         onCreateLocalAccount={handleCreateLocalAccount}
         onSwitchAccount={handleSwitchAccount}
@@ -8763,12 +8752,12 @@ export default function App() {
         onNotify={(msg, tone) => showNotice(msg, tone === 'warn' ? 'warning' : 'info')}
       />
 
-      {/* Window Edge-Snapping Zones (disabled during fullscreen or Chameleon glass so edge rails never block clicks below the glass) */}
+      {/* Window Edge-Snapping Zones (stays active in Parti mode; disabled only during native fullscreen or Chameleon glass) */}
       <WindowEdgeSnapper
         snapEdge={snapEdge}
         onChangeSnapEdge={setSnapEdge}
         onNotify={(msg) => showNotice(msg, 'info')}
-        disabled={nativeFullscreen || miniVisualsFullscreen || socialSettings.chameleonEnabled}
+        disabled={nativeFullscreen || socialSettings.chameleonEnabled}
       />
 
       {/* Bottom-Center Hover-Reveal Parti Tab (drops half-screen blind over upper UI so lower player stays interactive) */}

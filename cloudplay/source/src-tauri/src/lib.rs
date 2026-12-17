@@ -3,9 +3,7 @@ mod history;
 mod loopback;
 mod taskbar;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::RwLock;
 
@@ -23,7 +21,6 @@ struct PreGlassWindowBounds {
     fullscreen: bool,
 }
 
-static GLASS_FLASH_GEN: AtomicU64 = AtomicU64::new(0);
 static PRE_GLASS_BOUNDS: OnceLock<Mutex<Option<PreGlassWindowBounds>>> = OnceLock::new();
 
 fn pre_glass_bounds_slot() -> &'static Mutex<Option<PreGlassWindowBounds>> {
@@ -66,10 +63,8 @@ fn set_chameleon_window(
     layer: String,
     click_through: bool,
     pull_fullscreen: Option<bool>,
-    flash_front: Option<bool>,
 ) -> Result<(), String> {
     let currently_decorated = window.is_decorated().unwrap_or(!enabled);
-    let flash_gen = GLASS_FLASH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     if enabled {
         // Snapshot pre-glass window bounds once so exiting Glass restores the previous desktop frame
@@ -113,46 +108,18 @@ fn set_chameleon_window(
             }
         }
 
-        let should_flash = flash_front.unwrap_or(false);
-        if should_flash && layer != "top" {
-            // Brief flash in front of all windows so the user sees Glass Full Screen appear before it settles behind
-            let _ = window.set_always_on_bottom(false);
-            let _ = window.set_always_on_top(true);
-            let _ = window.show();
-            let _ = window.set_focus();
-
-            let win_clone = window.clone();
-            let target_layer = layer.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(950)).await;
-                if GLASS_FLASH_GEN.load(Ordering::SeqCst) != flash_gen {
-                    return;
-                }
-                let _ = win_clone.set_always_on_top(false);
-                if target_layer == "bottom" {
-                    let _ = win_clone.set_always_on_bottom(true);
-                } else {
-                    let _ = win_clone.set_always_on_bottom(false);
-                }
-            });
-        } else {
-            match layer.as_str() {
-                "top" => {
-                    let _ = window.set_always_on_bottom(false);
-                    let _ = window.set_always_on_top(true);
-                    if should_flash {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                }
-                "bottom" => {
-                    let _ = window.set_always_on_top(false);
-                    let _ = window.set_always_on_bottom(true);
-                }
-                _ => {
-                    let _ = window.set_always_on_top(false);
-                    let _ = window.set_always_on_bottom(false);
-                }
+        match layer.as_str() {
+            "top" => {
+                let _ = window.set_always_on_bottom(false);
+                let _ = window.set_always_on_top(true);
+            }
+            "bottom" => {
+                let _ = window.set_always_on_top(false);
+                let _ = window.set_always_on_bottom(true);
+            }
+            _ => {
+                let _ = window.set_always_on_top(false);
+                let _ = window.set_always_on_bottom(false);
             }
         }
 

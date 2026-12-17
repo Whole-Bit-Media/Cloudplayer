@@ -70,14 +70,11 @@ export async function setNativeIgnoreCursorEvents(ignore: boolean): Promise<bool
   }
 }
 
-let fallbackFlashTimer: number | null = null;
-
 export async function applyNativeChameleonWindow(options: {
   enabled: boolean;
   layer: ChameleonLayer;
   clickThrough: boolean;
   pullFullscreen?: boolean;
-  flashFront?: boolean;
 }): Promise<{ nativeApplied: boolean; error?: string }> {
   if (typeof window === 'undefined') return { nativeApplied: false };
   const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
@@ -86,18 +83,12 @@ export async function applyNativeChameleonWindow(options: {
   }
   const invoke = internals.invoke;
 
-  if (fallbackFlashTimer !== null) {
-    window.clearTimeout(fallbackFlashTimer);
-    fallbackFlashTimer = null;
-  }
-
   try {
     await invoke('set_chameleon_window', {
       enabled: options.enabled,
       layer: options.layer,
       clickThrough: options.clickThrough,
       pullFullscreen: Boolean(options.pullFullscreen),
-      flashFront: Boolean(options.flashFront),
     });
     return { nativeApplied: true };
   } catch (err) {
@@ -105,27 +96,6 @@ export async function applyNativeChameleonWindow(options: {
     try {
       if (options.enabled && options.pullFullscreen) {
         await invoke('plugin:window|maximize', { label: 'main' }).catch(() => {});
-      }
-      if (options.enabled && options.flashFront && options.layer !== 'top') {
-        await invoke('plugin:window|set_always_on_bottom', { label: 'main', value: false }).catch(
-          () => {}
-        );
-        await invoke('plugin:window|set_always_on_top', { label: 'main', value: true }).catch(
-          () => {}
-        );
-        await invoke('plugin:window|set_focus', { label: 'main' }).catch(() => {});
-        fallbackFlashTimer = window.setTimeout(() => {
-          fallbackFlashTimer = null;
-          void invoke('plugin:window|set_always_on_top', { label: 'main', value: false }).catch(
-            () => {}
-          );
-          if (options.layer === 'bottom') {
-            void invoke('plugin:window|set_always_on_bottom', {
-              label: 'main',
-              value: true,
-            }).catch(() => {});
-          }
-        }, 950);
       }
       await invoke('plugin:window|set_ignore_cursor_events', {
         label: 'main',

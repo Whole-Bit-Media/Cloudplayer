@@ -18,7 +18,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { announceParticipantArrival } from '../social/safety';
-import { FirebaseAuthDiagnostic, HOSTED_STUDIO_URL } from '../social/firebase';
+import { FirebaseAuthDiagnostic } from '../social/firebase';
 import { StoredAccountProfile } from '../social/accountVault';
 import {
   FazeShareDoc,
@@ -72,6 +72,7 @@ interface JamsAndSocialViewProps {
   activeAccount: StoredAccountProfile | null;
   onSignIn: (loginHint?: string) => Promise<void>;
   onSignInRedirect: (loginHint?: string) => Promise<void>;
+  onOpenAuthModal?: () => void;
   onClearAuthError: () => void;
   onSignOut: () => Promise<void>;
   onSwitchAccount: (account: StoredAccountProfile) => void;
@@ -150,6 +151,7 @@ export function JamsAndSocialView({
   activeAccount,
   onSignIn,
   onSignInRedirect,
+  onOpenAuthModal,
   onClearAuthError,
   onSignOut,
   onSwitchAccount,
@@ -444,40 +446,31 @@ export function JamsAndSocialView({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1 max-w-2xl">
               <div className="text-sm font-display font-semibold text-[#F3F4F6]">
-                Sign Up or Sign In — Instant Desktop FAZE Profile or Cloud Google Account
+                Sign Up or Sign In — Cloud Account or Local FAZE Profile
               </div>
               <p className="text-xs text-[#9CA3AF] leading-relaxed">
                 {isTauriDesktop
-                  ? 'On the Windows desktop app, create a local @FAZE profile immediately below (zero popups or redirects), or open the live Web Studio in Chrome/Edge for 1-click Google cloud sync.'
-                  : 'Create a local @FAZE profile immediately or sign in with Google to sync your Proxy Vine lists, host live Jams, and send drops to other @FAZE users.'}
+                  ? 'Sign in or create a Cloud Account with Email & Password directly inside the desktop app for full live Jams & cloud sync, or use a local @FAZE profile below.'
+                  : 'Sign in with Email & Password or Google to sync your Proxy Vine lists, host live Jams, and send drops to other @FAZE users.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {isTauriDesktop ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void openExternalUrl(HOSTED_STUDIO_URL);
-                      onNotify('Opened FAZER Web Studio in your browser for Google Sign-In');
-                    }}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Open Browser for Google Sign-In</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowOnboarding(false);
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowOnboarding(false);
+                    if (onOpenAuthModal) {
+                      onOpenAuthModal();
+                    } else {
                       void onSignIn();
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white"
-                  >
-                    <LogIn className="w-3.5 h-3.5" />
-                    <span>Try In-App Google</span>
-                  </button>
-                </>
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In / Create Cloud Account</span>
+                </button>
               ) : (
                 <>
                   <button
@@ -553,17 +546,14 @@ export function JamsAndSocialView({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {authError.isTauriDesktop && (
+            {authError.isTauriDesktop && onOpenAuthModal && (
               <button
                 type="button"
-                onClick={() => {
-                  void openExternalUrl(HOSTED_STUDIO_URL);
-                  onNotify('Opened FAZER Web Studio in your browser');
-                }}
+                onClick={onOpenAuthModal}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Open Web Studio in Browser</span>
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In with Email &amp; Password</span>
               </button>
             )}
             {authError.canUseRedirect && !authError.isTauriDesktop && (

@@ -7,6 +7,7 @@ import {
   getRedirectResult,
   GoogleAuthProvider,
   inMemoryPersistence,
+  sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -105,8 +106,8 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
         ? `Google Sign-In inside the desktop app runs on "${currentHost}", which Google blocks inside embedded WebViews.`
         : `Host "${currentHost}" is not in Firebase Auth's Authorized Domains list yet.`,
       actionHint: isTauriHost
-        ? 'Click "Open in Chrome / Edge" for Google Sign-In, or use an Instant UI Codename Profile below.'
-        : `Open Firebase Auth Settings → Authorized domains, add "${currentHost}", and retry — or use an Instant UI Codename Profile below.`,
+        ? 'Use Cloud Account (Email & Password) right above inside the desktop app — no popup or browser redirect required.'
+        : `Open Firebase Auth Settings → Authorized domains, add "${currentHost}", and retry — or sign in with Email & Password above.`,
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
@@ -121,10 +122,10 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
         ? 'Desktop WebView Blocked the Google Sign-In Popup'
         : 'Sign-In Popup Was Blocked',
       detail: isTauriHost
-        ? 'Desktop WebView on tauri.localhost blocks Google OAuth popups and third-party redirect cookies.'
+        ? 'Windows WebView2 on tauri.localhost blocks Google OAuth popups and third-party redirect cookies.'
         : 'Your browser or embedded preview frame blocked the Google Sign-In popup window.',
       actionHint: isTauriHost
-        ? 'Click "Open in Chrome / Edge" for Google Sign-In, or use an Instant UI Codename Profile below.'
+        ? 'Use Cloud Account (Email & Password) above — it signs in directly inside the desktop app with full cloud sync.'
         : 'Click "Open Full Tab" or allow popups for this site and click Sign In with Google again.',
       currentHost,
       projectId,
@@ -140,8 +141,9 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       title: 'Sign-In Window Closed Before Finishing',
       detail:
         'The Google Sign-In window closed before returning credentials. Inside an iframe or desktop WebView, third-party cookies often close the popup immediately.',
-      actionHint:
-        'Click "Open Full Tab" for clean Google Sign-In, or use an Instant UI Codename Profile below.',
+      actionHint: isTauriHost
+        ? 'Use Cloud Account (Email & Password) above for native desktop sign-in.'
+        : 'Click "Open Full Tab" for clean Google Sign-In, or use Email & Password above.',
       currentHost,
       projectId,
       consoleUrl: isTauriHost ? providersUrl : undefined,
@@ -152,13 +154,24 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
   if (code === 'auth/operation-not-allowed') {
     return {
       code,
-      title: 'Sign-In Provider Not Enabled in Firebase',
-      detail: `This sign-in method is currently disabled in Firebase project ${projectId}.`,
+      title: 'Email/Password Sign-In Not Enabled Yet',
+      detail: `Email/Password authentication is currently disabled in Firebase project "${projectId}".`,
       actionHint:
-        'Open Firebase Console → Authentication → Sign-in method, enable Google, click Save, and retry.',
+        'Open Firebase Console → Authentication → Sign-in method → Email/Password, switch it ON, click Save, and retry here.',
       currentHost,
       projectId,
       consoleUrl: providersUrl,
+    };
+  }
+
+  if (code === 'auth/invalid-email') {
+    return {
+      code,
+      title: 'Invalid Email Address',
+      detail: 'The email address format is not valid.',
+      actionHint: 'Enter a valid email address (for example, name@example.com) and try again.',
+      currentHost,
+      projectId,
     };
   }
 
@@ -171,7 +184,7 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       code,
       title: 'Incorrect Email or Password',
       detail: 'No matching account was found with that email and password.',
-      actionHint: 'Double-check your password, or switch to "Create Account" to register this email.',
+      actionHint: 'Check your email/password, use "Forgot password?", or switch to "Create Account" to register.',
       currentHost,
       projectId,
     };
@@ -181,8 +194,8 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
     return {
       code,
       title: 'Email Already Registered',
-      detail: 'An account with this email already exists.',
-      actionHint: 'Switch to "Sign In" with your existing password.',
+      detail: 'A cloud account with this email already exists.',
+      actionHint: 'Switch to "Sign In" above and enter your password (or click "Forgot password?").',
       currentHost,
       projectId,
     };
@@ -375,6 +388,10 @@ export async function signUpWithEmail(
     }
   }
   return cred;
+}
+
+export async function resetPasswordWithEmail(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
 }
 
 export async function resolveGoogleRedirectSignIn(): Promise<UserCredential | null> {
