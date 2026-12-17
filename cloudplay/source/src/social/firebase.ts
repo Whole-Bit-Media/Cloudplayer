@@ -102,11 +102,11 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       code,
       title: 'Domain Not Authorized for Google Sign-In',
       detail: isTauriHost
-        ? `Google Sign-In inside the Windows desktop app runs on "${currentHost}", which Google blocks inside embedded WebViews.`
-        : `Host "${currentHost}" is not in Firebase Auth's Authorized Domains list yet. No paid plan or extra API key is needed.`,
+        ? `Google Sign-In inside the desktop app runs on "${currentHost}", which Google blocks inside embedded WebViews.`
+        : `Host "${currentHost}" is not in Firebase Auth's Authorized Domains list yet.`,
       actionHint: isTauriHost
-        ? 'Use Email & Password Sign-In below (works natively inside the Windows desktop app once enabled in Firebase Console → Authentication → Sign-in method), OR open FAZER in Chrome/Edge.'
-        : `Open Firebase Auth Settings → Authorized domains, add "${currentHost}", and retry — or use Email & Password Sign-In below.`,
+        ? 'Click "Open in Chrome / Edge" for Google Sign-In, or use an Instant UI Codename Profile below.'
+        : `Open Firebase Auth Settings → Authorized domains, add "${currentHost}", and retry — or use an Instant UI Codename Profile below.`,
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
@@ -121,11 +121,11 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
         ? 'Desktop WebView Blocked the Google Sign-In Popup'
         : 'Sign-In Popup Was Blocked',
       detail: isTauriHost
-        ? 'Windows WebView2 on tauri.localhost blocks Google OAuth popups and third-party redirect cookies.'
-        : 'Your browser or embedded frame blocked the Google Sign-In popup window.',
+        ? 'Desktop WebView on tauri.localhost blocks Google OAuth popups and third-party redirect cookies.'
+        : 'Your browser or embedded preview frame blocked the Google Sign-In popup window.',
       actionHint: isTauriHost
-        ? 'Use Email & Password Sign-In below (zero popups — works directly inside the desktop app), or click "Open in Chrome / Edge".'
-        : 'Open FAZER in a full browser tab, allow popups, or use Email & Password Sign-In below.',
+        ? 'Click "Open in Chrome / Edge" for Google Sign-In, or use an Instant UI Codename Profile below.'
+        : 'Click "Open Full Tab" or allow popups for this site and click Sign In with Google again.',
       currentHost,
       projectId,
       consoleUrl: authSettingsUrl,
@@ -141,7 +141,7 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       detail:
         'The Google Sign-In window closed before returning credentials. Inside an iframe or desktop WebView, third-party cookies often close the popup immediately.',
       actionHint:
-        'Open FAZER in a full browser tab, or use Email & Password Sign-In below (never requires popups).',
+        'Click "Open Full Tab" for clean Google Sign-In, or use an Instant UI Codename Profile below.',
       currentHost,
       projectId,
       consoleUrl: isTauriHost ? providersUrl : undefined,
@@ -155,7 +155,7 @@ export function describeFirebaseAuthError(err: unknown): FirebaseAuthDiagnostic 
       title: 'Sign-In Provider Not Enabled in Firebase',
       detail: `This sign-in method is currently disabled in Firebase project ${projectId}.`,
       actionHint:
-        'Open Firebase Console → Authentication → Sign-in method, enable Email/Password (and Google), click Save, and retry.',
+        'Open Firebase Console → Authentication → Sign-in method, enable Google, click Save, and retry.',
       currentHost,
       projectId,
       consoleUrl: providersUrl,
@@ -329,16 +329,17 @@ async function ensureAuthPersistence(): Promise<void> {
   }
 }
 
-export async function signInWithGoogle(loginHint?: string): Promise<UserCredential> {
-  await ensureAuthPersistence();
-  const result = await signInWithPopup(auth, buildGoogleProvider(loginHint, false));
-  return result;
+// Initialize auth persistence once at startup so clicking Sign In invokes signInWithPopup synchronously
+// without losing the browser's user-gesture activation (which causes popup-blocked errors).
+void ensureAuthPersistence();
+
+export function signInWithGoogle(loginHint?: string): Promise<UserCredential> {
+  return signInWithPopup(auth, buildGoogleProvider(loginHint, false));
 }
 
 export async function signInWithGoogleDrive(
   loginHint?: string
 ): Promise<{ credential: UserCredential; accessToken: string }> {
-  await ensureAuthPersistence();
   const result = await signInWithPopup(auth, buildGoogleProvider(loginHint, true));
   const oauthCred = GoogleAuthProvider.credentialFromResult(result);
   const accessToken = oauthCred?.accessToken ?? null;
@@ -349,9 +350,8 @@ export async function signInWithGoogleDrive(
   return { credential: result, accessToken };
 }
 
-export async function signInWithGoogleRedirect(loginHint?: string): Promise<void> {
-  await ensureAuthPersistence();
-  await signInWithRedirect(auth, buildGoogleProvider(loginHint, false));
+export function signInWithGoogleRedirect(loginHint?: string): Promise<void> {
+  return signInWithRedirect(auth, buildGoogleProvider(loginHint, false));
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<UserCredential> {

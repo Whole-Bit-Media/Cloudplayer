@@ -22,6 +22,7 @@ import {
 } from '../audio/types';
 import { QueueSnapshot } from '../queue/queue';
 import { Track } from '../sources/types';
+import { AVATAR_UPLOAD_FORMATS } from '../muse/museEngine';
 import { detectSoftwareWebGL } from '../visualizers/plugins3d';
 import { createVisualizerById, VISUALIZER_PLUGINS } from '../visualizers/registry';
 import {
@@ -729,7 +730,7 @@ export function VisualizerStage({
                         type="range"
                         min={0.3}
                         max={2.2}
-                        step={0.1}
+                        step={0.01}
                         value={creative.chaosIntensity}
                         onChange={(e) =>
                           setCreative((prev) => ({
@@ -752,7 +753,7 @@ export function VisualizerStage({
                         type="range"
                         min={0.25}
                         max={2.5}
-                        step={0.05}
+                        step={0.01}
                         value={creative.flowSpeed}
                         onChange={(e) =>
                           setCreative((prev) => ({
@@ -775,7 +776,7 @@ export function VisualizerStage({
                         type="range"
                         min={0.5}
                         max={2.0}
-                        step={0.05}
+                        step={0.01}
                         value={creative.reactivity}
                         onChange={(e) =>
                           setCreative((prev) => ({
@@ -792,30 +793,44 @@ export function VisualizerStage({
               {/* Room & Avatar Customizer Mode (when Proxy Room 3D scene is active) */}
               {dockMode === 'room' && isProxyRoom && (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
-                  {/* Left: Avatar Customizer */}
-                  <div className="lg:col-span-4 lg:border-r lg:border-white/[0.07] lg:pr-4 space-y-2.5">
-                    <div className="flex items-center justify-between">
+                  {/* Left: Avatar Customizer + Plain Upload Formats + Mock Preview */}
+                  <div className="lg:col-span-5 lg:border-r lg:border-white/[0.07] lg:pr-4 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 font-display font-semibold text-[#D1D5DB]">
                         <User className="w-3.5 h-3.5 text-[#E08E45]" />
-                        <span>Avatar Customizer</span>
+                        <span>Character Upload &amp; Customizer</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-[#9CA3AF]">
+                        Open Room Customize to upload
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {AVATAR_STYLES.map((st) => (
-                        <button
-                          key={st.id}
-                          type="button"
-                          onClick={() => onUpdateAvatar?.({ avatarStyle: st.id })}
-                          className={`px-2.5 py-1.5 rounded text-[11px] font-medium transition-colors ${
-                            avatarStyle === st.id
-                              ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
-                              : 'bg-[#171A21] text-[#9CA3AF] hover:text-[#F3F4F6]'
-                          }`}
-                        >
-                          {st.label}
-                        </button>
-                      ))}
+
+                    <div className="rounded-lg bg-[#0D111A] border border-[#22D3EE]/30 p-2 space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#22D3EE]">
+                        Available Upload Formats
+                      </div>
+                      <div className="text-[10px] font-mono text-[#D1D5DB] leading-relaxed">
+                        {AVATAR_UPLOAD_FORMATS.map((f) => f.ext).join(' · ')}
+                      </div>
                     </div>
+
+                    <div className="space-y-1.5 opacity-45 pointer-events-none select-none" aria-disabled="true">
+                      <div className="flex items-center justify-between text-[10px] text-[#9CA3AF]">
+                        <span>Modular Body / Hair / Jacket</span>
+                        <span className="font-mono uppercase">Mock · Coming Soon</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {['Silhouette', 'Hair & Shades', 'MToon Cel'].map((lbl) => (
+                          <div
+                            key={lbl}
+                            className="px-2 py-1 rounded bg-[#141824] border border-white/[0.08] text-[10px] text-center text-[#9CA3AF]"
+                          >
+                            {lbl}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
                     <div className="flex items-center gap-2 pt-1">
                       <span className="text-[11px] text-[#9CA3AF]">Accent:</span>
                       <div className="flex items-center gap-1.5">
@@ -836,7 +851,7 @@ export function VisualizerStage({
                   </div>
 
                   {/* Right: Furnishable Proxy Room Builder */}
-                  <div className="lg:col-span-8 space-y-2.5">
+                  <div className="lg:col-span-7 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 font-display font-semibold text-[#D1D5DB]">
                         <Armchair className="w-3.5 h-3.5 text-[#E08E45]" />

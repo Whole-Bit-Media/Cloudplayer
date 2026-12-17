@@ -219,11 +219,29 @@ export function loadLibraryRandomizerPrefs(): LibraryRandomizerPrefs {
   return { allowedType: 'all', useSonicTrueType: true };
 }
 
+const randomizerPrefListeners = new Set<(prefs: LibraryRandomizerPrefs) => void>();
+
+export function subscribeLibraryRandomizerPrefs(
+  fn: (prefs: LibraryRandomizerPrefs) => void
+): () => void {
+  randomizerPrefListeners.add(fn);
+  return () => {
+    randomizerPrefListeners.delete(fn);
+  };
+}
+
 export function saveLibraryRandomizerPrefs(prefs: LibraryRandomizerPrefs): void {
   try {
     window.localStorage.setItem(RANDOMIZER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // ignore
+  }
+  for (const fn of randomizerPrefListeners) {
+    try {
+      fn(prefs);
+    } catch {
+      // ignore
+    }
   }
 }
 

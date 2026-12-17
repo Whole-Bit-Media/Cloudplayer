@@ -51,6 +51,7 @@ import {
   scanTrackAudioUrlSonicProfile,
   SONIC_TYPE_OPTIONS,
   SonicTrackType,
+  subscribeLibraryRandomizerPrefs,
   subscribeSonicProfiles,
   trackMatchesAllowedType,
 } from '../audio/sonicClassifier';
@@ -421,7 +422,6 @@ export function LibraryView({
   const [newTabName, setNewTabName] = useState('');
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
   const [renameTabDraft, setRenameTabDraft] = useState('');
-  const [confirmDeletePlaylistId, setConfirmDeletePlaylistId] = useState<string | null>(null);
   const [playlistTabMenu, setPlaylistTabMenu] = useState<{
     playlist: SavedPlaylist;
     x: number;
@@ -510,7 +510,14 @@ export function LibraryView({
 
   // Refresh sonic classifications automatically when live FFT or batch audio DSP finishes a track
   useEffect(() => {
-    return subscribeSonicProfiles(() => setSonicRev((r) => r + 1));
+    const unsubProfiles = subscribeSonicProfiles(() => setSonicRev((r) => r + 1));
+    const unsubPrefs = subscribeLibraryRandomizerPrefs((nextPrefs) => {
+      setRandomizerPrefs(nextPrefs);
+    });
+    return () => {
+      unsubProfiles();
+      unsubPrefs();
+    };
   }, []);
 
   // Keep Randomize / In Order button aligned with external transport playMode changes
@@ -633,10 +640,7 @@ export function LibraryView({
     if (allPlaylists.length > 0 && !allPlaylists.some((p) => p.id === selectedPlaylistTabId)) {
       setSelectedPlaylistTabId(allPlaylists[0].id);
     }
-    if (confirmDeletePlaylistId && !allPlaylists.some((p) => p.id === confirmDeletePlaylistId)) {
-      setConfirmDeletePlaylistId(null);
-    }
-  }, [allPlaylists, selectedPlaylistTabId, confirmDeletePlaylistId]);
+  }, [allPlaylists, selectedPlaylistTabId]);
 
   useEffect(() => {
     setVisibleCount(200);
@@ -2820,39 +2824,15 @@ export function LibraryView({
           )}
 
           {activePlaylist && activePlaylist.id !== '__history__' && !selectedArtist && (
-            confirmDeletePlaylistId === activePlaylist.id ? (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-950/70 border border-red-500/40 text-xs whitespace-nowrap shrink-0">
-                <span className="text-red-200">Delete playlist?</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const idToDelete = activePlaylist.id;
-                    setConfirmDeletePlaylistId(null);
-                    onDeletePlaylist(idToDelete);
-                  }}
-                  className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold transition-colors"
-                >
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeletePlaylistId(null)}
-                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#D1D5DB] transition-colors"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmDeletePlaylistId(activePlaylist.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-red-500/30 text-red-400 hover:bg-red-500/15 hover:text-red-300 transition-colors whitespace-nowrap shrink-0"
-                title="Delete this playlist"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete Playlist</span>
-              </button>
-            )
+            <button
+              type="button"
+              onClick={() => onDeletePlaylist(activePlaylist.id)}
+              className="inline-flex items-center justify-center p-1.5 rounded-lg bg-red-500/10 border border-red-500/35 text-red-400 hover:bg-red-500/20 hover:text-red-300 transition-colors shrink-0"
+              title={`Delete "${activePlaylist.name}"`}
+              aria-label={`Delete playlist ${activePlaylist.name}`}
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
           )}
         </div>
       </div>
@@ -3937,7 +3917,6 @@ export function LibraryView({
                           type="button"
                           onClick={() => {
                             setSelectedPlaylistTabId(pl.id);
-                            setConfirmDeletePlaylistId(null);
                           }}
                           onDoubleClick={() => {
                             setRenamingTabId(pl.id);
@@ -3989,13 +3968,12 @@ export function LibraryView({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedPlaylistTabId(pl.id);
-                              setConfirmDeletePlaylistId(pl.id);
+                              onDeletePlaylist(pl.id);
                             }}
                             className={`p-0.5 rounded transition-colors ${
                               isTabActive
-                                ? 'text-[#9CA3AF] hover:text-red-400 hover:bg-red-500/15'
-                                : 'text-[#6B7280] opacity-70 group-hover:opacity-100 hover:text-red-400 hover:bg-red-500/15'
+                                ? 'text-red-400 hover:text-red-300 hover:bg-red-500/20'
+                                : 'text-red-400/75 opacity-80 group-hover:opacity-100 hover:text-red-300 hover:bg-red-500/20'
                             }`}
                             title={`Delete "${pl.name}"`}
                             aria-label={`Delete playlist ${pl.name}`}
@@ -4186,41 +4164,15 @@ export function LibraryView({
                           </button>
                         </>
                       )}
-                      {confirmDeletePlaylistId === activeTabPlaylist.id ? (
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-950/70 border border-red-500/40 text-xs">
-                          <span className="text-red-200 whitespace-nowrap">
-                            Delete &ldquo;{activeTabPlaylist.name}&rdquo;?
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const idToDelete = activeTabPlaylist.id;
-                              setConfirmDeletePlaylistId(null);
-                              onDeletePlaylist(idToDelete);
-                            }}
-                            className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white font-semibold transition-colors"
-                          >
-                            Delete
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeletePlaylistId(null)}
-                            className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#D1D5DB] transition-colors"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeletePlaylistId(activeTabPlaylist.id)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#181B22] border border-red-500/30 text-red-400 hover:bg-red-500/15 hover:text-red-300 transition-colors whitespace-nowrap"
-                          title={`Delete playlist "${activeTabPlaylist.name}"`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete Playlist</span>
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDeletePlaylist(activeTabPlaylist.id)}
+                        className="inline-flex items-center justify-center p-1.5 rounded-lg bg-red-500/10 border border-red-500/35 text-red-400 hover:bg-red-500/20 hover:text-red-300 transition-colors shrink-0"
+                        title={`Delete "${activeTabPlaylist.name}"`}
+                        aria-label={`Delete playlist ${activeTabPlaylist.name}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
 
@@ -5661,13 +5613,12 @@ export function LibraryView({
             onClick={() => {
               const idToDelete = playlistTabMenu.playlist.id;
               setPlaylistTabMenu(null);
-              setConfirmDeletePlaylistId(null);
               onDeletePlaylist(idToDelete);
             }}
             className="w-full px-3 py-2 text-left flex items-center gap-2 text-red-400 hover:bg-red-500/15 transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5 shrink-0" />
-            <span>Delete Playlist</span>
+            <span>Delete</span>
           </button>
         </div>
       )}

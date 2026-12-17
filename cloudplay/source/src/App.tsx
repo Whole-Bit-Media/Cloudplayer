@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
+  AudioWaveform,
   Bell,
   BellRing,
   Check,
   CheckCircle2,
+  ChevronDown,
   Columns2,
   Disc3,
   Download,
@@ -57,7 +59,15 @@ import {
   X,
 } from 'lucide-react';
 import { WebAudioEngine } from './audio/engine';
-import { LiveSonicSampler } from './audio/sonicClassifier';
+import {
+  LiveSonicSampler,
+  loadLibraryRandomizerPrefs,
+  saveLibraryRandomizerPrefs,
+  SONIC_TYPE_OPTIONS,
+  SonicTrackType,
+  subscribeLibraryRandomizerPrefs,
+  trackMatchesAllowedType,
+} from './audio/sonicClassifier';
 import { AudioStateSnapshot, EQ_PRESETS, EqPresetName } from './audio/types';
 import { YouTubeDeckSnapshot } from './audio/youtubeDeck';
 import { AuthModal } from './components/AuthModal';
@@ -111,9 +121,10 @@ import { inspectTrackNameSuspect } from './recovery/trackRecoveryEngine';
 import { CLOUDPLAY_REPO_FILES, downloadCloudPlayRepoZip } from './repo/tauriRepoBundle';
 import {
   createLocalFazeAccount,
-  ensureOwnerPreauthAccount,
   hasConfirmedCodename,
   isOwnerEmail,
+  loadActiveAccountId,
+  loadSavedAccounts,
   markCodenameConfirmed,
   removeSavedAccount,
   saveActiveAccountId,
@@ -574,13 +585,44 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<FirebaseAuthDiagnostic | null>(null);
   const [needsFirstTimeCodename, setNeedsFirstTimeCodename] = useState(false);
-  const initialOwnerVault = useMemo(() => ensureOwnerPreauthAccount(), []);
-  const [savedAccounts, setSavedAccounts] = useState<StoredAccountProfile[]>(
-    () => initialOwnerVault.accounts
+  const [savedAccounts, setSavedAccounts] = useState<StoredAccountProfile[]>(() =>
+    loadSavedAccounts()
   );
-  const [activeAccountId, setActiveAccountId] = useState<string | null>(
-    () => initialOwnerVault.activeId
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(() =>
+    loadActiveAccountId()
   );
+  const [sidebarRandomizerPrefs, setSidebarRandomizerPrefs] = useState(() =>
+    loadLibraryRandomizerPrefs()
+  );
+  const [sidebarTypeMenuOpen, setSidebarTypeMenuOpen] = useState(false);
+  const sidebarTypeDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return subscribeLibraryRandomizerPrefs((next) => {
+      setSidebarRandomizerPrefs(next);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!sidebarTypeMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        sidebarTypeDropdownRef.current &&
+        !sidebarTypeDropdownRef.current.contains(e.target as Node)
+      ) {
+        setSidebarTypeMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSidebarTypeMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sidebarTypeMenuOpen]);
   const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
   const [jams, setJams] = useState<JamRoomDoc[]>([]);
   const [activeJamId, setActiveJamId] = useState<string | null>(null);
@@ -653,6 +695,7 @@ export default function App() {
   const [notice, setNotice] = useState<PlayerNotice | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [draggingTrackTitle, setDraggingTrackTitle] = useState<string | null>(null);
+  const dragOverlayTimerRef = useRef<number | null>(null);
   const [extendedMixOpen, setExtendedMixOpen] = useState(false);
   const [activeDragged, setActiveDragged] = useState<{
     track: Track;
@@ -847,9 +890,7 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [notice]);
 
-  // Apply AI Style Atlas Theme & Native Tauri Chameleon Window Transparency/Layering
-  // Only touch native OS window flags when Chameleon is enabled or turning back off
-  // (avoids unnecessary DWM/WebView2 window mutations on startup).
+  // Apply AI Style Atlas Theme & Chameleon CSS variables
   useEffect(() => {
     applyStudioThemeToDom(socialSettings.themeId, {
       enabled: socialSettings.chameleonEnabled,
@@ -857,6 +898,17 @@ export default function App() {
       compact: socialSettings.chameleonCompact,
       clickThrough: socialSettings.chameleonClickThrough,
     });
+  }, [
+    socialSettings.themeId,
+    socialSettings.chameleonEnabled,
+    socialSettings.chameleonCompact,
+    socialSettings.chameleonOpacity,
+    socialSettings.chameleonClickThrough,
+  ]);
+
+  // Native Tauri Chameleon window flags — ONLY run when enabled/layer/clickThrough actually change
+  // (avoids repeated DWM/WebView2 frame mutations when dragging opacity sliders or toggling Dual HUD).
+  useEffect(() => {
     if (socialSettings.chameleonEnabled || wasChameleonAppliedRef.current) {
       wasChameleonAppliedRef.current = socialSettings.chameleonEnabled;
       void applyNativeChameleonWindow({
@@ -866,10 +918,7 @@ export default function App() {
       });
     }
   }, [
-    socialSettings.themeId,
     socialSettings.chameleonEnabled,
-    socialSettings.chameleonCompact,
-    socialSettings.chameleonOpacity,
     socialSettings.chameleonLayer,
     socialSettings.chameleonClickThrough,
   ]);
@@ -931,6 +980,14 @@ export default function App() {
           .catch(() => {
             // Non-blocking fallback when offline
           });
+      } else {
+        setActiveAccountId((prev) => {
+          if (prev && prev.startsWith('google:')) {
+            saveActiveAccountId(null);
+            return null;
+          }
+          return prev;
+        });
       }
     });
     return () => unsub();
@@ -1346,29 +1403,26 @@ export default function App() {
   }, [user, publicProfiles, fazeInbox, fazeSent, streamedBlobUrls]);
 
   const activeAccount = useMemo(() => {
-    if (activeAccountId) {
-      const found = savedAccounts.find((a) => a.id === activeAccountId);
-      if (found) return found;
-    }
     if (user) {
       return savedAccounts.find((a) => a.uid === user.uid) ?? null;
     }
-    return savedAccounts[0] ?? null;
+    if (activeAccountId) {
+      const found = savedAccounts.find((a) => a.id === activeAccountId && a.kind === 'local');
+      if (found) return found;
+    }
+    return null;
   }, [activeAccountId, savedAccounts, user]);
 
   const activeLibraryUsername = useMemo(() => {
     if (activeAccount) {
       return activeAccount.fazeHandle || activeAccount.displayName;
     }
-    if (myFazeHandle) return myFazeHandle;
     if (user?.displayName) return user.displayName;
+    if (user && myFazeHandle) return myFazeHandle;
     return null;
   }, [activeAccount, myFazeHandle, user]);
 
-  const isSignedInSession = useMemo(
-    () => Boolean(user || isOwnerEmail(activeAccount?.email)),
-    [user, activeAccount?.email]
-  );
+  const isSignedInSession = useMemo(() => Boolean(user), [user]);
 
   const activeJam = useMemo(
     () => (activeJamId ? jams.find((j) => j.id === activeJamId) ?? null : null),
@@ -1958,9 +2012,16 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     if (user) {
-      await heartbeatPresence(user.uid, 'gone');
+      try {
+        await heartbeatPresence(user.uid, 'gone');
+      } catch {
+        // Non-blocking presence cleanup
+      }
+      await signOutUser();
     }
-    await signOutUser();
+    setActiveAccountId(null);
+    saveActiveAccountId(null);
+    setNeedsFirstTimeCodename(false);
     setAuthError(null);
     setActiveJamId(null);
     showNotice('Signed out — local Solo Rehearsal mode remains active');
@@ -1995,7 +2056,8 @@ export default function App() {
       const next = removeSavedAccount(accountId);
       setSavedAccounts(next);
       if (activeAccountId === accountId) {
-        setActiveAccountId(next[0]?.id ?? null);
+        setActiveAccountId(null);
+        saveActiveAccountId(null);
       }
       showNotice('Removed account from switcher');
     },
@@ -3091,15 +3153,74 @@ export default function App() {
     addFolderInputRef.current?.click();
   }, [localProvider, player, showNotice]);
 
+  const clearDragOverlays = useCallback(() => {
+    if (dragOverlayTimerRef.current !== null) {
+      window.clearTimeout(dragOverlayTimerRef.current);
+      dragOverlayTimerRef.current = null;
+    }
+    setIsDraggingFiles(false);
+    setDraggingTrackTitle(null);
+  }, []);
+
+  const armDragOverlayWatchdog = useCallback(() => {
+    if (dragOverlayTimerRef.current !== null) {
+      window.clearTimeout(dragOverlayTimerRef.current);
+    }
+    // Native dragover fires continuously (~30–100ms) while dragging over the window.
+    // If it stops (e.g. moving a desktop icon away or dropping outside Glass mode), auto-clear immediately.
+    dragOverlayTimerRef.current = window.setTimeout(() => {
+      dragOverlayTimerRef.current = null;
+      setIsDraggingFiles(false);
+      setDraggingTrackTitle(null);
+    }, 260);
+  }, []);
+
+  // Auto-dismiss any stuck file/track drag overlay on pointer activity, blur, Escape, or drag end
+  useEffect(() => {
+    if (!isDraggingFiles && !draggingTrackTitle) return;
+    const clear = () => clearDragOverlays();
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') clearDragOverlays();
+    };
+    const onVisibility = () => {
+      if (document.hidden) clearDragOverlays();
+    };
+    window.addEventListener('pointermove', clear, { passive: true });
+    window.addEventListener('mousedown', clear, { passive: true });
+    window.addEventListener('mouseup', clear, { passive: true });
+    window.addEventListener('blur', clear);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pointermove', clear);
+      window.removeEventListener('mousedown', clear);
+      window.removeEventListener('mouseup', clear);
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isDraggingFiles, draggingTrackTitle, clearDragOverlays]);
+
+  useEffect(() => {
+    return () => {
+      if (dragOverlayTimerRef.current !== null) {
+        window.clearTimeout(dragOverlayTimerRef.current);
+      }
+    };
+  }, []);
+
   // Full-window drag & drop: supports BOTH internal track drags (drop anywhere in window to mix)
   // AND external OS file/folder drops (audio/video/images/playlists) without overlapping!
   const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
     if (isTrackDragEvent(e.dataTransfer)) {
+      e.preventDefault();
       if (isDraggingFiles) setIsDraggingFiles(false);
       const active = getActiveDraggedTrack();
       const title = active?.track.title ?? 'Track';
       if (draggingTrackTitle !== title) setDraggingTrackTitle(title);
+      armDragOverlayWatchdog();
       try {
         e.dataTransfer.dropEffect = 'copy';
       } catch {
@@ -3107,9 +3228,15 @@ export default function App() {
       }
       return;
     }
+    // When Glass Click-Through is active, never hijack desktop icon moves with a drop screen
+    if (socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough) {
+      if (isDraggingFiles) clearDragOverlays();
+      return;
+    }
     const types = Array.from(e.dataTransfer.types ?? []);
     const hasFiles = types.includes('Files') || types.includes('application/x-moz-file');
     if (hasFiles) {
+      e.preventDefault();
       try {
         e.dataTransfer.dropEffect = 'copy';
       } catch {
@@ -3118,18 +3245,25 @@ export default function App() {
       if (!isDraggingFiles) {
         setIsDraggingFiles(true);
       }
+      armDragOverlayWatchdog();
     }
   };
   const handleDragLeave = (e: React.DragEvent) => {
-    if (e.currentTarget === e.target) {
-      setIsDraggingFiles(false);
-      setDraggingTrackTitle(null);
+    const rel = e.relatedTarget as Node | null;
+    const leftWindow =
+      !rel ||
+      !e.currentTarget.contains(rel) ||
+      e.clientX <= 0 ||
+      e.clientY <= 0 ||
+      e.clientX >= window.innerWidth ||
+      e.clientY >= window.innerHeight;
+    if (leftWindow) {
+      clearDragOverlays();
     }
   };
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDraggingFiles(false);
-    setDraggingTrackTitle(null);
+    clearDragOverlays();
 
     if (isTrackDragEvent(e.dataTransfer)) {
       const parsed = parseDraggedTrack(e.dataTransfer);
@@ -4338,17 +4472,49 @@ export default function App() {
         }}
       />
 
-      {/* Full-Window External File Drop Overlay */}
+      {/* External File Drop Cue: compact non-blocking banner in Glass mode, dismissible overlay in Full mode */}
       {isDraggingFiles && !draggingTrackTitle && (
-        <div className="fixed inset-0 z-50 bg-[#0B0C0E]/90 border-2 border-dashed border-[#E08E45] flex flex-col items-center justify-center pointer-events-none">
-          <Upload className="w-10 h-10 text-[#E08E45] mb-3" />
-          <div className="text-lg font-display font-semibold text-[#F3F4F6]">
-            Drop media files (audio, video, images), playlists, or YouTube watch-history
+        socialSettings.chameleonEnabled ? (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
+            <div className="pointer-events-auto rounded-xl bg-[#11151E]/95 backdrop-blur-md border border-[#E08E45] shadow-2xl px-4 py-2.5 flex items-center gap-3 text-xs">
+              <Upload className="w-4 h-4 text-[#E08E45] shrink-0" />
+              <span className="text-[#F3F4F6] font-medium">
+                Drop media files, folders, or playlists to import
+              </span>
+              <button
+                type="button"
+                onClick={clearDragOverlays}
+                className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#E5E7EB] text-[11px] font-medium transition-colors"
+                title="Dismiss drop prompt (Esc)"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
-          <div className="text-xs text-[#9CA3AF] mt-1">
-            MP3 · FLAC · WAV · MP4 · MOV · WebM · MKV · JPG · PNG · WebP · GIF · M3U8 · iTunes XML
+        ) : (
+          <div
+            onClick={clearDragOverlays}
+            className="fixed inset-0 z-50 bg-[#0B0C0E]/72 backdrop-blur-[2px] border-2 border-dashed border-[#E08E45] flex flex-col items-center justify-center p-4"
+          >
+            <Upload className="w-10 h-10 text-[#E08E45] mb-3 pointer-events-none" />
+            <div className="text-lg font-display font-semibold text-[#F3F4F6] text-center pointer-events-none">
+              Drop media files (audio, video, images), playlists, or YouTube watch-history
+            </div>
+            <div className="text-xs text-[#9CA3AF] mt-1 text-center pointer-events-none">
+              MP3 · FLAC · WAV · MP4 · MOV · WebM · MKV · JPG · PNG · WebP · GIF · M3U8 · iTunes XML
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                clearDragOverlays();
+              }}
+              className="mt-4 px-3.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-medium text-[#F3F4F6] transition-colors"
+            >
+              Back to Player (Esc)
+            </button>
           </div>
-        </div>
+        )
       )}
 
       {/* Window-Wide Internal Track Drag Cue (non-blocking — drop anywhere in window) */}
@@ -5459,62 +5625,192 @@ export default function App() {
             )}
           </section>
 
-          {/* Queue Scope: In Order + Subjective Randomize */}
+          {/* Queue Scope: Single Shuffle Toggle + Adjacent Allowed Track Types Radio Dropdown */}
           <section className="shrink-0 pt-3 border-t border-white/[0.07] space-y-2 fazer-playmode-box">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-display font-semibold text-[#D1D5DB]">Queue Scope</h2>
               <span className="font-mono text-[10px] text-[#E08E45] font-semibold">
-                {MODE_LABELS[queueSnap.mode]}
+                {queueSnap.mode === 'random' ? 'Shuffle' : 'In Order'}
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
-              <button
-                type="button"
-                onClick={() => {
-                  player.setMode('playlist');
+            {(() => {
+              const isShuffled = queueSnap.mode === 'random';
+              const activeSonicOpt =
+                SONIC_TYPE_OPTIONS.find((o) => o.id === sidebarRandomizerPrefs.allowedType) ??
+                SONIC_TYPE_OPTIONS[0];
+              const getAudioPool = (allowedType: SonicTrackType) => {
+                const displayedAudio = displayedTracks.filter((t) => isQueueMusicTrack(t));
+                const catalogAudio = catalog.filter((t) => isQueueMusicTrack(t));
+                const base = displayedAudio.length > 0 ? displayedAudio : catalogAudio;
+                const filtered = base.filter((t) =>
+                  trackMatchesAllowedType(t, allowedType, sidebarRandomizerPrefs.useSonicTrueType)
+                );
+                return filtered.length > 0 ? filtered : base;
+              };
+              const applySidebarShuffleToggle = () => {
+                const pool = getAudioPool(sidebarRandomizerPrefs.allowedType);
+                if (pool.length === 0) {
+                  showNotice('Add songs to your library to shuffle playback');
+                  return;
+                }
+                if (isShuffled) {
+                  player.applyLibraryOrder(pool, false);
                   saveSettings({ playMode: 'playlist' });
-                }}
-                className={`py-1.5 px-1.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
-                  queueSnap.mode === 'playlist'
-                    ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
-                    : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
-                }`}
-                title="In Order: plays your active list or column-sorted tracks sequentially"
-              >
-                In Order
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const upNextAudio = queueSnap.upNext.filter((t) => isQueueMusicTrack(t));
-                  const displayedAudio = displayedTracks.filter((t) => isQueueMusicTrack(t));
-                  const catalogAudio = catalog.filter((t) => isQueueMusicTrack(t));
-                  const pool =
-                    upNextAudio.length > 1
-                      ? upNextAudio
-                      : displayedAudio.length > 1
-                        ? displayedAudio
-                        : catalogAudio;
-                  if (pool.length === 0) {
-                    showNotice('Add songs to your library to subjectively randomize');
-                    return;
-                  }
+                  showNotice(`In Order playback · ${pool.length} songs`);
+                } else {
                   const reordered = subjectiveRandomizeTracks(pool, tasteProfile, currentTrack);
-                  player.applyOrderedQueue(reordered);
-                  saveSettings({ playMode: 'playlist' });
+                  player.applyLibraryOrder(reordered, true);
+                  saveSettings({ playMode: 'random' });
                   showNotice(
-                    `Subjectively randomized ${reordered.length} songs for your ${tasteProfile.mood} taste`
+                    `Shuffle ON · ${reordered.length} ${activeSonicOpt.shortLabel} tracks`
                   );
-                }}
-                className="inline-flex items-center justify-center gap-1 py-1.5 px-1.5 text-[11px] font-medium rounded bg-[#151822] text-[#F5CFA0] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors whitespace-nowrap"
-                title="Subjectively reorganizes your songs based on your musical taste, genre affinity, and smooth flow"
-              >
-                <Sparkles className="w-3 h-3 shrink-0" />
-                <span>Randomize</span>
-              </button>
-            </div>
+                }
+              };
+              const handleSelectAllowedType = (type: SonicTrackType) => {
+                const nextPrefs = { ...sidebarRandomizerPrefs, allowedType: type };
+                setSidebarRandomizerPrefs(nextPrefs);
+                saveLibraryRandomizerPrefs(nextPrefs);
+                const opt =
+                  SONIC_TYPE_OPTIONS.find((o) => o.id === type) ?? SONIC_TYPE_OPTIONS[0];
+                const pool = getAudioPool(type);
+                if (pool.length > 0) {
+                  const ordered = isShuffled
+                    ? subjectiveRandomizeTracks(pool, tasteProfile, currentTrack)
+                    : pool;
+                  player.applyLibraryOrder(ordered, isShuffled);
+                }
+                showNotice(`Allowed track type: ${opt.label} (${pool.length} matching)`);
+              };
+              return (
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
+                  <button
+                    type="button"
+                    onClick={applySidebarShuffleToggle}
+                    aria-pressed={isShuffled}
+                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] rounded transition-colors whitespace-nowrap ${
+                      isShuffled
+                        ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
+                        : 'bg-[#151822] text-[#D1D5DB] hover:text-white hover:bg-white/[0.08] font-medium'
+                    }`}
+                    title={
+                      isShuffled
+                        ? 'Shuffle ON — click to switch back to In Order playback'
+                        : 'In Order — click to turn Shuffle ON'
+                    }
+                  >
+                    <Shuffle className="w-3 h-3 shrink-0" />
+                    <span>{isShuffled ? 'Shuffle' : 'In Order'}</span>
+                  </button>
+
+                  <div className="relative" ref={sidebarTypeDropdownRef}>
+                    <button
+                      type="button"
+                      onClick={() => setSidebarTypeMenuOpen((prev) => !prev)}
+                      aria-haspopup="menu"
+                      aria-expanded={sidebarTypeMenuOpen}
+                      className={`inline-flex items-center gap-1 py-1.5 px-2 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                        sidebarRandomizerPrefs.allowedType !== 'all' || sidebarTypeMenuOpen
+                          ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#F5CFA0]'
+                          : 'bg-[#151822] border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20'
+                      }`}
+                      title={`Allowed Track Types: ${activeSonicOpt.label}`}
+                    >
+                      <AudioWaveform className="w-3 h-3 shrink-0 text-[#E08E45]" />
+                      <span className="max-w-[68px] truncate">{activeSonicOpt.shortLabel}</span>
+                      <ChevronDown
+                        className={`w-3 h-3 shrink-0 transition-transform ${
+                          sidebarTypeMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {sidebarTypeMenuOpen && (
+                      <div
+                        role="radiogroup"
+                        aria-label="Allowed Track Types"
+                        className="absolute right-0 bottom-full mb-1.5 z-50 w-64 rounded-xl bg-[#11141B] border border-white/15 shadow-2xl p-2 space-y-1"
+                      >
+                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF] flex items-center justify-between">
+                          <span>Allowed Track Types</span>
+                          <span className="text-[9px] font-mono text-[#E08E45]">Radio</span>
+                        </div>
+                        {SONIC_TYPE_OPTIONS.map((opt) => {
+                          const selected = sidebarRandomizerPrefs.allowedType === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              onClick={() => handleSelectAllowedType(opt.id)}
+                              className={`w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
+                                selected
+                                  ? 'bg-[#E08E45]/15 text-[#F3F4F6]'
+                                  : 'text-[#D1D5DB] hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              <span
+                                className={`mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                                  selected
+                                    ? 'border-[#E08E45] bg-[#E08E45]/20'
+                                    : 'border-white/25 bg-transparent'
+                                }`}
+                              >
+                                {selected && (
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#E08E45]" />
+                                )}
+                              </span>
+                              <span className="min-w-0 flex-1">
+                                <span className="block text-[11px] font-medium leading-tight">
+                                  {opt.label}
+                                </span>
+                                <span className="block text-[10px] text-[#9CA3AF] leading-snug">
+                                  {opt.description}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        <div className="pt-1.5 mt-1 border-t border-white/[0.08]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextPrefs = {
+                                ...sidebarRandomizerPrefs,
+                                useSonicTrueType: !sidebarRandomizerPrefs.useSonicTrueType,
+                              };
+                              setSidebarRandomizerPrefs(nextPrefs);
+                              saveLibraryRandomizerPrefs(nextPrefs);
+                            }}
+                            className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/[0.05] text-left"
+                          >
+                            <div>
+                              <div className="text-[11px] font-medium text-[#F3F4F6]">
+                                True Sonic Detection
+                              </div>
+                              <div className="text-[10px] text-[#9CA3AF]">
+                                Auto-learn BPM &amp; voice vs. instrumentals
+                              </div>
+                            </div>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
+                                sidebarRandomizerPrefs.useSonicTrueType
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                                  : 'bg-white/[0.06] text-[#9CA3AF] border border-white/10'
+                              }`}
+                            >
+                              {sidebarRandomizerPrefs.useSonicTrueType ? 'ON' : 'OFF'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
             <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-              Click Song, Artist, Album, or Date in the list to order or randomize in-order playback, or tap Randomize for a taste-curated mix.
+              Toggle Shuffle or In Order and filter allowed track types on the fly.
             </p>
           </section>
         </aside>
@@ -6157,6 +6453,7 @@ export default function App() {
                 type="range"
                 min={1}
                 max={15}
+                step={0.5}
                 value={audioSnap.crossfadeSeconds}
                 onChange={(e) => {
                   const sec = Number(e.target.value);
@@ -6166,7 +6463,7 @@ export default function App() {
                 className="studio-slider w-14"
                 aria-label="Crossfade duration seconds"
               />
-              <span className="font-mono tabular-nums text-[10px] w-5 text-[#D1D5DB]">
+              <span className="font-mono tabular-nums text-[10px] w-6 text-[#D1D5DB]">
                 {audioSnap.crossfadeSeconds}s
               </span>
             </div>
@@ -6188,12 +6485,23 @@ export default function App() {
                 type="range"
                 min={0}
                 max={100}
+                step={1}
                 value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
                 onChange={(e) => {
                   const v = Number(e.target.value) / 100;
                   if (audioSnap.muted && v > 0) player.setMuted(false);
                   player.setVolume(v);
-                  saveSettings({ volume: v });
+                }}
+                onPointerUp={(e) => {
+                  saveSettings({ volume: Number(e.currentTarget.value) / 100 });
+                }}
+                onWheel={(e) => {
+                  const delta = e.deltaY < 0 ? 4 : -4;
+                  const cur = audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100);
+                  const next = Math.max(0, Math.min(100, cur + delta)) / 100;
+                  if (audioSnap.muted && next > 0) player.setMuted(false);
+                  player.setVolume(next);
+                  saveSettings({ volume: next });
                 }}
                 className="studio-slider w-20"
                 aria-label="Master Volume"
@@ -6213,19 +6521,16 @@ export default function App() {
               type="range"
               min={0}
               max={1000}
+              step={1}
               value={scrubValue ?? progressValue}
               disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
-              onPointerDown={(e) => {
-                try {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                } catch {
-                  // Ignore if pointer capture is unsupported
-                }
-              }}
               onChange={(e) => {
                 const nextVal = Number(e.target.value);
                 scrubValueRef.current = nextVal;
                 setScrubValue(nextVal);
+                if (timePos.duration > 0) {
+                  player.seek((nextVal / 1000) * timePos.duration);
+                }
               }}
               onPointerUp={() => {
                 if (scrubValueRef.current !== null && timePos.duration > 0) {
@@ -6743,7 +7048,7 @@ export default function App() {
                   type="range"
                   min={15}
                   max={95}
-                  step={5}
+                  step={1}
                   value={Math.round(socialSettings.chameleonOpacity * 100)}
                   onChange={(e) =>
                     handleUpdateSocialSettings({ chameleonOpacity: Number(e.target.value) / 100 })
@@ -6758,11 +7063,14 @@ export default function App() {
                   type="range"
                   min={0}
                   max={100}
+                  step={1}
                   value={audioSnap.muted ? 0 : Math.round(audioSnap.volume * 100)}
                   onChange={(e) => {
                     const v = Number(e.target.value) / 100;
                     player.setVolume(v);
-                    saveSettings({ volume: v });
+                  }}
+                  onPointerUp={(e) => {
+                    saveSettings({ volume: Number(e.currentTarget.value) / 100 });
                   }}
                   className="studio-slider w-16"
                   aria-label="Chameleon quick volume"
@@ -7375,12 +7683,16 @@ export default function App() {
                   type="range"
                   min={0}
                   max={1000}
+                  step={1}
                   value={scrubValue ?? progressValue}
                   disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
                   onChange={(e) => {
                     const nextVal = Number(e.target.value);
                     scrubValueRef.current = nextVal;
                     setScrubValue(nextVal);
+                    if (timePos.duration > 0) {
+                      player.seek((nextVal / 1000) * timePos.duration);
+                    }
                   }}
                   onPointerUp={() => {
                     if (scrubValueRef.current !== null && timePos.duration > 0) {

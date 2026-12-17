@@ -120,6 +120,13 @@ export interface AvatarFormatSummary {
   isCustom: boolean;
 }
 
+export const AVATAR_ACCEPT_STRING =
+  '.vrm,.glb,.gltf,.fbx,.obj,.dae,.stl,.ply,.png,.webp,.jpg,.jpeg';
+
+export function isSupportedAvatarFileName(fileName: string): boolean {
+  return /\.(vrm|glb|gltf|fbx|obj|dae|stl|ply|png|webp|jpe?g)$/i.test(fileName.trim());
+}
+
 export const AVATAR_UPLOAD_FORMATS: Array<{
   ext: string;
   title: string;
@@ -128,17 +135,42 @@ export const AVATAR_UPLOAD_FORMATS: Array<{
   {
     ext: '.vrm',
     title: 'VRM 1.0 / 0.x',
-    summary: 'MToon cel-shading, live hair/coat spring-bones, eye tracking & expressions (VRoid, CharacterStudio, Grab3D, MPFB2)',
+    summary: 'MToon cel-shading, live hair/coat spring-bones, eye tracking & expressions (VRoid, CharacterStudio, Grab3D)',
   },
   {
     ext: '.glb / .gltf',
-    title: '3D Mesh Rig',
-    summary: 'Standard Blender or web 3D models with automatic stage scaling & listening-lounge groove',
+    title: 'glTF 2.0 3D Mesh',
+    summary: 'Standard Blender or web 3D characters with PBR/MToon materials & automatic stage scaling',
   },
   {
-    ext: '.png / .webp',
-    title: '2.5D Sheet',
-    summary: 'Transparent illustrated character cutouts or turnaround sheets standing live on stage',
+    ext: '.fbx',
+    title: 'Autodesk FBX',
+    summary: 'Mixamo, Blender, Unity & Maya character rigs with embedded textures or materials',
+  },
+  {
+    ext: '.obj',
+    title: 'Wavefront OBJ',
+    summary: 'Universal 3D character meshes & sculpts rendered with studio lighting',
+  },
+  {
+    ext: '.dae',
+    title: 'Collada DAE',
+    summary: 'MakeHuman, Blender & Daz rigged character scenes',
+  },
+  {
+    ext: '.stl',
+    title: 'STL 3D Sculpt',
+    summary: 'Solid 3D character busts and figurines auto-scaled onto the stage',
+  },
+  {
+    ext: '.ply',
+    title: 'PLY Mesh / Point Cloud',
+    summary: '3D head/body scans and vertex-colored point clouds or meshes',
+  },
+  {
+    ext: '.png / .webp / .jpg',
+    title: '2.5D Illustrated Sheet',
+    summary: 'Transparent character cutouts, portraits, or turnaround art cards standing on stage',
   },
 ];
 
@@ -159,9 +191,49 @@ export function describeAvatarFormat(appearance: AvatarAppearance): AvatarFormat
     }
     if (/\.(glb|gltf)$/i.test(custom)) {
       return {
-        formatLabel: 'GLB / glTF 3D',
+        formatLabel: 'GLB / glTF 2.0',
         sourceLabel: custom,
-        detail: 'Imported 3D mesh normalized to the Parti stage with live audio groove',
+        detail: 'Imported 3D mesh normalized to the room stage with live audio groove',
+        isCustom: true,
+      };
+    }
+    if (/\.fbx$/i.test(custom)) {
+      return {
+        formatLabel: 'FBX 3D Character',
+        sourceLabel: custom,
+        detail: 'Imported Autodesk FBX character mesh scaled to stage height with audio groove',
+        isCustom: true,
+      };
+    }
+    if (/\.obj$/i.test(custom)) {
+      return {
+        formatLabel: 'Wavefront OBJ',
+        sourceLabel: custom,
+        detail: 'Imported OBJ character mesh with studio rim lighting & audio groove',
+        isCustom: true,
+      };
+    }
+    if (/\.dae$/i.test(custom)) {
+      return {
+        formatLabel: 'Collada DAE',
+        sourceLabel: custom,
+        detail: 'Imported Collada 3D scene normalized to the listening room',
+        isCustom: true,
+      };
+    }
+    if (/\.stl$/i.test(custom)) {
+      return {
+        formatLabel: 'STL 3D Sculpt',
+        sourceLabel: custom,
+        detail: 'Imported STL sculpture rendered with studio matte shader & accent rim',
+        isCustom: true,
+      };
+    }
+    if (/\.ply$/i.test(custom)) {
+      return {
+        formatLabel: 'PLY Mesh / Cloud',
+        sourceLabel: custom,
+        detail: 'Imported PLY 3D scan rendered on the room stage',
         isCustom: true,
       };
     }
@@ -176,7 +248,7 @@ export function describeAvatarFormat(appearance: AvatarAppearance): AvatarFormat
     return {
       formatLabel: 'Custom Avatar',
       sourceLabel: custom,
-      detail: 'Locally imported avatar model active in the Parti room',
+      detail: 'Locally imported avatar model active in the room',
       isCustom: true,
     };
   }

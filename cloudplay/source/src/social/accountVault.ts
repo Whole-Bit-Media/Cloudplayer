@@ -9,18 +9,17 @@ export interface StoredAccountProfile {
   fazeHandle: string;
   photoUrl?: string;
   lastUsedAt: number;
-  isPreauthOwner?: boolean;
 }
 
-export const OWNER_PREAUTH_EMAIL = 'terence.r.daniels@gmail.com';
-export const OWNER_ACCOUNT_ID = `owner:${OWNER_PREAUTH_EMAIL}`;
+export const OWNER_EMAIL = 'terence.r.daniels@gmail.com';
+const LEGACY_OWNER_PREAUTH_ID = `owner:${OWNER_EMAIL}`;
 
 const ACCOUNTS_KEY = 'fazer_v08_saved_accounts';
 const ACTIVE_ACCOUNT_ID_KEY = 'fazer_v08_active_account_id';
 const CODENAME_CONFIRMED_KEY = 'fazer_v08_codename_confirmed_v1';
 
 export function isOwnerEmail(email?: string | null): boolean {
-  return (email || '').trim().toLowerCase() === OWNER_PREAUTH_EMAIL;
+  return (email || '').trim().toLowerCase() === OWNER_EMAIL;
 }
 
 export function loadSavedAccounts(): StoredAccountProfile[] {
@@ -29,7 +28,14 @@ export function loadSavedAccounts(): StoredAccountProfile[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed as StoredAccountProfile[];
+    // Purge any legacy auto-seeded owner placeholder so no visitor is falsely logged in as the owner
+    const cleaned = (parsed as StoredAccountProfile[]).filter(
+      (acc) => acc.id !== LEGACY_OWNER_PREAUTH_ID
+    );
+    if (cleaned.length !== parsed.length) {
+      saveSavedAccounts(cleaned);
+    }
+    return cleaned;
   } catch {
     return [];
   }
@@ -45,7 +51,12 @@ export function saveSavedAccounts(accounts: StoredAccountProfile[]): void {
 
 export function loadActiveAccountId(): string | null {
   try {
-    return localStorage.getItem(ACTIVE_ACCOUNT_ID_KEY);
+    const id = localStorage.getItem(ACTIVE_ACCOUNT_ID_KEY);
+    if (id === LEGACY_OWNER_PREAUTH_ID) {
+      localStorage.removeItem(ACTIVE_ACCOUNT_ID_KEY);
+      return null;
+    }
+    return id;
   } catch {
     return null;
   }
@@ -89,52 +100,6 @@ export function markCodenameConfirmed(key: string): void {
   }
 }
 
-/**
- * Ensures the app owner (terence.r.daniels@gmail.com) is recognized as already
- * logged on without requiring a first-time codename setup prompt.
- */
-export function ensureOwnerPreauthAccount(): {
-  ownerAccount: StoredAccountProfile;
-  accounts: StoredAccountProfile[];
-  activeId: string;
-} {
-  const existing = loadSavedAccounts();
-  let ownerAccount = existing.find(
-    (a) => a.id === OWNER_ACCOUNT_ID || isOwnerEmail(a.email)
-  );
-  let accounts = existing;
-
-  if (!ownerAccount) {
-    ownerAccount = {
-      id: OWNER_ACCOUNT_ID,
-      kind: 'google',
-      email: OWNER_PREAUTH_EMAIL,
-      displayName: 'Terence',
-      fazeHandle: 'terence',
-      lastUsedAt: Date.now(),
-      isPreauthOwner: true,
-    };
-    accounts = [ownerAccount, ...existing];
-    saveSavedAccounts(accounts);
-  } else if (!ownerAccount.isPreauthOwner) {
-    ownerAccount = { ...ownerAccount, isPreauthOwner: true };
-    accounts = accounts.map((a) => (a.id === ownerAccount!.id ? ownerAccount! : a));
-    saveSavedAccounts(accounts);
-  }
-
-  const storedActive = loadActiveAccountId();
-  const activeId =
-    storedActive && accounts.some((a) => a.id === storedActive)
-      ? storedActive
-      : ownerAccount.id;
-  if (activeId !== storedActive) {
-    saveActiveAccountId(activeId);
-  }
-
-  markCodenameConfirmed(ownerAccount.id);
-  return { ownerAccount, accounts, activeId };
-}
-
 export function upsertGoogleAccount(input: {
   uid: string;
   email?: string | null;
@@ -149,9 +114,7 @@ export function upsertGoogleAccount(input: {
   const fallbackHandle =
     normalizeFazeHandle(input.fazeHandle || (isOwner ? 'terence' : cleanName)) ||
     `user${input.uid.slice(0, 6).toLowerCase()}`;
-  const prev =
-    existing.find((a) => a.id === id) ||
-    (isOwner ? existing.find((a) => a.id === OWNER_ACCOUNT_ID || isOwnerEmail(a.email)) : undefined);
+  const prev = existing.find((a) => a.id === id);
 
   const entry: StoredAccountProfile = {
     id,
@@ -164,14 +127,9 @@ export function upsertGoogleAccount(input: {
       : prev?.fazeHandle || fallbackHandle,
     photoUrl: input.photoUrl || prev?.photoUrl || undefined,
     lastUsedAt: Date.now(),
-    isPreauthOwner: isOwner || prev?.isPreauthOwner,
   };
 
-  // Deduplicate the preauth placeholder once the owner connects their real Google UID
-  const filtered = existing.filter(
-    (a) => a.id !== id && !(isOwner && a.id === OWNER_ACCOUNT_ID)
-  );
-  const next = [entry, ...filtered];
+  const next = [entry, ...existing.filter((a) => a.id !== id)];
   saveSavedAccounts(next);
   saveActiveAccountId(id);
   if (isOwner) {

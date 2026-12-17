@@ -130,7 +130,6 @@ export function TrackRecoveryDrawer({
   const [identifyErrors, setIdentifyErrors] = useState<Record<string, string>>({});
   const [savingIds, setSavingIds] = useState<Record<string, boolean>>({});
   const [recentlyDeleted, setRecentlyDeleted] = useState<DeletedUndoEntry[]>([]);
-  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
 
   const crawlRunIdRef = useRef(0);
@@ -149,7 +148,6 @@ export function TrackRecoveryDrawer({
   const runCrawl = useCallback(async () => {
     const runId = ++crawlRunIdRef.current;
     setCrawling(true);
-    setConfirmBatchDelete(false);
     setIdentifyErrors({});
     setProgress({ phase: 'Scanning library for unnamed & random filenames…', processed: 0, total: 0 });
 
@@ -451,7 +449,6 @@ export function TrackRecoveryDrawer({
       }
       setCandidates((prev) => prev.filter((c) => !removedIds.has(c.suspect.id)));
       setRecentlyDeleted((prev) => [...deletedEntries, ...prev].slice(0, 20));
-      setConfirmBatchDelete(false);
       onNotify?.(
         `Removed ${removedIds.size} verified unnamed ${removedIds.size === 1 ? 'duplicate' : 'duplicates'} (Undo available below).`,
         'info'
@@ -586,39 +583,17 @@ export function TrackRecoveryDrawer({
               </button>
             )}
 
-            {counts.highConfDuplicates > 0 && !confirmBatchDelete && (
+            {counts.highConfDuplicates > 0 && (
               <button
                 type="button"
-                onClick={() => setConfirmBatchDelete(true)}
+                onClick={() => void handleBatchDeleteHighConfidenceDuplicates()}
                 disabled={batchBusy || crawling}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-400/30 transition disabled:opacity-50"
+                className="inline-flex items-center justify-center p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-400 hover:text-red-300 border border-red-500/35 transition disabled:opacity-50"
+                title={`Delete ${counts.highConfDuplicates} 94%+ duplicate tracks`}
+                aria-label={`Delete ${counts.highConfDuplicates} duplicate tracks`}
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete 94%+ Duplicates ({counts.highConfDuplicates})
+                <Trash2 className="w-4 h-4" />
               </button>
-            )}
-
-            {confirmBatchDelete && (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-950/80 border border-rose-500/40 text-xs">
-                <span className="text-rose-200">
-                  Remove {counts.highConfDuplicates} exact duplicates?
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleBatchDeleteHighConfidenceDuplicates()}
-                  disabled={batchBusy}
-                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
-                >
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmBatchDelete(false)}
-                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-zinc-200"
-                >
-                  Cancel
-                </button>
-              </div>
             )}
           </div>
         </div>

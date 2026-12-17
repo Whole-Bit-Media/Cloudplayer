@@ -2,7 +2,12 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { MToonMaterial, VRM, VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import type { IAudioEngine } from '../audio/types';
 import type {
@@ -1314,15 +1319,66 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
       addContactShadow(0.96, 0, museActor.appearance.formFactor === 'vehicle' ? 1.15 : 0.58);
     }
 
-    // Native @pixiv/three-vrm VRM 0.x & 1.0 Loader + GLB / 2.5D Illustrated Sheet Support
+    // Native @pixiv/three-vrm VRM 0.x & 1.0 Loader + GLB / FBX / OBJ / DAE / STL / PLY / 2.5D Sheet Support
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
+    const fbxLoader = new FBXLoader();
+    const objLoader = new OBJLoader();
+    const colladaLoader = new ColladaLoader();
+    const stlLoader = new STLLoader();
+    const plyLoader = new PLYLoader();
     const texLoader = new THREE.TextureLoader();
     const loadedCustomObjects: THREE.Object3D[] = [];
     const loadedVrms: VRM[] = [];
 
+    function mountNormalizedObject(target: RigHandles, model: THREE.Object3D) {
+      const box = new THREE.Box3().setFromObject(model);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(0.01, size.y, size.x, size.z);
+      const normScale = 1.78 / maxDim;
+
+      model.scale.multiplyScalar(normScale);
+      model.position.set(
+        -center.x * normScale,
+        -box.min.y * normScale,
+        -center.z * normScale
+      );
+      model.traverse((node: THREE.Object3D) => {
+        const m = node as THREE.Mesh;
+        if (m.isMesh) {
+          m.frustumCulled = false;
+          if (!m.material) {
+            m.material = new THREE.MeshStandardMaterial({
+              color: 0xd1d5db,
+              roughness: 0.52,
+              metalness: 0.14,
+            });
+          }
+          if (!isSoftwareGl) {
+            m.castShadow = true;
+            m.receiveShadow = true;
+          }
+        }
+      });
+
+      while (target.root.children.length > 0) {
+        const c = target.root.children[0];
+        target.root.remove(c);
+        disposeObject3D(c);
+      }
+      const pivot = new THREE.Group();
+      pivot.add(model);
+      target.root.add(pivot);
+      target.bodyPivot = pivot;
+      target.vrm = null;
+      target.isCustomModel = true;
+      loadedCustomObjects.push(model);
+    }
+
     function attachCustomModel(target: RigHandles, url: string, fileName?: string | null) {
-      const isImageSheet = /\.(png|jpe?g|webp)$/i.test(fileName || '');
+      const lowerName = (fileName || '').toLowerCase();
+      const isImageSheet = /\.(png|jpe?g|webp)$/i.test(lowerName);
       if (isImageSheet) {
         texLoader.load(
           url,
@@ -1362,6 +1418,130 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
             target.vrm = null;
             target.isCustomModel = true;
             loadedCustomObjects.push(cardMesh);
+          },
+          undefined,
+          () => {}
+        );
+        return;
+      }
+
+      if (lowerName.endsWith('.fbx')) {
+        fbxLoader.load(
+          url,
+          (group) => {
+            if (disposed) {
+              disposeObject3D(group);
+              return;
+            }
+            mountNormalizedObject(target, group);
+          },
+          undefined,
+          () => {}
+        );
+        return;
+      }
+
+      if (lowerName.endsWith('.obj')) {
+        objLoader.load(
+          url,
+          (group) => {
+            if (disposed) {
+              disposeObject3D(group);
+              return;
+            }
+            group.traverse((node: THREE.Object3D) => {
+              const m = node as THREE.Mesh;
+              if (m.isMesh) {
+                m.material = new THREE.MeshStandardMaterial({
+                  color: 0xdbe4f0,
+                  roughness: 0.48,
+                  metalness: 0.16,
+                });
+              }
+            });
+            mountNormalizedObject(target, group);
+          },
+          undefined,
+          () => {}
+        );
+        return;
+      }
+
+      if (lowerName.endsWith('.dae')) {
+        colladaLoader.load(
+          url,
+          (collada) => {
+            if (!collada?.scene) return;
+            if (disposed) {
+              disposeObject3D(collada.scene);
+              return;
+            }
+            mountNormalizedObject(target, collada.scene);
+          },
+          undefined,
+          () => {}
+        );
+        return;
+      }
+
+      if (lowerName.endsWith('.stl')) {
+        stlLoader.load(
+          url,
+          (geometry) => {
+            if (disposed) {
+              geometry.dispose();
+              return;
+            }
+            geometry.computeVertexNormals();
+            const mesh = new THREE.Mesh(
+              geometry,
+              new THREE.MeshStandardMaterial({
+                color: 0xd8dee9,
+                roughness: 0.44,
+                metalness: 0.22,
+              })
+            );
+            mountNormalizedObject(target, mesh);
+          },
+          undefined,
+          () => {}
+        );
+        return;
+      }
+
+      if (lowerName.endsWith('.ply')) {
+        plyLoader.load(
+          url,
+          (geometry) => {
+            if (disposed) {
+              geometry.dispose();
+              return;
+            }
+            const hasColor = Boolean(geometry.getAttribute('color'));
+            const hasIndex = Boolean(geometry.index && geometry.index.count > 0);
+            let obj: THREE.Object3D;
+            if (hasIndex) {
+              geometry.computeVertexNormals();
+              obj = new THREE.Mesh(
+                geometry,
+                new THREE.MeshStandardMaterial({
+                  color: hasColor ? 0xffffff : 0xd8dee9,
+                  vertexColors: hasColor,
+                  roughness: 0.5,
+                  metalness: 0.15,
+                })
+              );
+            } else {
+              obj = new THREE.Points(
+                geometry,
+                new THREE.PointsMaterial({
+                  size: 0.025,
+                  color: hasColor ? 0xffffff : 0x22d3ee,
+                  vertexColors: hasColor,
+                })
+              );
+            }
+            mountNormalizedObject(target, obj);
           },
           undefined,
           () => {}

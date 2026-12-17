@@ -23,6 +23,7 @@ import {
 import { EQ_PRESETS, type EqPresetName, type IAudioEngine } from '../audio/types';
 import type { Track } from '../sources/types';
 import {
+  AVATAR_ACCEPT_STRING,
   CUSTOMIZATION_TIPS,
   MBTI_LIST,
   MBTI_PROFILES,
@@ -30,6 +31,7 @@ import {
   MUSE_BIAS_POOL,
   autofillMuseFromMbtiAndBiases,
   fetchMuseBackendStatus,
+  isSupportedAvatarFileName,
   requestMuseReaction,
   rollRandomBiases,
   type AvatarAccentStyle,
@@ -232,9 +234,11 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
     const file = e.target.files?.[0] ?? null;
     e.target.value = '';
     if (!file) return;
-    const ext = file.name.toLowerCase();
-    if (!ext.endsWith('.glb') && !ext.endsWith('.gltf') && !ext.endsWith('.vrm')) {
-      onNotify('Choose a .vrm, .glb, or .gltf 3D model file.', 'warn');
+    if (!isSupportedAvatarFileName(file.name)) {
+      onNotify(
+        'Choose a .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg character file.',
+        'warn'
+      );
       return;
     }
     if (inspectedIsMuse) {
@@ -446,7 +450,7 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".vrm,.glb,.gltf"
+                  accept={AVATAR_ACCEPT_STRING}
                   onChange={handleModelFilePick}
                   className="hidden"
                 />
@@ -454,10 +458,10 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#181D2A] border border-white/[0.1] text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50 transition-colors"
-                  title="Import local .vrm, .glb, or .gltf 3D avatar or vehicle"
+                  title="Upload .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg character"
                 >
                   <Upload className="w-3 h-3 text-[#E08E45]" />
-                  <span>Import .vrm / .glb</span>
+                  <span>Upload Character</span>
                 </button>
                 {inspectedModelUrl && (
                   <button

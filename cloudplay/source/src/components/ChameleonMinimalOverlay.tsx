@@ -397,7 +397,9 @@ export function ChameleonMinimalOverlay({
     origY: number;
     w: number;
     h: number;
+    moved: boolean;
   } | null>(null);
+  const lastDragEndedAtRef = useRef<number>(0);
 
   const startPanelDrag = useCallback(
     (panel: 'left' | 'right' | 'stage', e: React.PointerEvent<HTMLElement>) => {
@@ -421,6 +423,7 @@ export function ChameleonMinimalOverlay({
         origY: origin.y,
         w,
         h,
+        moved: false,
       };
     },
     [leftPos, rightPos, stagePos]
@@ -429,9 +432,14 @@ export function ChameleonMinimalOverlay({
   const movePanelDrag = useCallback((e: React.PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+      drag.moved = true;
+    }
     const next = clampPos(
-      drag.origX + (e.clientX - drag.startX),
-      drag.origY + (e.clientY - drag.startY),
+      drag.origX + dx,
+      drag.origY + dy,
       drag.w,
       drag.h
     );
@@ -441,7 +449,11 @@ export function ChameleonMinimalOverlay({
   }, []);
 
   const endPanelDrag = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    if (!dragRef.current) return;
+    const drag = dragRef.current;
+    if (!drag) return;
+    if (drag.moved) {
+      lastDragEndedAtRef.current = Date.now();
+    }
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
     } catch {
@@ -519,9 +531,10 @@ export function ChameleonMinimalOverlay({
     </>
   );
 
-  // Double-click anywhere on headers or empty backdrop returns to Full UI with NO Chameleon
+  // Double-click anywhere on headers returns to Full UI with NO Chameleon (ignored right after dragging a panel)
   const handleDoubleClickToFullUi = useCallback(
     (e: React.MouseEvent) => {
+      if (Date.now() - lastDragEndedAtRef.current < 350) return;
       if (isInteractiveTarget(e.target)) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-panel-edge-snap="true"], [data-window-edge-rail="true"]')) return;
@@ -652,6 +665,7 @@ export function ChameleonMinimalOverlay({
               onPointerDown={(e) => startPanelDrag('left', e)}
               onPointerMove={movePanelDrag}
               onPointerUp={endPanelDrag}
+              onPointerCancel={endPanelDrag}
               onDoubleClick={handleDoubleClickToFullUi}
               className="px-3 py-2.5 border-b border-white/[0.1] bg-black/45 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing shrink-0"
               title="Drag to move panel · Double-click to return to Full UI"
@@ -966,12 +980,16 @@ export function ChameleonMinimalOverlay({
                   type="range"
                   min={0}
                   max={1000}
+                  step={1}
                   value={scrubValue ?? progressValue}
                   disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
                   onChange={(e) => {
                     const v = Number(e.target.value);
                     scrubRef.current = v;
                     setScrubValue(v);
+                    if (timePos.duration > 0) {
+                      onSeek((v / 1000) * timePos.duration);
+                    }
                   }}
                   onPointerUp={() => {
                     if (scrubRef.current !== null && timePos.duration > 0) {
@@ -1158,6 +1176,7 @@ export function ChameleonMinimalOverlay({
                 onPointerDown={(e) => startPanelDrag('right', e)}
                 onPointerMove={movePanelDrag}
                 onPointerUp={endPanelDrag}
+                onPointerCancel={endPanelDrag}
                 onDoubleClick={handleDoubleClickToFullUi}
                 className="px-3 py-2.5 border-b border-white/[0.1] bg-black/45 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing shrink-0"
                 title="Drag to move panel · Double-click to return to Full UI"
@@ -1364,6 +1383,7 @@ export function ChameleonMinimalOverlay({
             onPointerDown={(e) => startPanelDrag('stage', e)}
             onPointerMove={movePanelDrag}
             onPointerUp={endPanelDrag}
+            onPointerCancel={endPanelDrag}
             onDoubleClick={handleDoubleClickToFullUi}
             className="px-3 py-2 border-b border-white/[0.1] bg-black/55 flex flex-wrap items-center justify-between gap-2 cursor-grab active:cursor-grabbing shrink-0"
             title="Drag to move window · Double-click to return to Full UI"

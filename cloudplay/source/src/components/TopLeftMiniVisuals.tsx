@@ -16,7 +16,6 @@ import {
   Sliders,
   Upload,
   Users,
-  Wand2,
   Waves,
   X,
 } from 'lucide-react';
@@ -24,11 +23,14 @@ import { WebAudioEngine } from '../audio/engine';
 import { EQ_PRESETS } from '../audio/types';
 import { Track } from '../sources/types';
 import {
+  AVATAR_ACCEPT_STRING,
+  AVATAR_UPLOAD_FORMATS,
   MBTI_PROFILES,
   MUSE_BACKENDS,
   MUSE_BIAS_POOL,
   checkSafewordTrigger,
   describeAvatarFormat,
+  isSupportedAvatarFileName,
   requestMuseReaction,
   type MuseReactionResult,
   type SingleMuseConfig,
@@ -170,8 +172,9 @@ export function TopLeftMiniVisuals({
   const [roomPresentation, setRoomPresentation] = useState<'blind' | 'full'>('blind');
   const [blindHeightVh, setBlindHeightVh] = useState(52);
   const [stageDragOver, setStageDragOver] = useState<'user' | 'muse' | null>(null);
-  const [stemIdx] = useState(1); // Foundation Bass circle when toggled on
-  const [bassCircleVisible, setBassCircleVisible] = useState(false);
+  const [stemIdx, setStemIdx] = useState(0); // Default to All Mix radial visualizer
+  const [bassCircleVisible, setBassCircleVisible] = useState(true);
+  const [avatarStageVisible, setAvatarStageVisible] = useState(false);
   const [partiVisible, setPartiVisible] = useState(true);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [drawerSection, setDrawerSection] = useState<RoomDrawerSection>('avatar');
@@ -201,7 +204,7 @@ export function TopLeftMiniVisuals({
   const lastAutoReactTrackRef = useRef<string | null>(null);
   const lastShownReactionTsRef = useRef<number>(lastReaction?.timestamp ?? 0);
 
-  // Honor external open / customize / parti room commands (always showing avatar in view first)
+  // Honor external open / customize / parti room commands (defaulting to Visualizer in room)
   useEffect(() => {
     if (!roomCommand) return;
     setEnabled(true);
@@ -212,7 +215,8 @@ export function TopLeftMiniVisuals({
       setRoomPresentation('blind');
     }
     if (roomCommand.open) {
-      setBassCircleVisible(false);
+      setBassCircleVisible(true);
+      setAvatarStageVisible(Boolean(userModelUrl || museModelUrl));
       setPartiVisible(typeof roomCommand.parti === 'boolean' ? roomCommand.parti : true);
     } else if (typeof roomCommand.parti === 'boolean') {
       setPartiVisible(roomCommand.parti);
@@ -662,7 +666,7 @@ export function TopLeftMiniVisuals({
     setInspectedAvatar(null);
   };
 
-  const show3DStageInCircle = true;
+  const show3DStageInCircle = avatarStageVisible;
 
   return (
     <>
@@ -671,7 +675,7 @@ export function TopLeftMiniVisuals({
         className="flex items-center gap-1 rounded-lg bg-[#0B0C0E]/90 border border-white/12 px-1 py-0.5 shrink-0 shadow-inner"
         title={
           enabled
-            ? 'Mini Visuals — tap to open Avatar & Parti Room'
+            ? 'Mini Visuals — tap to open Room Visualizer'
             : 'Mini Visuals paused — click eye icon to enable'
         }
       >
@@ -695,13 +699,13 @@ export function TopLeftMiniVisuals({
           onClick={() => {
             setEnabled(true);
             setRoomPresentation('blind');
-            setBassCircleVisible(false);
-            setPartiVisible(true);
+            setBassCircleVisible(true);
+            setAvatarStageVisible(Boolean(userModelUrl || museModelUrl));
             setFullscreen(true);
           }}
           className="group relative rounded overflow-hidden bg-[#07090D] border border-white/[0.08] hover:border-[#E08E45]/60 transition-colors flex items-center"
-          aria-label="Open Parti Avatar Room"
-          title="Open Parti Avatar Room"
+          aria-label="Open Room Visualizer"
+          title="Open Room Visualizer"
         >
           <canvas
             ref={miniCanvasRef}
@@ -715,18 +719,18 @@ export function TopLeftMiniVisuals({
         </button>
       </div>
 
-      {/* Half-Screen Drop-Blind (default) or Full-Screen Visual Mix Circle + Parti Room */}
+      {/* Half-Screen Drop-Blind (default) or Full-Screen Visual Mix Circle + Upload Test Stage */}
       {fullscreen && (
         <div
           className={
             roomPresentation === 'blind'
-              ? 'fixed top-0 left-0 right-0 z-[80] bg-[#07090D] flex flex-col overflow-hidden border-b border-[#22D3EE]/35 shadow-[0_24px_64px_rgba(0,0,0,0.86)] transition-[height] duration-150 ease-out'
+              ? 'fixed top-0 left-0 right-0 z-[80] bg-[#07090D] flex flex-col overflow-hidden border-b border-[#22D3EE]/35 shadow-[0_24px_64px_rgba(0,0,0,0.86)]'
               : 'fixed inset-0 z-[80] bg-[#07090D] flex flex-col overflow-hidden'
           }
           style={roomPresentation === 'blind' ? { height: `${blindHeightVh}vh`, minHeight: 330 } : undefined}
           role="dialog"
           aria-modal={roomPresentation === 'full'}
-          aria-label="Visual Mix Circle and Parti Room"
+          aria-label="Room Visualizer and Character Upload Stage"
         >
           {/* Top Bar (solid surface, zero blur over WebGL; Back button on left) */}
           <div className="px-3.5 sm:px-5 py-2.5 border-b border-white/10 bg-[#0D1018] flex items-center justify-between gap-3 z-20 shrink-0">
@@ -748,7 +752,7 @@ export function TopLeftMiniVisuals({
                 <div className="text-[11px] text-[#9CA3AF] truncate">
                   {currentTrack
                     ? `${currentTrack.artist} · ${currentTrack.album}`
-                    : 'Drop a .vrm or .glb avatar onto the stage · Lower player stays active below'}
+                    : 'Room Visualizer · Drop any character file (.vrm, .glb, .fbx, .obj, .dae, .stl, .ply, .png) to test on stage'}
                 </div>
               </div>
             </div>
@@ -813,6 +817,7 @@ export function TopLeftMiniVisuals({
               onDragOver={(e) => {
                 if (!e.dataTransfer?.types?.includes('Files')) return;
                 e.preventDefault();
+                e.stopPropagation();
                 e.dataTransfer.dropEffect = 'copy';
                 const rect = e.currentTarget.getBoundingClientRect();
                 const onRightHalf = partiVisible && muse.enabled && e.clientX - rect.left > rect.width * 0.55;
@@ -826,27 +831,57 @@ export function TopLeftMiniVisuals({
                 const file = e.dataTransfer?.files?.[0];
                 setStageDragOver(null);
                 if (!file) return;
-                if (!/\.(vrm|glb|gltf|png|jpe?g|webp)$/i.test(file.name)) {
-                  onNotify('Drop a .vrm, .glb, .gltf, or .png avatar file onto the stage.', 'warn');
+                if (!isSupportedAvatarFileName(file.name)) {
+                  onNotify(
+                    'Supported character formats: .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, .jpg',
+                    'warn'
+                  );
                   return;
                 }
                 e.preventDefault();
+                e.stopPropagation();
                 const rect = e.currentTarget.getBoundingClientRect();
-                const onRightHalf = partiVisible && muse.enabled && e.clientX - rect.left > rect.width * 0.55;
+                const onRightHalf =
+                  avatarStageVisible && partiVisible && muse.enabled && e.clientX - rect.left > rect.width * 0.55;
                 if (onRightHalf || e.shiftKey) {
                   onImportMuseModel(file);
                 } else {
                   onImportUserModel(file);
                 }
-                setPartiVisible(true);
+                setAvatarStageVisible(true);
+                onNotify(`Testing "${file.name}" live in room`);
               }}
             >
-              {/* Optional Layer 1: Live Radial Bass Circle (off by default so avatar is shown cleanly) */}
+              {/* Layer 1: Live Radial Audio Visualizer (active by default in the room) */}
               {bassCircleVisible && (
                 <canvas ref={fullCanvasRef} className="absolute inset-0 w-full h-full block" />
               )}
 
-              {/* Layer 2: Same-Room 3D MToon / VRM Avatar Stage (always visible when room opens) */}
+              {/* Subtle Character Upload Hint Strip when viewing the Visualizer without an avatar */}
+              {!show3DStageInCircle && (
+                <div className="absolute inset-x-0 bottom-3 z-20 px-4 pointer-events-none flex justify-center">
+                  <div className="pointer-events-auto max-w-2xl w-full sm:w-auto rounded-xl bg-[#0C101B]/88 border border-white/[0.1] px-3.5 py-2 shadow-xl flex flex-wrap items-center justify-between gap-2.5 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="text-[#E5E7EB] font-medium">
+                        Character upload ready — drop a file here to test on stage
+                      </div>
+                      <div className="text-[10px] font-mono text-[#9CA3AF] truncate">
+                        Formats: {AVATAR_UPLOAD_FORMATS.map((f) => f.ext).join(' · ')}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => triggerQuickUpload('user')}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#22D3EE]/15 border border-[#22D3EE]/45 text-[#E0F2FE] hover:bg-[#22D3EE]/25 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Upload className="w-3 h-3 text-[#22D3EE]" />
+                      <span>Upload Character</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Layer 2: Same-Room 3D Character Test Stage (activated on upload or toggle) */}
               {show3DStageInCircle && (
                 <div className="absolute inset-0 z-10">
                   <PartiAvatarCanvas
@@ -869,7 +904,7 @@ export function TopLeftMiniVisuals({
                       mood: 'absorbed',
                     }}
                     museActor={
-                      partiVisible && muse.enabled
+                      partiVisible && muse.enabled && Boolean(museModelUrl)
                         ? {
                             id: muse.id,
                             label: muse.name,
@@ -884,35 +919,42 @@ export function TopLeftMiniVisuals({
                 </div>
               )}
 
-              {/* Drag-and-Drop VRM 1.0 / GLB Stage Indicator */}
+              {/* Drag-and-Drop Multi-Format Character Indicator */}
               {stageDragOver && (
                 <div className="absolute inset-3 z-30 rounded-xl border-2 border-dashed border-[#22D3EE] bg-[#070B14]/88 flex flex-col items-center justify-center gap-2 pointer-events-none">
                   <Upload className="w-7 h-7 text-[#22D3EE]" />
                   <div className="text-sm font-display font-semibold text-white">
-                    Drop .vrm or .glb to equip{' '}
-                    {stageDragOver === 'muse' ? muse.name : userAvatar.displayName}
+                    Drop character file to preview in room
                   </div>
-                  <div className="text-[11px] text-[#9CA3AF]">
-                    VRM 1.0 &amp; 0.x MToon shaders, spring-bone physics &amp; audio-IK activate automatically
+                  <div className="text-[11px] font-mono text-[#9CA3AF]">
+                    .vrm · .glb · .gltf · .fbx · .obj · .dae · .stl · .ply · .png · .webp · .jpg
                   </div>
                 </div>
               )}
 
-              {/* Hidden File Input for Quick Swap from Avatar Info Cards */}
+              {/* Hidden File Input for Quick Character Format Testing */}
               <input
                 ref={quickUploadInputRef}
                 type="file"
-                accept=".vrm,.glb,.gltf,.png,.jpg,.jpeg,.webp"
+                accept={AVATAR_ACCEPT_STRING}
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0] ?? null;
                   if (file) {
-                    if (quickUploadTargetRef.current === 'muse') {
-                      onImportMuseModel(file);
+                    if (!isSupportedAvatarFileName(file.name)) {
+                      onNotify(
+                        'Supported formats: .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, .jpg',
+                        'warn'
+                      );
                     } else {
-                      onImportUserModel(file);
+                      if (quickUploadTargetRef.current === 'muse') {
+                        onImportMuseModel(file);
+                      } else {
+                        onImportUserModel(file);
+                      }
+                      setAvatarStageVisible(true);
+                      onNotify(`Testing "${file.name}" live in room`);
                     }
-                    setPartiVisible(true);
                   }
                   e.target.value = '';
                 }}
@@ -1336,7 +1378,7 @@ export function TopLeftMiniVisuals({
               )}
             </div>
 
-            {/* Same-Room Customization & Calibration Drawer */}
+            {/* Same-Room Customization & Format Tester Drawer */}
             {customizeOpen && (
               <SameRoomCalibrationDrawer
                 engine={engine}
@@ -1354,90 +1396,87 @@ export function TopLeftMiniVisuals({
                 onClose={() => setCustomizeOpen(false)}
                 initialSection={drawerSection}
                 initialTarget={drawerTarget}
+                avatarStageVisible={avatarStageVisible}
+                onToggleAvatarStage={(vis) => setAvatarStageVisible(vis)}
               />
             )}
           </div>
 
-          {/* Clean Room Footer Bar: Bass Circle Toggle + Parti Duo + Comments + Customize */}
+          {/* Clean Room Footer Bar: Visualizer Stem Mode + Character Test Toggle + Upload + Customize */}
           <div className="px-4 sm:px-5 py-2.5 border-t border-white/10 bg-[#0D1018] flex flex-wrap items-center justify-between gap-2.5 z-20 shrink-0">
             <div className="flex items-center gap-1.5 flex-wrap">
-              {/* Optional Bass Circle Backdrop Toggle */}
-              <button
-                type="button"
-                onClick={() => setBassCircleVisible((v) => !v)}
-                aria-pressed={bassCircleVisible}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                  bassCircleVisible
-                    ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
-                    : 'bg-[#151924] border-white/12 text-[#D1D5DB] hover:bg-[#1D2333] hover:text-white'
-                }`}
-                title="Toggle reactive Bass Circle visual behind avatars"
-              >
-                <Waves className="w-3.5 h-3.5" />
-                <span>{bassCircleVisible ? 'Bass Circle: On' : 'Bass Circle'}</span>
-              </button>
+              {/* Visualizer Stem Mode Switcher */}
+              <div className="inline-flex items-center rounded-lg bg-[#090B10] border border-white/10 p-0.5">
+                {STEM_VIEWS.map((sv, idx) => (
+                  <button
+                    key={sv.id}
+                    type="button"
+                    onClick={() => {
+                      setStemIdx(idx);
+                      setBassCircleVisible(true);
+                    }}
+                    className={`px-2 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      bassCircleVisible && stemIdx === idx
+                        ? 'bg-[#E08E45] text-[#0B0C0E]'
+                        : 'text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title={`${sv.label} (${sv.bandLabel}) — ${sv.desc}`}
+                  >
+                    {sv.id === 'all' ? 'All Mix' : sv.id === 'bass' ? 'Bass' : sv.id === 'pulse' ? 'Pulse' : 'Air'}
+                  </button>
+                ))}
+              </div>
 
-              {/* Parti Duo Toggle (You + AI Listener vs Solo Avatar) */}
+              {/* Character Preview Toggle (Visualizer Only vs Uploaded Character Test) */}
               <button
                 type="button"
-                onClick={() => setPartiVisible((v) => !v)}
-                aria-pressed={partiVisible}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                  partiVisible
+                onClick={() => setAvatarStageVisible((v) => !v)}
+                aria-pressed={avatarStageVisible}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  avatarStageVisible
                     ? 'bg-[#22D3EE] border-[#22D3EE] text-[#081018]'
-                    : 'bg-[#151924] border-[#22D3EE]/40 text-[#22D3EE] hover:bg-[#22D3EE]/15'
+                    : 'bg-[#151924] border-white/12 text-[#D1D5DB] hover:text-white hover:border-[#22D3EE]/50'
                 }`}
                 title={
-                  partiVisible
-                    ? 'Switch to Solo Avatar view'
-                    : 'Show Listener companion alongside your avatar'
+                  avatarStageVisible
+                    ? 'Hide character preview and show pure Visualizer'
+                    : 'Toggle uploaded character preview in room'
                 }
               >
                 <Users className="w-3.5 h-3.5" />
-                <span>{partiVisible ? 'Parti: Duo' : 'Solo Avatar'}</span>
+                <span>{avatarStageVisible ? 'Character: On' : 'Visualizer Only'}</span>
               </button>
 
-              {/* On-Demand Speech Word Balloon Comment & Listener React Triggers */}
+              {/* Quick Upload Character Button */}
               <button
                 type="button"
-                onClick={() => setComposerOpen((v) => !v)}
-                aria-pressed={composerOpen}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                  composerOpen
-                    ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
-                    : 'bg-[#151924] border-white/15 text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50'
-                }`}
-                title="Drop a non-intrusive speech word balloon comment above your avatar"
+                onClick={() => triggerQuickUpload('user')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#151924] border border-[#22D3EE]/35 text-[#22D3EE] hover:bg-[#22D3EE]/15 transition-colors whitespace-nowrap"
+                title="Upload .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg to test in room"
               >
-                <MessageCircle className="w-3.5 h-3.5" />
-                <span>Comment</span>
+                <Upload className="w-3.5 h-3.5" />
+                <span>Upload Character</span>
               </button>
 
-              {partiVisible &&
-                muse.enabled &&
-                (muse.safewordTripped ? (
-                  <button
-                    type="button"
-                    onClick={() => onUpdateMuse({ ...muse, safewordTripped: false })}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 whitespace-nowrap"
-                  >
-                    Resume {muse.name}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={reacting}
-                    onClick={() => void handleSendToMuse()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#151924] border border-[#22D3EE]/35 text-[#22D3EE] hover:bg-[#22D3EE]/15 disabled:opacity-50 whitespace-nowrap"
-                    title={`Let ${muse.name} drop a speech balloon reaction to this track`}
-                  >
-                    <Wand2 className="w-3.5 h-3.5" />
-                    <span>{reacting ? 'Thinking...' : 'Listener React'}</span>
-                  </button>
-                ))}
+              {avatarStageVisible && (
+                <button
+                  type="button"
+                  onClick={() => setComposerOpen((v) => !v)}
+                  aria-pressed={composerOpen}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                    composerOpen
+                      ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                      : 'bg-[#151924] border-white/15 text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50'
+                  }`}
+                  title="Drop a speech word balloon comment"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Comment</span>
+                </button>
+              )}
             </div>
 
-            {/* Simplified Customize Button */}
+            {/* Customize Button */}
             <button
               type="button"
               onClick={() => setCustomizeOpen((v) => !v)}
@@ -1447,7 +1486,7 @@ export function TopLeftMiniVisuals({
                   ? 'bg-[#A78BFA] border-[#A78BFA] text-[#0B0C0E]'
                   : 'bg-[#151924] border-[#A78BFA]/40 text-[#D1D5DB] hover:text-white hover:border-[#A78BFA]'
               }`}
-              title="Customize your avatar look or upload .vrm / .glb / .png"
+              title="Open character upload formats & customization preview"
             >
               <Sliders className="w-3.5 h-3.5" />
               <span>Customize</span>

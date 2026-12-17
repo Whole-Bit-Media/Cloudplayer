@@ -46,9 +46,12 @@ fn set_chameleon_window(
     layer: String,
     click_through: bool,
 ) -> Result<(), String> {
+    let currently_decorated = window.is_decorated().unwrap_or(!enabled);
     if enabled {
-        let _ = window.set_decorations(false);
-        let _ = window.set_shadow(false);
+        if currently_decorated {
+            let _ = window.set_decorations(false);
+            let _ = window.set_shadow(false);
+        }
         match layer.as_str() {
             "top" => {
                 let _ = window.set_always_on_bottom(false);
@@ -67,8 +70,10 @@ fn set_chameleon_window(
     } else {
         let _ = window.set_always_on_top(false);
         let _ = window.set_always_on_bottom(false);
-        let _ = window.set_decorations(true);
-        let _ = window.set_shadow(true);
+        if !currently_decorated {
+            let _ = window.set_decorations(true);
+            let _ = window.set_shadow(true);
+        }
         let _ = window.set_ignore_cursor_events(false);
     }
     Ok(())
