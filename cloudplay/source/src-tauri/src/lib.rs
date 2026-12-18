@@ -3,7 +3,9 @@ mod history;
 mod loopback;
 mod taskbar;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::RwLock;
 
@@ -21,10 +23,142 @@ struct PreGlassWindowBounds {
     fullscreen: bool,
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+struct GlassInteractiveRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
 static PRE_GLASS_BOUNDS: OnceLock<Mutex<Option<PreGlassWindowBounds>>> = OnceLock::new();
+static GLASS_INTERACTIVE_RECTS: OnceLock<Mutex<Vec<GlassInteractiveRect>>> = OnceLock::new();
+static GLASS_PASS_THROUGH_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GLASS_PASS_THROUGH_GEN: AtomicU64 = AtomicU64::new(0);
+static GLASS_LAST_IGNORE: AtomicBool = AtomicBool::new(false);
 
 fn pre_glass_bounds_slot() -> &'static Mutex<Option<PreGlassWindowBounds>> {
     PRE_GLASS_BOUNDS.get_or_init(|| Mutex::new(None))
+}
+
+fn glass_interactive_rects_slot() -> &'static Mutex<Vec<GlassInteractiveRect>> {
+    GLASS_INTERACTIVE_RECTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
+    GLASS_PASS_THROUGH_ACTIVE.store(false, Ordering::SeqCst);
+    GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst);
+    GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
+    let _ = window.set_ignore_cursor_events(false);
+}
+
+fn start_pass_through_watcher(window: tauri::WebviewWindow) {
+    GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
+    let gen = GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
+    let _ = window.set_ignore_cursor_events(false);
+
+    tauri::async_runtime::spawn(async move {
+        let mut was_hotkey_down = false;
+        loop {
+            if !GLASS_PASS_THROUGH_ACTIVE.load(Ordering::SeqCst)
+                || GLASS_PASS_THROUGH_GEN.load(Ordering::SeqCst) != gen
+            {
+                break;
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                use windows::Win32::Foundation::POINT;
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, VK_LBUTTON, VK_MENU, VK_SHIFT,
+                };
+                use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+                let (hotkey_down, left_down, cursor_pt) = unsafe {
+                    let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    let g_key = (GetAsyncKeyState(0x47) as u16 & 0x8000) != 0;
+                    let lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                    let mut pt = POINT { x: 0, y: 0 };
+                    let has_pt = GetCursorPos(&mut pt).is_ok();
+                    (alt && shift && g_key, lbtn, if has_pt { Some(pt) } else { None })
+                };
+
+                // Global OS-level Alt+Shift+G escape works even when another app/desktop has focus
+                if hotkey_down && !was_hotkey_down {
+                    stop_pass_through_watcher(&window);
+                    let _ = window.eval(
+                        "window.dispatchEvent(new CustomEvent('fazer:pass-through-disabled'));",
+                    );
+                    break;
+                }
+                was_hotkey_down = hotkey_down;
+
+                // Keep pointer capture alive while actively dragging a floating panel or slider
+                let currently_ignoring = GLASS_LAST_IGNORE.load(Ordering::SeqCst);
+                if !(left_down && !currently_ignoring) {
+                    if let (Some(pt), Ok(origin)) = (cursor_pt, window.inner_position()) {
+                        let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+                        let lx = (pt.x as f64 - origin.x as f64) / sf;
+                        let ly = (pt.y as f64 - origin.y as f64) / sf;
+                        let rects = glass_interactive_rects_slot()
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let pad = 8.0_f64;
+                        let over_interactive = rects.iter().any(|r| {
+                            r.width > 0.0
+                                && r.height > 0.0
+                                && lx >= r.x - pad
+                                && lx <= r.x + r.width + pad
+                                && ly >= r.y - pad
+                                && ly <= r.y + r.height + pad
+                        });
+                        // Never lock out the window if no interactive rects have been reported yet
+                        let should_ignore = !rects.is_empty() && !over_interactive;
+                        if should_ignore != currently_ignoring {
+                            GLASS_LAST_IGNORE.store(should_ignore, Ordering::SeqCst);
+                            let _ = window.set_ignore_cursor_events(should_ignore);
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = was_hotkey_down;
+                if let (Ok(cursor), Ok(origin)) =
+                    (window.cursor_position(), window.inner_position())
+                {
+                    let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    let lx = (cursor.x - origin.x as f64) / sf;
+                    let ly = (cursor.y - origin.y as f64) / sf;
+                    let rects = glass_interactive_rects_slot()
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let pad = 8.0_f64;
+                    let over_interactive = rects.iter().any(|r| {
+                        r.width > 0.0
+                            && r.height > 0.0
+                            && lx >= r.x - pad
+                            && lx <= r.x + r.width + pad
+                            && ly >= r.y - pad
+                            && ly <= r.y + r.height + pad
+                    });
+                    let should_ignore = !rects.is_empty() && !over_interactive;
+                    let currently_ignoring = GLASS_LAST_IGNORE.load(Ordering::SeqCst);
+                    if should_ignore != currently_ignoring {
+                        GLASS_LAST_IGNORE.store(should_ignore, Ordering::SeqCst);
+                        let _ = window.set_ignore_cursor_events(should_ignore);
+                    }
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(32)).await;
+        }
+    });
 }
 
 struct AppState {
@@ -123,11 +257,15 @@ fn set_chameleon_window(
             }
         }
 
-        let _ = window.set_ignore_cursor_events(click_through);
+        if click_through {
+            start_pass_through_watcher(window.clone());
+        } else {
+            stop_pass_through_watcher(&window);
+        }
     } else {
         let _ = window.set_always_on_top(false);
         let _ = window.set_always_on_bottom(false);
-        let _ = window.set_ignore_cursor_events(false);
+        stop_pass_through_watcher(&window);
         if !currently_decorated {
             let _ = window.set_decorations(true);
             let _ = window.set_shadow(true);
@@ -152,14 +290,26 @@ fn set_chameleon_window(
             }
         }
     }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn set_glass_interactive_rects(rects: Vec<GlassInteractiveRect>) -> Result<(), String> {
+    if let Ok(mut guard) = glass_interactive_rects_slot().lock() {
+        *guard = rects;
+    }
     Ok(())
 }
 
 #[tauri::command]
 fn set_cursor_pass_through(window: tauri::WebviewWindow, ignore: bool) -> Result<(), String> {
-    window
-        .set_ignore_cursor_events(ignore)
-        .map_err(|e| e.to_string())
+    if ignore {
+        start_pass_through_watcher(window);
+    } else {
+        stop_pass_through_watcher(&window);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -563,6 +713,7 @@ pub fn run() {
             compute_track_match_key,
             record_listening_history,
             set_chameleon_window,
+            set_glass_interactive_rects,
             set_cursor_pass_through,
             open_external_url,
             close_app_window,

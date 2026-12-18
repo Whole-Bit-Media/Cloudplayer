@@ -593,13 +593,20 @@ export function ChameleonMinimalOverlay({
     </>
   );
 
-  // Double-click anywhere on headers returns to Full UI with NO Chameleon (ignored right after dragging a panel)
+  // Double-click anywhere on floating windows (headers or non-interactive surfaces) returns to Full UI
+  // with Chameleon & Pass-Through cleanly turned off (ignored right after dragging a panel)
   const handleDoubleClickToFullUi = useCallback(
     (e: React.MouseEvent) => {
       if (Date.now() - lastDragEndedAtRef.current < 350) return;
       if (isInteractiveTarget(e.target)) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-panel-edge-snap="true"], [data-window-edge-rail="true"]')) return;
+      if (
+        target?.closest(
+          '[data-panel-edge-snap="true"], [data-window-edge-rail="true"], [data-no-dblclick-exit="true"]'
+        )
+      ) {
+        return;
+      }
       e.stopPropagation();
       onExitToFullUi();
     },
@@ -712,6 +719,8 @@ export function ChameleonMinimalOverlay({
           {/* LEFT MOVABLE PANEL: Queue (Library) OR Jam Playlist with Arrows (Jams) + Play, Play Mode & Loop Controls */}
           <section
             aria-label={activeTab === 'jams' ? 'Jam Playlist and Controls' : 'Queue and Controls'}
+            data-glass-interactive="true"
+            onDoubleClick={handleDoubleClickToFullUi}
             style={{
               ...panelStyle,
               left: leftPos.x,
@@ -742,6 +751,16 @@ export function ChameleonMinimalOverlay({
                 >
                   {brandName}
                 </button>
+                {socialSettings.chameleonClickThrough && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSocialSettings({ chameleonClickThrough: false })}
+                    className="px-1.5 py-0.5 rounded bg-[#22D3EE] text-[#081018] text-[10px] font-semibold hover:bg-[#67E8F9] transition-colors whitespace-nowrap"
+                    title="Pass-Through is active on open glass — click to turn Pass-Through off (or press Alt+Shift+G)"
+                  >
+                    Pass-Through: On
+                  </button>
+                )}
               </div>
 
               {/* Context Switcher (Only Library, Jams, Stage — Sources & Dossier are Full UI only) */}
@@ -1223,6 +1242,8 @@ export function ChameleonMinimalOverlay({
           {showRightAdPanel && (
             <aside
               aria-label={showUsersInAdSpace ? 'Online Users Window' : 'Ad Window'}
+              data-glass-interactive="true"
+              onDoubleClick={handleDoubleClickToFullUi}
               style={{
                 ...panelStyle,
                 left: rightPos.x,
@@ -1444,6 +1465,8 @@ export function ChameleonMinimalOverlay({
       {isSingleStageMode && (
         <section
           aria-label="Reduced Chameleon Media Stage"
+          data-glass-interactive="true"
+          onDoubleClick={handleDoubleClickToFullUi}
           style={{
             ...panelStyle,
             left: stagePos.x,

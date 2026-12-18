@@ -70,11 +70,39 @@ export async function setNativeIgnoreCursorEvents(ignore: boolean): Promise<bool
   }
 }
 
+export interface GlassInteractiveRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Reports the live bounding rectangles (CSS logical pixels) of all interactive
+ * floating panels, Chameleon HUD bars, and dialogs to the native Tauri window
+ * watcher so clicks pass through open transparent glass while floating windows
+ * remain clickable, draggable, and double-clickable even in Pass-Through mode.
+ */
+export async function syncNativeGlassInteractiveRects(
+  rects: GlassInteractiveRect[]
+): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return false;
+  try {
+    await internals.invoke('set_glass_interactive_rects', { rects });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function applyNativeChameleonWindow(options: {
   enabled: boolean;
   layer: ChameleonLayer;
   clickThrough: boolean;
   pullFullscreen?: boolean;
+  interactiveRects?: GlassInteractiveRect[];
 }): Promise<{ nativeApplied: boolean; error?: string }> {
   if (typeof window === 'undefined') return { nativeApplied: false };
   const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
@@ -82,6 +110,12 @@ export async function applyNativeChameleonWindow(options: {
     return { nativeApplied: false };
   }
   const invoke = internals.invoke;
+
+  if (options.enabled && options.clickThrough && options.interactiveRects) {
+    await invoke('set_glass_interactive_rects', { rects: options.interactiveRects }).catch(
+      () => {}
+    );
+  }
 
   try {
     await invoke('set_chameleon_window', {
@@ -97,10 +131,13 @@ export async function applyNativeChameleonWindow(options: {
       if (options.enabled && options.pullFullscreen) {
         await invoke('plugin:window|maximize', { label: 'main' }).catch(() => {});
       }
-      await invoke('plugin:window|set_ignore_cursor_events', {
-        label: 'main',
-        value: options.enabled && options.clickThrough,
-      });
+      // Never lock out older binaries without native hit-testing when clickThrough is requested
+      if (!options.enabled || !options.clickThrough) {
+        await invoke('plugin:window|set_ignore_cursor_events', {
+          label: 'main',
+          value: false,
+        });
+      }
     } catch {
       // ignore
     }

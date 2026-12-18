@@ -301,12 +301,15 @@ html.chameleon-compact .fazer-app-shell {
   pointer-events: none !important;
 }
 
-/* Full Chameleon Click-Below-Glass pass-through mode (HUD unlock bar remains interactive) */
+/* Full Chameleon Click-Below-Glass pass-through mode (floating panels & HUD unlock bars remain interactive) */
 html.chameleon-pass-through .fazer-app-shell {
   pointer-events: none !important;
 }
 
-html.chameleon-pass-through [data-glass-unlock-hud="true"] {
+html.chameleon-pass-through [data-glass-unlock-hud="true"],
+html.chameleon-pass-through [data-glass-interactive="true"],
+html.chameleon-pass-through .fazer-chameleon-panel,
+html.chameleon-pass-through [role="dialog"] {
   pointer-events: auto !important;
 }
 

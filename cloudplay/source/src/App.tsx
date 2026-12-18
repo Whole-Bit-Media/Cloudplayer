@@ -264,8 +264,10 @@ import { applyStudioThemeToDom } from './themes/styleAtlasThemes';
 import {
   applyNativeChameleonWindow,
   closeNativeAppWindow,
+  GlassInteractiveRect,
   isRunningInTauri,
   startNativeWindowDrag,
+  syncNativeGlassInteractiveRects,
   syncNativeTaskbarTransport,
 } from './utils/tauriWindow';
 import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
@@ -947,6 +949,21 @@ export default function App() {
       });
   }, []);
 
+  const collectGlassInteractiveRects = useCallback((): GlassInteractiveRect[] => {
+    if (typeof document === 'undefined') return [];
+    const nodes = document.querySelectorAll<HTMLElement>(
+      '[data-glass-interactive="true"], [data-glass-unlock-hud="true"], .fazer-chameleon-panel, [role="dialog"]'
+    );
+    const rects: GlassInteractiveRect[] = [];
+    nodes.forEach((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 4 && r.height >= 4) {
+        rects.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+      }
+    });
+    return rects;
+  }, []);
+
   // Native Tauri Chameleon window flags — ONLY run when enabled/layer/clickThrough actually change
   // (avoids repeated DWM/WebView2 frame mutations when dragging opacity sliders or toggling Dual HUD).
   useEffect(() => {
@@ -961,6 +978,10 @@ export default function App() {
         layer: socialSettings.chameleonLayer,
         clickThrough: socialSettings.chameleonClickThrough,
         pullFullscreen: enteringGlass,
+        interactiveRects:
+          socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough
+            ? collectGlassInteractiveRects()
+            : [],
       });
     }
 
@@ -977,6 +998,49 @@ export default function App() {
     socialSettings.chameleonLayer,
     socialSettings.chameleonClickThrough,
     notifyGlassFullscreenActive,
+    collectGlassInteractiveRects,
+  ]);
+
+  // Continuously sync floating panel & HUD bounds to Rust during Pass-Through mode so clicks
+  // pass through open glass while floating windows remain 100% clickable, draggable & double-clickable
+  useEffect(() => {
+    if (!socialSettings.chameleonEnabled || !socialSettings.chameleonClickThrough) {
+      if (isRunningInTauri()) {
+        void syncNativeGlassInteractiveRects([]);
+      }
+      return;
+    }
+
+    let rafId: number | null = null;
+    const pushRects = () => {
+      void syncNativeGlassInteractiveRects(collectGlassInteractiveRects());
+    };
+    const schedulePush = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        pushRects();
+      });
+    };
+
+    pushRects();
+    const interval = window.setInterval(pushRects, 200);
+    window.addEventListener('resize', schedulePush);
+    window.addEventListener('pointerup', schedulePush, true);
+    window.addEventListener('pointermove', schedulePush, { passive: true });
+    return () => {
+      window.clearInterval(interval);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', schedulePush);
+      window.removeEventListener('pointerup', schedulePush, true);
+      window.removeEventListener('pointermove', schedulePush);
+    };
+  }, [
+    socialSettings.chameleonEnabled,
+    socialSettings.chameleonClickThrough,
+    socialSettings.chameleonCompact,
+    activeTab,
+    collectGlassInteractiveRects,
   ]);
 
   // Firebase Auth listener + Redirect Sign-In completion + Multi-Account Vault sync
@@ -2987,6 +3051,17 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [player, handleUpdateSocialSettings, showNotice]);
 
+  // Global OS-level Alt+Shift+G pass-through unlock emitted by native Tauri desktop watcher
+  useEffect(() => {
+    const onNativePassThroughDisabled = () => {
+      handleUpdateSocialSettings({ chameleonClickThrough: false });
+      showNotice('Glass Pass-Through OFF — Chameleon controls unlocked');
+    };
+    window.addEventListener('fazer:pass-through-disabled', onNativePassThroughDisabled);
+    return () =>
+      window.removeEventListener('fazer:pass-through-disabled', onNativePassThroughDisabled);
+  }, [handleUpdateSocialSettings, showNotice]);
+
   // Non-blocking remote source discovery search (local/catalog results update synchronously on every keystroke)
   useEffect(() => {
     const q = searchQuery.trim();
@@ -4417,6 +4492,7 @@ export default function App() {
         layer: targetLayer,
         clickThrough: targetClickThrough,
         pullFullscreen: true,
+        interactiveRects: targetClickThrough ? collectGlassInteractiveRects() : [],
       });
       notifyGlassFullscreenActive();
     },
@@ -4427,6 +4503,7 @@ export default function App() {
       requestGlassBrowserFullscreen,
       handleUpdateSocialSettings,
       notifyGlassFullscreenActive,
+      collectGlassInteractiveRects,
     ]
   );
 
@@ -7179,6 +7256,11 @@ export default function App() {
       {socialSettings.chameleonEnabled && !compactChameleon && (
         <div
           data-glass-unlock-hud="true"
+          data-glass-interactive="true"
+          onDoubleClick={(e) => {
+            if ((e.target as HTMLElement).closest('button, input, select, textarea, a')) return;
+            handleExitChameleonToFullUi();
+          }}
           style={{
             backgroundColor: `rgba(var(--theme-rail-rgb), ${Math.max(0.55, socialSettings.chameleonOpacity)})`,
             borderColor: 'rgba(var(--theme-accent-rgb), 0.6)',
@@ -7186,10 +7268,6 @@ export default function App() {
           className="fixed bottom-24 left-6 z-30 w-[min(600px,calc(100%-48px))] rounded-xl border backdrop-blur-md shadow-[0_0_24px_rgba(224,142,69,0.25)] px-3.5 py-2.5 text-xs space-y-2"
         >
           <div
-            onDoubleClick={(e) => {
-              if ((e.target as HTMLElement).closest('button, input')) return;
-              handleExitChameleonToFullUi();
-            }}
             className="flex items-center justify-between gap-2"
             title="Double-click bar to exit Chameleon back to normal Full UI"
           >
