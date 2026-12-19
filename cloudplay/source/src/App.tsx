@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
-  AudioWaveform,
   Bell,
   BellRing,
   Check,
   CheckCircle2,
-  ChevronDown,
   Columns2,
   Disc3,
   Download,
@@ -21,6 +19,7 @@ import {
   Headphones,
   Heart,
   Image as ImageIcon,
+  Laptop,
   Layers,
   LayoutGrid,
   LayoutPanelLeft,
@@ -48,8 +47,10 @@ import {
   SkipBack,
   SkipForward,
   Sliders,
+  Smartphone,
   Sparkles,
   StickyNote,
+  Tablet,
   Trash2,
   Tv2,
   Upload,
@@ -61,12 +62,15 @@ import {
 } from 'lucide-react';
 import { WebAudioEngine } from './audio/engine';
 import {
+  formatAllowedTypesLabel,
   LiveSonicSampler,
   loadLibraryRandomizerPrefs,
   saveLibraryRandomizerPrefs,
   SONIC_TYPE_OPTIONS,
   SonicTrackType,
+  SpecificSonicTrackType,
   subscribeLibraryRandomizerPrefs,
+  toggleAllowedSonicType,
   trackMatchesAllowedType,
 } from './audio/sonicClassifier';
 import { AudioStateSnapshot, DEFAULT_EQ_GAINS, EQ_PRESETS, EqPresetName } from './audio/types';
@@ -87,6 +91,7 @@ import { ActiveTransferState, NotificationsDrawer } from './components/Notificat
 import { RightStudioRail } from './components/RightStudioRail';
 import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
+import { SonicGenreChooser } from './components/SonicGenreChooser';
 import { SourcesAndImporterView } from './components/SourcesAndImporterView';
 import { ToolbarFazeAdvancer } from './components/ToolbarFazeAdvancer';
 import { CalibrationAndMuseModal, CalibrationStudioTab } from './components/CalibrationAndMuseModal';
@@ -94,6 +99,11 @@ import { TopLeftMiniVisuals, VisualMixRoomCommand } from './components/TopLeftMi
 import { TrackRecoveryDrawer } from './components/TrackRecoveryDrawer';
 import { TrayHoverWidget } from './components/TrayHoverWidget';
 import { VisualizerStage } from './components/VisualizerStage';
+import {
+  isInsideViewportPreview,
+  ViewportFormatId,
+  ViewportFormatShowcase,
+} from './components/ViewportFormatShowcase';
 import { WindowEdgeSnapper } from './components/WindowEdgeSnapper';
 import { BottomPartiHoverTab } from './components/BottomPartiHoverTab';
 import {
@@ -105,6 +115,16 @@ import {
   SingleMuseConfig,
   UserAvatarConfig,
 } from './muse/museEngine';
+import {
+  AvatarModelSlot,
+  bindUploadedAvatarModelToSlot,
+  deleteUploadedAvatarModel,
+  listUploadedAvatarModels,
+  loadActiveSlotAvatarModel,
+  loadUploadedAvatarModel,
+  saveUploadedAvatarModel,
+  UploadedAvatarModelMeta,
+} from './storage/avatarModelVault';
 import { loadCachedMookSnapshot, MookSyncSnapshot } from './muse/mookDriveSync';
 import {
   EyeballSafeguardMode,
@@ -446,11 +466,26 @@ export default function App() {
   const listeningAutoStartedRef = useRef(false);
   const listeningExcludedRef = useRef<Set<string>>(new Set());
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true
+  );
+  const inViewportPreviewFrame = useMemo(() => isInsideViewportPreview(), []);
+  const [viewportPreviewMode, setViewportPreviewMode] = useState<ViewportFormatId>('auto');
+  const [viewportMenuOpen, setViewportMenuOpen] = useState(false);
+
+  const handleSelectViewportFormat = useCallback(
+    (nextFormat: ViewportFormatId) => {
+      setViewportMenuOpen(false);
+      if (nextFormat !== 'auto') {
+        engine.pause();
+        player.youtube.pause();
+      }
+      setViewportPreviewMode(nextFormat);
+    },
+    [engine, player]
   );
 
   useEffect(() => {
-    const onResize = () => setIsDesktopViewport(window.innerWidth >= 1024);
+    const onResize = () => setIsDesktopViewport(window.innerWidth >= 1280);
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
@@ -537,6 +572,7 @@ export default function App() {
   const [userModelUrl, setUserModelUrl] = useState<string | null>(null);
   const [singleMuse, setSingleMuse] = useState<SingleMuseConfig>(() => loadSingleMuseConfig());
   const [museModelUrl, setMuseModelUrl] = useState<string | null>(null);
+  const [uploadedAvatarModels, setUploadedAvatarModels] = useState<UploadedAvatarModelMeta[]>([]);
   const [museLastReaction, setMuseLastReaction] = useState<MuseReactionResult | null>(null);
   const [mookSnapshot, setMookSnapshot] = useState<MookSyncSnapshot | null>(() =>
     loadCachedMookSnapshot()
@@ -553,19 +589,128 @@ export default function App() {
     saveSingleMuseConfig(next);
   }, []);
 
+  // Rehydrate persisted uploaded avatars/objects from IndexedDB on startup so they survive restarts
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const [modelsList, activeUser, activeMuse] = await Promise.all([
+        listUploadedAvatarModels(),
+        loadActiveSlotAvatarModel('user'),
+        loadActiveSlotAvatarModel('muse'),
+      ]);
+      if (cancelled) {
+        if (activeUser?.url) URL.revokeObjectURL(activeUser.url);
+        if (activeMuse?.url) URL.revokeObjectURL(activeMuse.url);
+        return;
+      }
+      setUploadedAvatarModels(modelsList);
+
+      if (activeUser) {
+        setUserModelUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return activeUser.url;
+        });
+        setUserAvatar((prev) => {
+          const next: UserAvatarConfig = {
+            ...prev,
+            appearance: {
+              ...prev.appearance,
+              customModelName: activeUser.meta.name,
+              customModelId: activeUser.meta.id,
+            },
+          };
+          saveUserAvatarConfig(next);
+          return next;
+        });
+      } else {
+        // Clear any stale filename if the IndexedDB blob is gone
+        setUserAvatar((prev) => {
+          if (!prev.appearance.customModelName && !prev.appearance.customModelId) return prev;
+          const next: UserAvatarConfig = {
+            ...prev,
+            appearance: { ...prev.appearance, customModelName: null, customModelId: null },
+          };
+          saveUserAvatarConfig(next);
+          return next;
+        });
+      }
+
+      if (activeMuse) {
+        setMuseModelUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return activeMuse.url;
+        });
+        setSingleMuse((prev) => {
+          const next: SingleMuseConfig = {
+            ...prev,
+            appearance: {
+              ...prev.appearance,
+              customModelName: activeMuse.meta.name,
+              customModelId: activeMuse.meta.id,
+            },
+          };
+          saveSingleMuseConfig(next);
+          return next;
+        });
+      } else {
+        setSingleMuse((prev) => {
+          if (!prev.appearance.customModelName && !prev.appearance.customModelId) return prev;
+          const next: SingleMuseConfig = {
+            ...prev,
+            appearance: { ...prev.appearance, customModelName: null, customModelId: null },
+          };
+          saveSingleMuseConfig(next);
+          return next;
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleImportUserModel = useCallback((file: File | null) => {
     setUserModelUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return file ? URL.createObjectURL(file) : null;
     });
+    if (!file) {
+      void bindUploadedAvatarModelToSlot('user', null);
+      setUserAvatar((prev) => {
+        const next: UserAvatarConfig = {
+          ...prev,
+          appearance: { ...prev.appearance, customModelName: null, customModelId: null },
+        };
+        saveUserAvatarConfig(next);
+        return next;
+      });
+      return;
+    }
+
     setUserAvatar((prev) => {
       const next: UserAvatarConfig = {
         ...prev,
-        appearance: { ...prev.appearance, customModelName: file ? file.name : null },
+        appearance: { ...prev.appearance, customModelName: file.name },
       };
       saveUserAvatarConfig(next);
       return next;
     });
+
+    void saveUploadedAvatarModel(file, 'user')
+      .then((meta) => {
+        setUploadedAvatarModels((prev) => [meta, ...prev.filter((m) => m.id !== meta.id)]);
+        setUserAvatar((prev) => {
+          const next: UserAvatarConfig = {
+            ...prev,
+            appearance: { ...prev.appearance, customModelName: meta.name, customModelId: meta.id },
+          };
+          saveUserAvatarConfig(next);
+          return next;
+        });
+      })
+      .catch(() => {
+        // Keep session object URL active even if IndexedDB quota is exceeded
+      });
   }, []);
 
   const handleImportMuseModel = useCallback((file: File | null) => {
@@ -573,10 +718,116 @@ export default function App() {
       if (prev) URL.revokeObjectURL(prev);
       return file ? URL.createObjectURL(file) : null;
     });
+    if (!file) {
+      void bindUploadedAvatarModelToSlot('muse', null);
+      setSingleMuse((prev) => {
+        const next: SingleMuseConfig = {
+          ...prev,
+          appearance: { ...prev.appearance, customModelName: null, customModelId: null },
+        };
+        saveSingleMuseConfig(next);
+        return next;
+      });
+      return;
+    }
+
     setSingleMuse((prev) => {
       const next: SingleMuseConfig = {
         ...prev,
-        appearance: { ...prev.appearance, customModelName: file ? file.name : null },
+        appearance: { ...prev.appearance, customModelName: file.name },
+      };
+      saveSingleMuseConfig(next);
+      return next;
+    });
+
+    void saveUploadedAvatarModel(file, 'muse')
+      .then((meta) => {
+        setUploadedAvatarModels((prev) => [meta, ...prev.filter((m) => m.id !== meta.id)]);
+        setSingleMuse((prev) => {
+          const next: SingleMuseConfig = {
+            ...prev,
+            appearance: { ...prev.appearance, customModelName: meta.name, customModelId: meta.id },
+          };
+          saveSingleMuseConfig(next);
+          return next;
+        });
+      })
+      .catch(() => {
+        // Keep session object URL active even if IndexedDB quota is exceeded
+      });
+  }, []);
+
+  const handleSelectUploadedAvatarModel = useCallback(
+    async (slot: AvatarModelSlot, modelId: string) => {
+      const loaded = await loadUploadedAvatarModel(modelId);
+      if (!loaded) return;
+      await bindUploadedAvatarModelToSlot(slot, loaded.meta.id);
+      if (slot === 'user') {
+        setUserModelUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return loaded.url;
+        });
+        setUserAvatar((prev) => {
+          const next: UserAvatarConfig = {
+            ...prev,
+            appearance: {
+              ...prev.appearance,
+              customModelName: loaded.meta.name,
+              customModelId: loaded.meta.id,
+            },
+          };
+          saveUserAvatarConfig(next);
+          return next;
+        });
+      } else {
+        setMuseModelUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return loaded.url;
+        });
+        setSingleMuse((prev) => {
+          const next: SingleMuseConfig = {
+            ...prev,
+            appearance: {
+              ...prev.appearance,
+              customModelName: loaded.meta.name,
+              customModelId: loaded.meta.id,
+            },
+          };
+          saveSingleMuseConfig(next);
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const handleDeleteUploadedAvatarModel = useCallback(async (modelId: string) => {
+    const { clearedSlots } = await deleteUploadedAvatarModel(modelId);
+    setUploadedAvatarModels((prev) => prev.filter((m) => m.id !== modelId));
+
+    setUserAvatar((prev) => {
+      if (prev.appearance.customModelId !== modelId && !clearedSlots.includes('user')) return prev;
+      setUserModelUrl((cur) => {
+        if (cur) URL.revokeObjectURL(cur);
+        return null;
+      });
+      const next: UserAvatarConfig = {
+        ...prev,
+        appearance: { ...prev.appearance, customModelName: null, customModelId: null },
+      };
+      saveUserAvatarConfig(next);
+      return next;
+    });
+
+    setSingleMuse((prev) => {
+      if (prev.appearance.customModelId !== modelId && !clearedSlots.includes('muse')) return prev;
+      setMuseModelUrl((cur) => {
+        if (cur) URL.revokeObjectURL(cur);
+        return null;
+      });
+      const next: SingleMuseConfig = {
+        ...prev,
+        appearance: { ...prev.appearance, customModelName: null, customModelId: null },
       };
       saveSingleMuseConfig(next);
       return next;
@@ -617,35 +868,12 @@ export default function App() {
   const [sidebarRandomizerPrefs, setSidebarRandomizerPrefs] = useState(() =>
     loadLibraryRandomizerPrefs()
   );
-  const [sidebarTypeMenuOpen, setSidebarTypeMenuOpen] = useState(false);
-  const sidebarTypeDropdownRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return subscribeLibraryRandomizerPrefs((next) => {
       setSidebarRandomizerPrefs(next);
     });
   }, []);
-
-  useEffect(() => {
-    if (!sidebarTypeMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (
-        sidebarTypeDropdownRef.current &&
-        !sidebarTypeDropdownRef.current.contains(e.target as Node)
-      ) {
-        setSidebarTypeMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSidebarTypeMenuOpen(false);
-    };
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [sidebarTypeMenuOpen]);
   const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
   const [jams, setJams] = useState<JamRoomDoc[]>([]);
   const [activeJamId, setActiveJamId] = useState<string | null>(null);
@@ -952,7 +1180,7 @@ export default function App() {
   const collectGlassInteractiveRects = useCallback((): GlassInteractiveRect[] => {
     if (typeof document === 'undefined') return [];
     const nodes = document.querySelectorAll<HTMLElement>(
-      '[data-glass-interactive="true"], [data-glass-unlock-hud="true"], .fazer-chameleon-panel, [role="dialog"]'
+      '[data-glass-interactive="true"], [data-glass-unlock-hud="true"], [data-queue-context-menu="true"], [data-selection-context-menu="true"], [data-sonic-chooser-menu="true"], .fazer-chameleon-panel, [role="dialog"]'
     );
     const rects: GlassInteractiveRect[] = [];
     nodes.forEach((el) => {
@@ -970,18 +1198,17 @@ export default function App() {
     const prevEnabled = wasChameleonAppliedRef.current;
     const enteringGlass = socialSettings.chameleonEnabled && !prevEnabled;
     const exitingGlass = !socialSettings.chameleonEnabled && prevEnabled;
+    const effectiveClickThrough =
+      socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough;
 
     if (socialSettings.chameleonEnabled || prevEnabled) {
       wasChameleonAppliedRef.current = socialSettings.chameleonEnabled;
       void applyNativeChameleonWindow({
         enabled: socialSettings.chameleonEnabled,
         layer: socialSettings.chameleonLayer,
-        clickThrough: socialSettings.chameleonClickThrough,
+        clickThrough: effectiveClickThrough,
         pullFullscreen: enteringGlass,
-        interactiveRects:
-          socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough
-            ? collectGlassInteractiveRects()
-            : [],
+        interactiveRects: effectiveClickThrough ? collectGlassInteractiveRects() : [],
       });
     }
 
@@ -1001,8 +1228,8 @@ export default function App() {
     collectGlassInteractiveRects,
   ]);
 
-  // Continuously sync floating panel & HUD bounds to Rust during Pass-Through mode so clicks
-  // pass through open glass while floating windows remain 100% clickable, draggable & double-clickable
+  // Continuously sync floating panel, context menu, and portaled dropdown bounds to Rust during
+  // Pass-Through mode so open glass clicks go below while floating windows & menus stay 100% interactive
   useEffect(() => {
     if (!socialSettings.chameleonEnabled || !socialSettings.chameleonClickThrough) {
       if (isRunningInTauri()) {
@@ -1024,12 +1251,20 @@ export default function App() {
     };
 
     pushRects();
-    const interval = window.setInterval(pushRects, 200);
+    const interval = window.setInterval(pushRects, 180);
+    const observer =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => schedulePush())
+        : null;
+    if (observer && document.body) {
+      observer.observe(document.body, { childList: true, subtree: false });
+    }
     window.addEventListener('resize', schedulePush);
     window.addEventListener('pointerup', schedulePush, true);
     window.addEventListener('pointermove', schedulePush, { passive: true });
     return () => {
       window.clearInterval(interval);
+      observer?.disconnect();
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', schedulePush);
       window.removeEventListener('pointerup', schedulePush, true);
@@ -1040,6 +1275,7 @@ export default function App() {
     socialSettings.chameleonClickThrough,
     socialSettings.chameleonCompact,
     activeTab,
+    queueContextMenu,
     collectGlassInteractiveRects,
   ]);
 
@@ -4521,10 +4757,10 @@ export default function App() {
   };
 
   const handleExitChameleonToFullUi = useCallback(() => {
+    // Preserve saved chameleonClickThrough preference so re-entering Glass remembers it
     handleUpdateSocialSettings({
       chameleonEnabled: false,
       chameleonCompact: false,
-      chameleonClickThrough: false,
     });
   }, [handleUpdateSocialSettings]);
 
@@ -4675,18 +4911,85 @@ export default function App() {
       if (!useGroup) {
         queueSelectionAnchorRef.current = track.id;
       }
-      setQueueMenuShowPlaylists(true);
+      setQueueMenuShowPlaylists(false);
       setQueueMenuCreatingList(false);
       setQueueMenuNewListName('');
       setQueueContextMenu({
         x: Math.max(8, Math.min(e.clientX, window.innerWidth - 268)),
-        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 440)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)),
         primaryTrack: track,
         tracks: targetTracks,
       });
     },
     [selectedQueueIdSet, selectedQueueTracks]
   );
+
+  // Shared multi-genre Sonic Chooser pool, counts, and handlers (used by Sidebar, Full Chameleon & Dual Glass HUD)
+  const sidebarAudioBasePool = useMemo(() => {
+    const displayedAudio = displayedTracks.filter((t) => isQueueMusicTrack(t));
+    if (displayedAudio.length > 0) return displayedAudio;
+    return catalog.filter((t) => isQueueMusicTrack(t));
+  }, [displayedTracks, catalog]);
+
+  const sidebarSonicCounts = useMemo(() => {
+    const counts: Partial<Record<SonicTrackType, number>> = {};
+    for (const opt of SONIC_TYPE_OPTIONS) {
+      counts[opt.id] = sidebarAudioBasePool.filter((t) =>
+        trackMatchesAllowedType(t, opt.id, sidebarRandomizerPrefs.useSonicTrueType)
+      ).length;
+    }
+    return counts;
+  }, [sidebarAudioBasePool, sidebarRandomizerPrefs.useSonicTrueType]);
+
+  const getFilteredAudioPool = useCallback(
+    (allowedTypes: SpecificSonicTrackType[], useSonic: boolean) => {
+      const filtered = sidebarAudioBasePool.filter((t) =>
+        trackMatchesAllowedType(t, allowedTypes, useSonic)
+      );
+      return filtered.length > 0 ? filtered : sidebarAudioBasePool;
+    },
+    [sidebarAudioBasePool]
+  );
+
+  const applySonicPrefsAndRebuildQueue = useCallback(
+    (nextAllowedTypes: SpecificSonicTrackType[], nextUseSonic: boolean) => {
+      const saved = saveLibraryRandomizerPrefs({
+        allowedTypes: nextAllowedTypes,
+        useSonicTrueType: nextUseSonic,
+      });
+      setSidebarRandomizerPrefs(saved);
+      const isShuffled = queueSnap.mode === 'random';
+      const pool = getFilteredAudioPool(saved.allowedTypes, saved.useSonicTrueType);
+      if (pool.length > 0) {
+        const ordered = isShuffled
+          ? subjectiveRandomizeTracks(pool, tasteProfile, queueSnap.current)
+          : pool;
+        player.applyLibraryOrder(ordered, isShuffled);
+      }
+      const label = formatAllowedTypesLabel(saved.allowedTypes, false);
+      showNotice(`Allowed genres: ${label} (${pool.length} tracks)`);
+    },
+    [getFilteredAudioPool, player, queueSnap.current, queueSnap.mode, showNotice, tasteProfile]
+  );
+
+  const handleToggleSidebarAllowedType = useCallback(
+    (clicked: SonicTrackType) => {
+      const nextTypes = toggleAllowedSonicType(sidebarRandomizerPrefs.allowedTypes, clicked);
+      applySonicPrefsAndRebuildQueue(nextTypes, sidebarRandomizerPrefs.useSonicTrueType);
+    },
+    [sidebarRandomizerPrefs.allowedTypes, sidebarRandomizerPrefs.useSonicTrueType, applySonicPrefsAndRebuildQueue]
+  );
+
+  const handleResetSidebarAllowedTypes = useCallback(() => {
+    applySonicPrefsAndRebuildQueue([], sidebarRandomizerPrefs.useSonicTrueType);
+  }, [sidebarRandomizerPrefs.useSonicTrueType, applySonicPrefsAndRebuildQueue]);
+
+  const handleToggleSidebarSonicTrueType = useCallback(() => {
+    applySonicPrefsAndRebuildQueue(
+      sidebarRandomizerPrefs.allowedTypes,
+      !sidebarRandomizerPrefs.useSonicTrueType
+    );
+  }, [sidebarRandomizerPrefs.allowedTypes, sidebarRandomizerPrefs.useSonicTrueType, applySonicPrefsAndRebuildQueue]);
 
   // Dismiss queue context menu on outside click & handle Delete/Escape shortcuts for Queue selection
   useEffect(() => {
@@ -4745,7 +5048,7 @@ export default function App() {
 
   if (fazerClosed) {
     return (
-      <div className="h-screen w-screen bg-[#0B0C0E] text-[#F3F4F6] flex flex-col items-center justify-center gap-4 select-none">
+      <div className="h-[100dvh] w-full max-w-full bg-[#0B0C0E] text-[#F3F4F6] flex flex-col items-center justify-center gap-4 select-none">
         <div className="text-base font-display font-semibold tracking-tight">
           {socialSettings.brandName} Closed
         </div>
@@ -4762,14 +5065,14 @@ export default function App() {
 
   const snapFrameClass =
     snapEdge === 'left'
-      ? 'fixed inset-y-0 left-0 w-[56vw] min-w-[380px] max-w-[960px] h-[100dvh] border-r border-[#E08E45]/50 shadow-2xl'
+      ? 'fixed inset-y-0 left-0 w-[56vw] min-w-[320px] max-w-[960px] h-[100dvh] border-r border-[#E08E45]/50 shadow-2xl'
       : snapEdge === 'right'
-        ? 'fixed inset-y-0 right-0 w-[56vw] min-w-[380px] max-w-[960px] h-[100dvh] border-l border-[#E08E45]/50 shadow-2xl'
+        ? 'fixed inset-y-0 right-0 w-[56vw] min-w-[320px] max-w-[960px] h-[100dvh] border-l border-[#E08E45]/50 shadow-2xl'
         : snapEdge === 'top'
-          ? 'fixed inset-x-0 top-0 w-screen h-[60dvh] min-h-[380px] border-b border-[#E08E45]/50 shadow-2xl'
+          ? 'fixed inset-x-0 top-0 w-full h-[60dvh] min-h-[340px] border-b border-[#E08E45]/50 shadow-2xl'
           : snapEdge === 'bottom'
-            ? 'fixed inset-x-0 bottom-0 w-screen h-[60dvh] min-h-[380px] border-t border-[#E08E45]/50 shadow-2xl'
-            : 'h-[100dvh] w-screen relative';
+            ? 'fixed inset-x-0 bottom-0 w-full h-[60dvh] min-h-[340px] border-t border-[#E08E45]/50 shadow-2xl'
+            : 'h-[100dvh] w-full max-w-full relative';
 
   return (
     <div
@@ -4885,14 +5188,14 @@ export default function App() {
       {!compactChameleon && (
         <header
           data-tauri-drag-region
-          className="h-13 lg:h-14 pt-safe shrink-0 border-b border-white/[0.07] fazer-rail px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-5"
+          className="h-13 lg:h-14 pt-safe shrink-0 w-full max-w-full border-b border-white/[0.07] fazer-rail px-2.5 sm:px-4 xl:px-5 flex items-center justify-between gap-1.5 sm:gap-2.5 lg:gap-3 xl:gap-5"
         >
         {/* Zone 1: Mobile Queue Drawer + Brand + Top-Left Mini Visuals + Sign In / Account */}
-        <div className="flex items-center gap-2 shrink-0 min-w-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
-            className="lg:hidden inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#D1D5DB] hover:text-white active:scale-95 transition-transform"
+            className="lg:hidden inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] px-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#D1D5DB] hover:text-white active:scale-95 transition-transform shrink-0"
             aria-label="Open Queue & Sources"
             title="Open Queue & Connected Sources"
           >
@@ -4940,6 +5243,9 @@ export default function App() {
             onUpdateMuse={handleUpdateSingleMuse}
             museModelUrl={museModelUrl}
             onImportMuseModel={handleImportMuseModel}
+            uploadedModels={uploadedAvatarModels}
+            onSelectUploadedModel={handleSelectUploadedAvatarModel}
+            onDeleteUploadedModel={handleDeleteUploadedAvatarModel}
             lastReaction={museLastReaction}
             onReactionResult={setMuseLastReaction}
             mookSnapshot={mookSnapshot}
@@ -4957,7 +5263,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setAuthModalOpen(true)}
-            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-1.5 min-h-[34px] sm:min-h-0 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
               isSignedInSession
                 ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/20'
                 : 'bg-[#171A21] border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45]/15'
@@ -4973,24 +5279,24 @@ export default function App() {
             {isSignedInSession ? (
               <>
                 <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="font-mono text-[11px] max-w-[96px] sm:max-w-[120px] truncate">
-                  Cloud · @{activeLibraryUsername || myFazeHandle || 'Online'}
+                <span className="font-mono text-[11px] max-w-[76px] sm:max-w-[100px] 2xl:max-w-[130px] truncate">
+                  @{activeLibraryUsername || myFazeHandle || 'Online'}
                 </span>
               </>
             ) : (
               <>
                 <LogIn className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline max-w-[130px] truncate">
+                <span className="hidden 2xl:inline max-w-[130px] truncate">
                   {activeAccount ? `Sign In · @${activeAccount.fazeHandle}` : 'Sign In'}
                 </span>
-                <span className="xl:hidden">Sign In</span>
+                <span className="hidden sm:inline 2xl:hidden">Sign In</span>
               </>
             )}
           </button>
         </div>
 
-        {/* Zone 2: Desktop Single-Line Navigation Links (Phones use Bottom Thumb Tab Bar) */}
-        <nav className="hidden lg:flex items-center gap-5 text-sm font-medium overflow-x-auto">
+        {/* Zone 2: Desktop & Laptop Single-Line Navigation Links (Phones & Tablets use Bottom Thumb Tab Bar) */}
+        <nav className="hidden lg:flex items-center justify-center gap-3 xl:gap-5 min-w-0 flex-1 text-[13px] xl:text-sm font-medium overflow-x-auto no-scrollbar">
           {(
             [
               ['library', 'Library'],
@@ -5007,7 +5313,7 @@ export default function App() {
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
-                className={`relative py-4 text-sm transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative py-4 text-[13px] xl:text-sm transition-colors whitespace-nowrap shrink-0 ${
                   active ? 'text-[#F3F4F6]' : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
                 }`}
               >
@@ -5030,8 +5336,25 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Live Alerts Bell + FAZE Advancer + Layout + Chameleon + Settings */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Zone 3: Format Viewer + Live Alerts + Advancer + Layout + Glass Controls + Settings */}
+        <div className="flex items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
+          {!inViewportPreviewFrame && (
+            <button
+              type="button"
+              onClick={() => setViewportMenuOpen((v) => !v)}
+              className={`inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                viewportMenuOpen || viewportPreviewMode !== 'auto'
+                  ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                  : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+              }`}
+              title="View Desktop, Laptop, Tablet, Mobile, or All 4 formats"
+              aria-label="Open viewing format switcher"
+              aria-expanded={viewportMenuOpen}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">Views</span>
+            </button>
+          )}
 
           {(() => {
             const unreadInboxCount = fazeInbox.filter((i) => !i.acknowledged).length;
@@ -5046,7 +5369,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setNotificationsOpen(true)}
-                className={`relative inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                className={`relative inline-flex items-center justify-center gap-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
                   totalAlerts > 0
                     ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                     : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
@@ -5102,7 +5425,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleToggleLibraryLayout}
-            className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`hidden lg:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               libraryViewLayout === 'split'
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                 : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
@@ -5114,7 +5437,7 @@ export default function App() {
             }
           >
             <LayoutPanelLeft className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">
+            <span className="hidden 2xl:inline">
               {libraryViewLayout === 'classic' ? 'Classic' : 'Split'}
             </span>
           </button>
@@ -5129,58 +5452,59 @@ export default function App() {
               handleUpdateSocialSettings({
                 chameleonEnabled: nextChameleon,
                 chameleonCompact: false,
-                ...(nextChameleon ? {} : { chameleonClickThrough: false }),
               });
             }}
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               socialSettings.chameleonEnabled
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                 : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
             }`}
-            title="Toggle Chameleon translucent desktop mode"
+            title="Toggle Chameleon translucent desktop mode (keeps Pass-Through setting saved)"
           >
             <Eye className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Chameleon</span>
+            <span className="hidden 2xl:inline">Chameleon</span>
           </button>
 
           <button
             type="button"
             data-glass-unlock-hud="true"
-            disabled={!socialSettings.chameleonEnabled}
             onClick={() => {
-              if (!socialSettings.chameleonEnabled) return;
               const next = !socialSettings.chameleonClickThrough;
               handleUpdateSocialSettings({ chameleonClickThrough: next });
               showNotice(
                 next
-                  ? 'Click Thru ON — click apps below the glass (Alt+Shift+G or Click Thru to restore)'
-                  : 'Click Thru OFF — FAZER glass interactive'
+                  ? socialSettings.chameleonEnabled
+                    ? 'Pass-Through ON — open glass clicks pass below (saved · Alt+Shift+G to toggle)'
+                    : 'Pass-Through saved ON — will engage automatically whenever you enter Glass mode'
+                  : 'Pass-Through OFF (saved)'
               );
             }}
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              !socialSettings.chameleonEnabled
-                ? 'bg-[#14171E] border-white/[0.05] text-[#6B7280] opacity-40 cursor-not-allowed'
+            className={`hidden lg:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+              socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough
+                ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.22)]'
                 : socialSettings.chameleonClickThrough
-                  ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.22)]'
+                  ? 'bg-cyan-500/10 border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/15'
                   : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
             }`}
             title={
-              !socialSettings.chameleonEnabled
-                ? 'Enable Chameleon glass mode to use Click Thru'
-                : socialSettings.chameleonClickThrough
-                  ? 'Click Thru is ON — clicking open glass passes through to apps below (Alt+Shift+G)'
-                  : 'Click through open Chameleon glass to apps below (Alt+Shift+G)'
+              socialSettings.chameleonClickThrough
+                ? socialSettings.chameleonEnabled
+                  ? 'Pass-Through is ON & saved — clicking open glass passes through to apps below (Alt+Shift+G)'
+                  : 'Pass-Through is saved ON — activates automatically when entering Chameleon Glass'
+                : 'Enable Pass-Through in Chameleon Glass mode (saved across sessions · Alt+Shift+G)'
             }
-            aria-pressed={socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough}
+            aria-pressed={socialSettings.chameleonClickThrough}
           >
             <MousePointerClick className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Click Thru</span>
+            <span className="hidden 2xl:inline">
+              {socialSettings.chameleonClickThrough ? 'Pass-Thru On' : 'Pass-Thru'}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={handleEnterReducedChameleon}
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
               compactChameleon
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                 : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
@@ -5188,13 +5512,13 @@ export default function App() {
             title="Reduced Chameleon Mode: two movable opposite-side panels (Queue/Jam + Users/Ad) or single movable Visualizer/Images/Video stage. Double-click to return to Full UI."
           >
             <Columns2 className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Dual HUD</span>
+            <span className="hidden 2xl:inline">Dual HUD</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+            className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
             title="Studio, Social & Safety Settings"
             aria-label="Settings"
           >
@@ -5205,19 +5529,21 @@ export default function App() {
             <button
               type="button"
               onClick={() => void downloadCloudPlayRepoZip()}
-              className="hidden md:inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 xl:py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              title="Download Repo"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download Repo</span>
+              <span className="hidden xl:inline">Download Repo</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => void handlePickFiles()}
-              className="hidden md:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 xl:py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
+              title="Import Media"
             >
               <FilePlus className="w-3.5 h-3.5" />
-              <span>Import Media</span>
+              <span className="hidden xl:inline">Import Media</span>
             </button>
           )}
         </div>
@@ -5243,7 +5569,7 @@ export default function App() {
               />
             )}
 
-            {/* Left Queue Panel (Connected Sources live in the 3-section Right Rail on desktop, and here in the mobile drawer) */}
+            {/* Left Queue Panel (Connected Sources live in Right Studio Rail on xl+ desktop, and here on laptop/tablet/mobile) */}
             <aside
               className={`${
                 mobileDrawerOpen
@@ -5251,8 +5577,8 @@ export default function App() {
                   : 'hidden'
               } lg:static lg:z-auto lg:flex shrink-0 fazer-rail flex-col overflow-hidden ${
                 libraryViewLayout === 'split'
-                  ? 'lg:w-52 xl:w-[244px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
-                  : 'lg:w-72 xl:w-[300px] border-r border-white/[0.07] px-4 py-4 gap-4'
+                  ? 'lg:w-52 xl:w-[236px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
+                  : 'lg:w-60 xl:w-64 2xl:w-[292px] border-r border-white/[0.07] px-3.5 py-3.5 gap-3.5'
               }`}
             >
               {/* Mobile Drawer Close Header */}
@@ -5270,8 +5596,8 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Connected Sources (Mobile Drawer Only — Desktop hosts Connected Sources at top of Right Studio Rail) */}
-              <section className="space-y-2.5 shrink-0 lg:hidden">
+              {/* Connected Sources (Shown on Mobile/Tablet Drawer & Laptop < xl — xl+ Desktop hosts Connected Sources at top of Right Studio Rail) */}
+              <section className="space-y-2.5 shrink-0 xl:hidden">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
                     Connected Sources
@@ -5725,17 +6051,31 @@ export default function App() {
                           </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleQuickAddTrackToActiveMix(t);
-                        }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
-                        title="Add to playlist"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleQuickAddTrackToActiveMix(t);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
+                          title="Add to playlist"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveTracksFromQueue([t]);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#6B7280] hover:text-red-400"
+                          title="Remove from queue history"
+                          aria-label={`Remove ${t.title} from queue history`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -5982,7 +6322,7 @@ export default function App() {
             )}
           </section>
 
-          {/* Queue Scope: Single Shuffle Toggle + Adjacent Allowed Track Types Radio Dropdown */}
+          {/* Queue Scope: Shuffle Toggle + Multi-Genre Portal Sonic Chooser */}
           <section className="shrink-0 pt-3 border-t border-white/[0.07] space-y-2 fazer-playmode-box">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-xs font-display font-semibold text-[#D1D5DB]">Queue Scope</h2>
@@ -5992,20 +6332,15 @@ export default function App() {
             </div>
             {(() => {
               const isShuffled = queueSnap.mode === 'random';
-              const activeSonicOpt =
-                SONIC_TYPE_OPTIONS.find((o) => o.id === sidebarRandomizerPrefs.allowedType) ??
-                SONIC_TYPE_OPTIONS[0];
-              const getAudioPool = (allowedType: SonicTrackType) => {
-                const displayedAudio = displayedTracks.filter((t) => isQueueMusicTrack(t));
-                const catalogAudio = catalog.filter((t) => isQueueMusicTrack(t));
-                const base = displayedAudio.length > 0 ? displayedAudio : catalogAudio;
-                const filtered = base.filter((t) =>
-                  trackMatchesAllowedType(t, allowedType, sidebarRandomizerPrefs.useSonicTrueType)
-                );
-                return filtered.length > 0 ? filtered : base;
-              };
+              const activeLabel = formatAllowedTypesLabel(
+                sidebarRandomizerPrefs.allowedTypes,
+                false
+              );
               const applySidebarShuffleToggle = () => {
-                const pool = getAudioPool(sidebarRandomizerPrefs.allowedType);
+                const pool = getFilteredAudioPool(
+                  sidebarRandomizerPrefs.allowedTypes,
+                  sidebarRandomizerPrefs.useSonicTrueType
+                );
                 if (pool.length === 0) {
                   showNotice('Add songs to your library to shuffle playback');
                   return;
@@ -6018,33 +6353,16 @@ export default function App() {
                   const reordered = subjectiveRandomizeTracks(pool, tasteProfile, currentTrack);
                   player.applyLibraryOrder(reordered, true);
                   saveSettings({ playMode: 'random' });
-                  showNotice(
-                    `Shuffle ON · ${reordered.length} ${activeSonicOpt.shortLabel} tracks`
-                  );
+                  showNotice(`Shuffle ON · ${reordered.length} ${activeLabel} tracks`);
                 }
-              };
-              const handleSelectAllowedType = (type: SonicTrackType) => {
-                const nextPrefs = { ...sidebarRandomizerPrefs, allowedType: type };
-                setSidebarRandomizerPrefs(nextPrefs);
-                saveLibraryRandomizerPrefs(nextPrefs);
-                const opt =
-                  SONIC_TYPE_OPTIONS.find((o) => o.id === type) ?? SONIC_TYPE_OPTIONS[0];
-                const pool = getAudioPool(type);
-                if (pool.length > 0) {
-                  const ordered = isShuffled
-                    ? subjectiveRandomizeTracks(pool, tasteProfile, currentTrack)
-                    : pool;
-                  player.applyLibraryOrder(ordered, isShuffled);
-                }
-                showNotice(`Allowed track type: ${opt.label} (${pool.length} matching)`);
               };
               return (
-                <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
+                <div className="flex items-center gap-1.5 p-1 rounded-lg bg-[#0B0C0E] border border-white/[0.1] fazer-playmode-track">
                   <button
                     type="button"
                     onClick={applySidebarShuffleToggle}
                     aria-pressed={isShuffled}
-                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] rounded transition-colors whitespace-nowrap ${
+                    className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 text-[11px] rounded-md transition-colors whitespace-nowrap ${
                       isShuffled
                         ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
                         : 'bg-[#151822] text-[#D1D5DB] hover:text-white hover:bg-white/[0.08] font-medium'
@@ -6059,115 +6377,21 @@ export default function App() {
                     <span>{isShuffled ? 'Shuffle' : 'In Order'}</span>
                   </button>
 
-                  <div className="relative" ref={sidebarTypeDropdownRef}>
-                    <button
-                      type="button"
-                      onClick={() => setSidebarTypeMenuOpen((prev) => !prev)}
-                      aria-haspopup="menu"
-                      aria-expanded={sidebarTypeMenuOpen}
-                      className={`inline-flex items-center gap-1 py-1.5 px-2 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
-                        sidebarRandomizerPrefs.allowedType !== 'all' || sidebarTypeMenuOpen
-                          ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#F5CFA0]'
-                          : 'bg-[#151822] border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20'
-                      }`}
-                      title={`Allowed Track Types: ${activeSonicOpt.label}`}
-                    >
-                      <AudioWaveform className="w-3 h-3 shrink-0 text-[#E08E45]" />
-                      <span className="max-w-[68px] truncate">{activeSonicOpt.shortLabel}</span>
-                      <ChevronDown
-                        className={`w-3 h-3 shrink-0 transition-transform ${
-                          sidebarTypeMenuOpen ? 'rotate-180' : ''
-                        }`}
-                      />
-                    </button>
-
-                    {sidebarTypeMenuOpen && (
-                      <div
-                        role="radiogroup"
-                        aria-label="Allowed Track Types"
-                        className="absolute right-0 bottom-full mb-1.5 z-50 w-64 rounded-xl bg-[#11141B] border border-white/15 shadow-2xl p-2 space-y-1"
-                      >
-                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF] flex items-center justify-between">
-                          <span>Allowed Track Types</span>
-                          <span className="text-[9px] font-mono text-[#E08E45]">Radio</span>
-                        </div>
-                        {SONIC_TYPE_OPTIONS.map((opt) => {
-                          const selected = sidebarRandomizerPrefs.allowedType === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={selected}
-                              onClick={() => handleSelectAllowedType(opt.id)}
-                              className={`w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left transition-colors ${
-                                selected
-                                  ? 'bg-[#E08E45]/15 text-[#F3F4F6]'
-                                  : 'text-[#D1D5DB] hover:bg-white/[0.06]'
-                              }`}
-                            >
-                              <span
-                                className={`mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
-                                  selected
-                                    ? 'border-[#E08E45] bg-[#E08E45]/20'
-                                    : 'border-white/25 bg-transparent'
-                                }`}
-                              >
-                                {selected && (
-                                  <span className="w-1.5 h-1.5 rounded-full bg-[#E08E45]" />
-                                )}
-                              </span>
-                              <span className="min-w-0 flex-1">
-                                <span className="block text-[11px] font-medium leading-tight">
-                                  {opt.label}
-                                </span>
-                                <span className="block text-[10px] text-[#9CA3AF] leading-snug">
-                                  {opt.description}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                        <div className="pt-1.5 mt-1 border-t border-white/[0.08]">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const nextPrefs = {
-                                ...sidebarRandomizerPrefs,
-                                useSonicTrueType: !sidebarRandomizerPrefs.useSonicTrueType,
-                              };
-                              setSidebarRandomizerPrefs(nextPrefs);
-                              saveLibraryRandomizerPrefs(nextPrefs);
-                            }}
-                            className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-white/[0.05] text-left"
-                          >
-                            <div>
-                              <div className="text-[11px] font-medium text-[#F3F4F6]">
-                                True Sonic Detection
-                              </div>
-                              <div className="text-[10px] text-[#9CA3AF]">
-                                Auto-learn BPM &amp; voice vs. instrumentals
-                              </div>
-                            </div>
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold ${
-                                sidebarRandomizerPrefs.useSonicTrueType
-                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
-                                  : 'bg-white/[0.06] text-[#9CA3AF] border border-white/10'
-                              }`}
-                            >
-                              {sidebarRandomizerPrefs.useSonicTrueType ? 'ON' : 'OFF'}
-                            </span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  <SonicGenreChooser
+                    allowedTypes={sidebarRandomizerPrefs.allowedTypes}
+                    useSonicTrueType={sidebarRandomizerPrefs.useSonicTrueType}
+                    counts={sidebarSonicCounts}
+                    onToggleType={handleToggleSidebarAllowedType}
+                    onResetAll={handleResetSidebarAllowedTypes}
+                    onToggleUseSonicTrueType={handleToggleSidebarSonicTrueType}
+                    size="xs"
+                    align="left"
+                  />
                 </div>
               );
             })()}
             <p className="text-[11px] text-[#9CA3AF] leading-relaxed">
-              Toggle Shuffle or In Order and filter allowed track types on the fly.
+              Combine multiple sonic genres or toggle Shuffle on the fly.
             </p>
           </section>
         </aside>
@@ -6463,8 +6687,8 @@ export default function App() {
         </main>
       </div>
 
-      {/* Desktop Bottom Transport Deck (md and up) — sits inside left/center column so Right Studio Rail stretches all the way to the bottom */}
-      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-3 lg:px-5 items-center justify-between gap-3 lg:gap-4">
+      {/* Desktop & Tablet Bottom Transport Deck (md and up) — sits inside left/center column so Right Studio Rail stretches all the way to the bottom */}
+      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-3 lg:px-4 xl:px-5 items-center justify-between gap-2.5 lg:gap-4 overflow-hidden">
         {/* Left: Extended Horizontal Now Playing Track + Compact Quick Actions */}
         <div
           draggable={Boolean(currentTrack)}
@@ -6492,7 +6716,7 @@ export default function App() {
             setDraggingTrackTitle(null);
           }}
           onContextMenu={(e) => handleGoToTrackAlbum(currentTrack, e)}
-          className={`flex items-center gap-3 flex-[1.2] min-w-[260px] max-w-[560px] rounded-xl px-2.5 py-1.5 transition-all ${
+          className={`flex items-center gap-2.5 lg:gap-3 flex-1 lg:flex-[1.15] min-w-[165px] lg:min-w-[220px] xl:min-w-[260px] max-w-[520px] rounded-xl px-2 lg:px-2.5 py-1.5 transition-all ${
             currentTrack ? 'fazer-now-playing-deck cursor-grab shadow-lg' : ''
           }`}
           title={
@@ -6675,7 +6899,7 @@ export default function App() {
 
         {/* Transport Controls + Extended Mix + Crossfade + Volume + Seek Scrubber */}
         <div className="flex-[1.35] min-w-0 flex flex-col items-center gap-1.5">
-          <div className="flex items-center justify-center flex-wrap gap-2 lg:gap-2.5 w-full">
+          <div className="flex items-center justify-center flex-nowrap gap-1.5 lg:gap-2.5 w-full min-w-0">
             <button
               type="button"
               onClick={() => void player.prev()}
@@ -6785,7 +7009,8 @@ export default function App() {
               aria-expanded={extendedMixOpen}
             >
               <Sliders className="w-3.5 h-3.5" />
-              <span>Extended Mix</span>
+              <span className="hidden lg:inline">Extended Mix</span>
+              <span className="lg:hidden">Mix</span>
               {audioSnap.autoBeatMatch && (
                 <span className="font-mono text-[10px] tabular-nums text-emerald-300">
                   {audioSnap.targetBpm}
@@ -6861,7 +7086,7 @@ export default function App() {
                   player.setVolume(next);
                   saveSettings({ volume: next });
                 }}
-                className="studio-slider w-20"
+                className="studio-slider w-14 lg:w-20"
                 aria-label="Master Volume"
               />
             </div>
@@ -7188,6 +7413,17 @@ export default function App() {
           }
           onGoToAlbum={(t) => handleGoToTrackAlbum(t)}
           onTrackContextMenu={handleOpenQueueContextMenu}
+          onRemoveTrackFromQueue={(t) => handleRemoveTracksFromQueue([t])}
+          onClearQueue={() => {
+            player.clearQueue();
+            showNotice('Queue cleared');
+          }}
+          allowedTypes={sidebarRandomizerPrefs.allowedTypes}
+          useSonicTrueType={sidebarRandomizerPrefs.useSonicTrueType}
+          sonicTypeCounts={sidebarSonicCounts}
+          onToggleAllowedType={handleToggleSidebarAllowedType}
+          onResetAllowedTypes={handleResetSidebarAllowedTypes}
+          onToggleUseSonicTrueType={handleToggleSidebarSonicTrueType}
           savedPlaylists={savedPlaylists}
           activeQueuePlaylistId={activeQueuePlaylistId}
           activeJam={activeJam}
@@ -7290,18 +7526,23 @@ export default function App() {
                   Chameleon
                 </span>
                 <span
-                  className={`font-medium truncate transition-colors ${
+                  className={`text-sm font-display font-bold truncate transition-colors ${
                     showBlinkedMsg && currentTrackAttachedMessage
                       ? 'text-[#E08E45]'
-                      : 'text-[#F3F4F6]'
+                      : 'text-white'
                   }`}
                 >
                   {currentTrack
                     ? showBlinkedMsg && currentTrackAttachedMessage
                       ? `“${currentTrackAttachedMessage}”`
-                      : `${currentTrack.title} — ${currentTrack.artist}`
+                      : currentTrack.title
                     : 'Idle'}
                 </span>
+                {currentTrack && !(showBlinkedMsg && currentTrackAttachedMessage) && (
+                  <span className="hidden sm:inline text-xs text-[#CBD5E1] truncate max-w-[160px]">
+                    · {currentTrack.artist}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -7344,18 +7585,19 @@ export default function App() {
                   handleUpdateSocialSettings({ chameleonClickThrough: next });
                   showNotice(
                     next
-                      ? 'Click Below Glass ON — clicks pass through to apps below (Alt+Shift+G to unlock)'
-                      : 'Click Below Glass OFF'
+                      ? 'Pass-Through ON (saved) — clicks pass through open glass to apps below (Alt+Shift+G to toggle)'
+                      : 'Pass-Through OFF (saved)'
                   );
                 }}
+                aria-pressed={socialSettings.chameleonClickThrough}
                 className={`px-2 py-0.5 rounded text-[10px] font-semibold border whitespace-nowrap transition-colors ${
                   socialSettings.chameleonClickThrough
                     ? 'bg-[#22D3EE] border-[#22D3EE] text-[#081018]'
                     : 'bg-black/50 border-[#22D3EE]/45 text-[#22D3EE] hover:bg-[#22D3EE]/15'
                 }`}
-                title="Let clicks pass through the glass to apps underneath (Alt+Shift+G to toggle)"
+                title="Let clicks pass through open glass to apps underneath (saved automatically · Alt+Shift+G)"
               >
-                {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
+                {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Pass-Through: Off'}
               </button>
               <button
                 type="button"
@@ -7370,7 +7612,7 @@ export default function App() {
                 type="button"
                 onClick={handleExitChameleonToFullUi}
                 className="text-[#D1D5DB] hover:text-white p-0.5"
-                title="Exit Chameleon mode"
+                title="Exit Chameleon mode (keeps Pass-Through setting saved)"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -7384,12 +7626,9 @@ export default function App() {
             </div>
           )}
 
-          {/* High-Contrast Play Mode Row directly visible in Chameleon */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.1]">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[10px] font-display font-semibold uppercase tracking-wider text-[#F3F4F6]">
-                Play Mode
-              </span>
+          {/* High-Contrast Play Mode & Multi-Genre Row directly visible in Chameleon */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/[0.1]">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-black/75 border border-white/15">
                 {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
                   <button
@@ -7409,6 +7648,16 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              <SonicGenreChooser
+                allowedTypes={sidebarRandomizerPrefs.allowedTypes}
+                useSonicTrueType={sidebarRandomizerPrefs.useSonicTrueType}
+                counts={sidebarSonicCounts}
+                onToggleType={handleToggleSidebarAllowedType}
+                onResetAll={handleResetSidebarAllowedTypes}
+                onToggleUseSonicTrueType={handleToggleSidebarSonicTrueType}
+                size="xs"
+                align="left"
+              />
             </div>
 
             <div className="flex items-center gap-3 shrink-0">
@@ -7646,12 +7895,14 @@ export default function App() {
       {queueContextMenu && (
         <div
           data-queue-context-menu="true"
+          data-glass-interactive="true"
           style={{ left: queueContextMenu.x, top: queueContextMenu.y }}
-          className="fixed z-[95] w-64 rounded-xl bg-[#131722] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
+          className="fixed z-[150] w-64 rounded-xl bg-[#10131B]/98 backdrop-blur-2xl border border-white/[0.16] shadow-[0_24px_60px_rgba(0,0,0,0.75)] py-1.5 text-xs text-[#E5E7EB]"
           onContextMenu={(e) => e.preventDefault()}
+          onDoubleClick={(e) => e.stopPropagation()}
         >
-          <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between gap-2">
-            <span className="font-mono text-[11px] font-semibold text-[#E08E45] truncate">
+          <div className="px-3 py-1.5 border-b border-white/[0.08] flex items-center justify-between gap-2">
+            <span className="font-display text-[11px] font-semibold text-white truncate">
               {queueContextMenu.tracks.length === 1
                 ? queueContextMenu.primaryTrack.title
                 : `${queueContextMenu.tracks.length} queued tracks`}
@@ -7663,7 +7914,7 @@ export default function App() {
                   setSelectedQueueIds([]);
                   setQueueContextMenu(null);
                 }}
-                className="text-[10px] text-[#6B7280] hover:text-white shrink-0"
+                className="text-[10px] text-[#9CA3AF] hover:text-white shrink-0"
               >
                 Clear
               </button>
@@ -7671,17 +7922,31 @@ export default function App() {
           </div>
 
           {queueContextMenu.tracks.length === 1 ? (
-            <button
-              type="button"
-              onClick={() => {
-                void player.playTrack(queueContextMenu.primaryTrack);
-                setQueueContextMenu(null);
-              }}
-              className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
-            >
-              <Play className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
-              <span>Play Now</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  void player.playTrack(queueContextMenu.primaryTrack);
+                  setQueueContextMenu(null);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors font-medium text-white"
+              >
+                <Play className="w-3.5 h-3.5 text-[#E08E45] fill-current shrink-0" />
+                <span>Play Now</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  player.queueUpNext(queueContextMenu.primaryTrack);
+                  setQueueContextMenu(null);
+                  showNotice(`Playing "${queueContextMenu.primaryTrack.title}" next`);
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+              >
+                <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span>Play Next</span>
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -7689,9 +7954,9 @@ export default function App() {
                 void player.playTrackList(queueContextMenu.tracks, 0);
                 setQueueContextMenu(null);
               }}
-              className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors"
+              className="w-full px-3 py-2 text-left flex items-center gap-2.5 hover:bg-white/[0.06] transition-colors font-medium text-white"
             >
-              <Play className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <Play className="w-3.5 h-3.5 text-[#E08E45] fill-current shrink-0" />
               <span>Play Selected ({queueContextMenu.tracks.length})</span>
             </button>
           )}
@@ -8823,6 +9088,9 @@ export default function App() {
         onUpdateMuse={handleUpdateSingleMuse}
         museModelUrl={museModelUrl}
         onImportMuseModel={handleImportMuseModel}
+        uploadedModels={uploadedAvatarModels}
+        onSelectUploadedModel={handleSelectUploadedAvatarModel}
+        onDeleteUploadedModel={handleDeleteUploadedAvatarModel}
         lastReaction={museLastReaction}
         onReactionResult={setMuseLastReaction}
         mookSnapshot={mookSnapshot}
@@ -8840,7 +9108,7 @@ export default function App() {
 
       {/* Bottom-Center Hover-Reveal Parti Tab (drops half-screen blind over upper UI so lower player stays interactive) */}
       <BottomPartiHoverTab
-        hidden={nativeFullscreen || socialSettings.chameleonClickThrough}
+        hidden={nativeFullscreen || (socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough)}
         isOpen={miniVisualsFullscreen}
         museBadge={singleMuse.enabled ? singleMuse.mbti : null}
         onToggleParti={() => {
@@ -8882,11 +9150,76 @@ export default function App() {
         }}
       />
 
+      {/* Quick Viewing Format Switcher Popover (Desktop / Laptop / Tablet / Mobile / All 4) */}
+      {!inViewportPreviewFrame && viewportMenuOpen && (
+        <>
+          <div
+            className="fixed inset-0 z-[210]"
+            onClick={() => setViewportMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="menu"
+            aria-label="Choose viewing format"
+            className="fixed top-14 right-3 sm:right-5 z-[220] w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-[#11151E] border border-white/15 shadow-[0_20px_50px_rgba(0,0,0,0.82)] p-1.5 text-xs"
+          >
+            <div className="px-2.5 py-1.5 text-[10px] font-display font-semibold uppercase tracking-wider text-[#9CA3AF] border-b border-white/[0.07] mb-1">
+              Display Format Viewer
+            </div>
+            {(
+              [
+                ['desktop', 'Desktop', '1440 × 900', Monitor],
+                ['laptop', 'Laptop', '1280 × 800', Laptop],
+                ['tablet', 'Tablet', '768 × 1024', Tablet],
+                ['mobile', 'Mobile', '390 × 844', Smartphone],
+                ['all', 'All 4 Formats', 'Side-by-Side', LayoutGrid],
+              ] as const
+            ).map(([id, label, dims, Icon]) => {
+              const active = viewportPreviewMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleSelectViewportFormat(id)}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg transition-colors text-left ${
+                    active
+                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                      : 'text-[#E5E7EB] hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Icon className={`w-3.5 h-3.5 ${active ? 'text-[#0B0C0E]' : 'text-[#E08E45]'}`} />
+                    <span>{label}</span>
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] tabular-nums ${
+                      active ? 'text-[#0B0C0E]/75' : 'text-[#6B7280]'
+                    }`}
+                  >
+                    {dims}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {/* Multi-Format Live Viewport Showcase (Desktop / Laptop / Tablet / Mobile / All 4) */}
+      {!inViewportPreviewFrame && (
+        <ViewportFormatShowcase
+          brandName={socialSettings.brandName}
+          activeFormat={viewportPreviewMode}
+          onSelectFormat={handleSelectViewportFormat}
+        />
+      )}
+
       {/* Subtle Toast Notification */}
       {notice && (
         <div
           role="status"
-          className={`fixed bottom-24 left-1/2 -translate-x-1/2 z-40 rounded-lg px-4 py-2.5 text-xs font-medium shadow-xl border ${
+          className={`fixed bottom-24 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-2rem)] text-center rounded-lg px-4 py-2.5 text-xs font-medium shadow-xl border ${
             notice.tone === 'error'
               ? 'bg-[#241214] border-red-500/30 text-red-200'
               : notice.tone === 'warning'

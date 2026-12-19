@@ -348,6 +348,184 @@ fn close_app_window(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), 
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OllamaModelDto {
+    name: String,
+    size: u64,
+    parameter_size: Option<String>,
+    family: Option<String>,
+    modified_at: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OllamaDetectDto {
+    connected: bool,
+    base_url: String,
+    models: Vec<OllamaModelDto>,
+    error: Option<String>,
+}
+
+fn validate_ollama_base_url(input: Option<String>) -> Result<String, String> {
+    let raw = input
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let candidate = if raw.is_empty() {
+        "http://127.0.0.1:11434".to_string()
+    } else {
+        raw
+    };
+    if !(candidate.starts_with("http://") || candidate.starts_with("https://")) {
+        return Err("Ollama URL must start with http:// or https://".to_string());
+    }
+    if candidate.contains("169.254.169.254") || candidate.contains("metadata.google.internal") {
+        return Err("Disallowed Ollama host address".to_string());
+    }
+    Ok(candidate)
+}
+
+#[tauri::command]
+async fn ollama_detect_models(base_url: Option<String>) -> Result<OllamaDetectDto, String> {
+    let resolved = validate_ollama_base_url(base_url)?;
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+
+    let mut urls_to_try = vec![resolved.clone()];
+    if resolved == "http://127.0.0.1:11434" {
+        urls_to_try.push("http://localhost:11434".to_string());
+    }
+
+    let mut last_err = String::from("Ollama did not respond.");
+    for url in urls_to_try {
+        let endpoint = format!("{url}/api/tags");
+        match client.get(&endpoint).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({ "models": [] }));
+                let mut models = Vec::new();
+                if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let details = item.get("details");
+                        let parameter_size = details
+                            .and_then(|d| d.get("parameter_size"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let family = details
+                            .and_then(|d| d.get("family"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let modified_at = item
+                            .get("modified_at")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        models.push(OllamaModelDto {
+                            name,
+                            size,
+                            parameter_size,
+                            family,
+                            modified_at,
+                        });
+                    }
+                }
+                return Ok(OllamaDetectDto {
+                    connected: true,
+                    base_url: url,
+                    models,
+                    error: None,
+                });
+            }
+            Ok(resp) => {
+                last_err = format!("Ollama returned HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_err = format!("Could not reach Ollama at {url}: {e}");
+            }
+        }
+    }
+
+    Ok(OllamaDetectDto {
+        connected: false,
+        base_url: resolved,
+        models: Vec::new(),
+        error: Some(last_err),
+    })
+}
+
+#[tauri::command]
+async fn ollama_chat(
+    base_url: Option<String>,
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+) -> Result<String, String> {
+    let resolved = validate_ollama_base_url(base_url)?;
+    let clean_model = model.trim();
+    if clean_model.is_empty() || clean_model.len() > 120 {
+        return Err("Invalid Ollama model name.".to_string());
+    }
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(35))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+
+    let payload = serde_json::json!({
+        "model": clean_model,
+        "stream": false,
+        "format": "json",
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+
+    let endpoint = format!("{resolved}/api/chat");
+    let resp = client
+        .post(&endpoint)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Ollama at {resolved}: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Ollama returned HTTP {} for model '{clean_model}'. Make sure the model is pulled.",
+            resp.status().as_u16()
+        ));
+    }
+
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid JSON from Ollama: {e}"))?;
+
+    let content = body
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("{}")
+        .to_string();
+
+    Ok(content)
+}
+
 #[tauri::command]
 fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
     let monitor = window
@@ -721,7 +899,9 @@ pub fn run() {
             list_system_windows,
             browse_system_apps,
             launch_or_focus_app,
-            sync_taskbar_transport
+            sync_taskbar_transport,
+            ollama_detect_models,
+            ollama_chat
         ])
         .run(tauri::generate_context!())
         .expect("error running CloudPlay desktop application");

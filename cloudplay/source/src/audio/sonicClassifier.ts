@@ -124,9 +124,73 @@ export interface TrackSonicProfile {
 const SONIC_PROFILES_STORAGE_KEY = 'fazer_sonic_profiles_v1';
 const RANDOMIZER_PREFS_STORAGE_KEY = 'fazer_library_randomizer_prefs_v1';
 
+export type SpecificSonicTrackType = Exclude<SonicTrackType, 'all'>;
+
 export interface LibraryRandomizerPrefs {
+  /** Legacy single-value field kept synced for backwards compatibility. */
   allowedType: SonicTrackType;
+  /** Multi-select list of active sonic types. Empty array means All Allowed Music. */
+  allowedTypes: SpecificSonicTrackType[];
   useSonicTrueType: boolean;
+}
+
+const VALID_SPECIFIC_TYPES = new Set<SpecificSonicTrackType>(
+  SONIC_TYPE_OPTIONS.filter((o): o is SonicTypeOption & { id: SpecificSonicTrackType } => o.id !== 'all').map(
+    (o) => o.id
+  )
+);
+
+export function normalizeAllowedTypes(
+  input?: SonicTrackType | readonly string[] | null
+): SpecificSonicTrackType[] {
+  if (!input || input === 'all') return [];
+  if (typeof input === 'string') {
+    return VALID_SPECIFIC_TYPES.has(input as SpecificSonicTrackType)
+      ? [input as SpecificSonicTrackType]
+      : [];
+  }
+  const seen = new Set<SpecificSonicTrackType>();
+  const out: SpecificSonicTrackType[] = [];
+  for (const item of input) {
+    if (VALID_SPECIFIC_TYPES.has(item as SpecificSonicTrackType)) {
+      const typed = item as SpecificSonicTrackType;
+      if (!seen.has(typed)) {
+        seen.add(typed);
+        out.push(typed);
+      }
+    }
+  }
+  return out;
+}
+
+export function toggleAllowedSonicType(
+  current: readonly SpecificSonicTrackType[],
+  clicked: SonicTrackType
+): SpecificSonicTrackType[] {
+  if (clicked === 'all') return [];
+  const clean = normalizeAllowedTypes(current);
+  if (clean.includes(clicked)) {
+    return clean.filter((t) => t !== clicked);
+  }
+  return [...clean, clicked];
+}
+
+export function formatAllowedTypesLabel(
+  allowedTypes: readonly SpecificSonicTrackType[],
+  compact = false
+): string {
+  const clean = normalizeAllowedTypes(allowedTypes);
+  if (clean.length === 0) return 'All Music';
+  if (clean.length === 1) {
+    return SONIC_TYPE_OPTIONS.find((o) => o.id === clean[0])?.shortLabel ?? clean[0];
+  }
+  if (clean.length === 2 && !compact) {
+    const a = SONIC_TYPE_OPTIONS.find((o) => o.id === clean[0])?.shortLabel ?? clean[0];
+    const b = SONIC_TYPE_OPTIONS.find((o) => o.id === clean[1])?.shortLabel ?? clean[1];
+    return `${a} + ${b}`;
+  }
+  const first = SONIC_TYPE_OPTIONS.find((o) => o.id === clean[0])?.shortLabel ?? clean[0];
+  return compact ? `${first} +${clean.length - 1}` : `${first} + ${clean.length - 1} more`;
 }
 
 let cachedProfiles: Record<string, TrackSonicProfile> | null = null;
@@ -205,18 +269,21 @@ export function loadLibraryRandomizerPrefs(): LibraryRandomizerPrefs {
     const raw = window.localStorage.getItem(RANDOMIZER_PREFS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<LibraryRandomizerPrefs>;
-      const validType = SONIC_TYPE_OPTIONS.some((o) => o.id === parsed.allowedType)
-        ? (parsed.allowedType as SonicTrackType)
-        : 'all';
+      const allowedTypes = Array.isArray(parsed.allowedTypes)
+        ? normalizeAllowedTypes(parsed.allowedTypes)
+        : normalizeAllowedTypes(parsed.allowedType);
+      const allowedType: SonicTrackType =
+        allowedTypes.length === 1 ? allowedTypes[0] : 'all';
       return {
-        allowedType: validType,
+        allowedType,
+        allowedTypes,
         useSonicTrueType: parsed.useSonicTrueType !== false,
       };
     }
   } catch {
     // ignore
   }
-  return { allowedType: 'all', useSonicTrueType: true };
+  return { allowedType: 'all', allowedTypes: [], useSonicTrueType: true };
 }
 
 const randomizerPrefListeners = new Set<(prefs: LibraryRandomizerPrefs) => void>();
@@ -230,19 +297,34 @@ export function subscribeLibraryRandomizerPrefs(
   };
 }
 
-export function saveLibraryRandomizerPrefs(prefs: LibraryRandomizerPrefs): void {
+export function saveLibraryRandomizerPrefs(
+  prefs: Pick<LibraryRandomizerPrefs, 'useSonicTrueType'> & {
+    allowedTypes?: SpecificSonicTrackType[];
+    allowedType?: SonicTrackType;
+  }
+): LibraryRandomizerPrefs {
+  const allowedTypes =
+    prefs.allowedTypes !== undefined
+      ? normalizeAllowedTypes(prefs.allowedTypes)
+      : normalizeAllowedTypes(prefs.allowedType);
+  const normalized: LibraryRandomizerPrefs = {
+    allowedType: allowedTypes.length === 1 ? allowedTypes[0] : 'all',
+    allowedTypes,
+    useSonicTrueType: prefs.useSonicTrueType !== false,
+  };
   try {
-    window.localStorage.setItem(RANDOMIZER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    window.localStorage.setItem(RANDOMIZER_PREFS_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // ignore
   }
   for (const fn of randomizerPrefListeners) {
     try {
-      fn(prefs);
+      fn(normalized);
     } catch {
       // ignore
     }
   }
+  return normalized;
 }
 
 /**
@@ -461,22 +543,29 @@ export function getTrackEffectiveGenre(track: Track, useSonicTrueType = true): C
 }
 
 /**
- * Checks whether a track matches the currently selected Allowed Track Type radio filter.
+ * Checks whether a track matches the currently selected Allowed Track Types (single or multi-select).
+ * Passing `'all'` or an empty array `[]` allows all non-spoken music (or spoken too when allowSpokenInAll is true).
  */
 export function trackMatchesAllowedType(
   track: Track,
-  allowedType: SonicTrackType,
+  allowedTypeOrTypes: SonicTrackType | readonly SpecificSonicTrackType[],
   useSonicTrueType = true,
   options?: { allowSpokenInAll?: boolean }
 ): boolean {
   if (isTrackImage(track)) return false;
-  if (allowedType === 'all') {
+  const activeTypes = Array.isArray(allowedTypeOrTypes)
+    ? normalizeAllowedTypes(allowedTypeOrTypes)
+    : allowedTypeOrTypes === 'all'
+      ? []
+      : normalizeAllowedTypes(allowedTypeOrTypes);
+
+  if (activeTypes.length === 0) {
     if (options?.allowSpokenInAll) return true;
     const cls = resolveTrackSonicClassification(track, useSonicTrueType);
     return cls.type !== 'spoken';
   }
   const cls = resolveTrackSonicClassification(track, useSonicTrueType);
-  return cls.type === allowedType;
+  return activeTypes.includes(cls.type);
 }
 
 /**

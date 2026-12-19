@@ -80,14 +80,14 @@ export function TrayHoverWidget({
 
   return (
     <div
-      className="fixed bottom-2.5 right-2.5 z-[90] flex flex-col items-end"
+      className="hidden md:flex fixed bottom-2.5 right-2.5 z-[90] flex-col items-end"
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}
     >
       {/* Mouseover Media-Player-Style Transport Popup */}
       {open && (
         <div
-          className="mb-2 w-[312px] rounded-xl bg-[#0D1424]/95 backdrop-blur-md border border-[#E08E45]/45 shadow-2xl px-3 py-2.5 space-y-2 transition-all"
+          className="mb-2 w-[312px] max-w-[calc(100vw-1.5rem)] rounded-xl bg-[#0D1424]/95 backdrop-blur-md border border-[#E08E45]/45 shadow-2xl px-3 py-2.5 space-y-2 transition-all"
           role="region"
           aria-label="Tray quick media player controls"
         >

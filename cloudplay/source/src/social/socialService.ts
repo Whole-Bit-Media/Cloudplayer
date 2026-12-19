@@ -379,6 +379,7 @@ export async function syncUserSettingsToCloud(
       workPlayMode: settings.workPlayMode,
       mcAnnouncerEnabled: Boolean(settings.mcAnnouncerEnabled),
       chameleonOpacity: Math.min(1, Math.max(0.25, settings.chameleonOpacity)),
+      chameleonClickThrough: Boolean(settings.chameleonClickThrough),
       safetyStrictness: settings.safetyStrictness,
       titleMessageBlinkSeconds: Math.min(15, Math.max(0, Math.round(settings.titleMessageBlinkSeconds ?? 3))),
       updatedAt: serverTimestamp(),

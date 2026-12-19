@@ -117,12 +117,12 @@ export function ToolbarFazeAdvancer({
       : null;
 
   return (
-    <div ref={wrapRef} className="relative flex items-center shrink-0">
+    <div ref={wrapRef} className="relative hidden md:flex items-center shrink-0">
       <div className="inline-flex items-center rounded-md bg-[#13161D] border border-white/10 overflow-hidden">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+          className={`inline-flex items-center gap-1.5 px-2 lg:px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
             open || pinned
               ? 'bg-[#E08E45] text-[#0B0C0E]'
               : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
@@ -130,7 +130,7 @@ export function ToolbarFazeAdvancer({
           title="Open FAZE Popup Advancer — advance track or playlist without opening the full interface"
         >
           <FastForward className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">FAZE</span>
+          <span className="hidden xl:inline">FAZE</span>
         </button>
         <button
           type="button"
@@ -157,7 +157,7 @@ export function ToolbarFazeAdvancer({
               : 'absolute right-0 top-full mt-2 z-[70]'
           } ${
             pinned && !floatPos ? 'top-14 right-4' : ''
-          } w-76 rounded-xl bg-[#111318] border border-[#E08E45]/40 shadow-[0_20px_50px_rgba(0,0,0,0.78)] overflow-hidden text-xs`}
+          } w-76 max-w-[calc(100vw-1.5rem)] rounded-xl bg-[#111318] border border-[#E08E45]/40 shadow-[0_20px_50px_rgba(0,0,0,0.78)] overflow-hidden text-xs`}
         >
           {/* Header */}
           <div

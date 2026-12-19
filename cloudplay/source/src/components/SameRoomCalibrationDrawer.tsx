@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
+  CheckCircle2,
+  Cpu,
   KeyRound,
   Lock,
+  RefreshCw,
   ShieldAlert,
   Sliders,
   Trash2,
@@ -15,18 +18,27 @@ import type { IAudioEngine } from '../audio/types';
 import {
   AVATAR_ACCEPT_STRING,
   AVATAR_UPLOAD_FORMATS,
+  DEFAULT_OLLAMA_BASE_URL,
   MBTI_LIST,
   MBTI_PROFILES,
   MUSE_BACKENDS,
   autofillMuseFromMbtiAndBiases,
   describeAvatarFormat,
+  detectOllamaConnection,
+  formatOllamaModelSize,
   isSupportedAvatarFileName,
   type MbtiType,
   type MuseBackendId,
+  type OllamaConnectionResult,
   type SingleMuseConfig,
   type UserAvatarConfig,
 } from '../muse/museEngine';
 import type { MookSyncSnapshot } from '../muse/mookDriveSync';
+import {
+  formatFileSizeShort,
+  type AvatarModelSlot,
+  type UploadedAvatarModelMeta,
+} from '../storage/avatarModelVault';
 
 export type RoomDrawerSection = 'avatar' | 'calibrate' | 'muse';
 
@@ -39,6 +51,9 @@ interface SameRoomCalibrationDrawerProps {
   muse: SingleMuseConfig;
   onUpdateMuse: (next: SingleMuseConfig) => void;
   onImportMuseModel: (file: File | null) => void;
+  uploadedModels?: UploadedAvatarModelMeta[];
+  onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
+  onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
   mookSnapshot: MookSyncSnapshot | null;
   onMookSnapshotChange: (snapshot: MookSyncSnapshot | null) => void;
   onOpenFullBackendGuide: () => void;
@@ -62,6 +77,9 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   muse,
   onUpdateMuse,
   onImportMuseModel,
+  uploadedModels = [],
+  onSelectUploadedModel,
+  onDeleteUploadedModel,
   mookSnapshot,
   onOpenFullBackendGuide,
   onNotify,
@@ -76,6 +94,8 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   );
   const [editTarget, setEditTarget] = useState<'user' | 'muse'>(initialTarget);
   const [dropActive, setDropActive] = useState(false);
+  const [ollamaProbe, setOllamaProbe] = useState<OllamaConnectionResult | null>(null);
+  const [ollamaDetecting, setOllamaDetecting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -85,6 +105,29 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   useEffect(() => {
     setEditTarget(initialTarget);
   }, [initialTarget]);
+
+  const runOllamaDetect = async (urlOverride?: string) => {
+    setOllamaDetecting(true);
+    try {
+      const result = await detectOllamaConnection(urlOverride ?? muse.ollamaBaseUrl);
+      setOllamaProbe(result);
+      if (result.connected && result.models.length > 0 && !muse.ollamaModel) {
+        onUpdateMuse({
+          ...muse,
+          ollamaBaseUrl: result.baseUrl,
+          ollamaModel: result.models[0].name,
+        });
+      }
+    } finally {
+      setOllamaDetecting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === 'muse') {
+      void runOllamaDetect();
+    }
+  }, [section]);
 
   const activeAppearance = editTarget === 'user' ? userAvatar.appearance : muse.appearance;
   const activeFormatInfo = describeAvatarFormat(activeAppearance);
@@ -251,13 +294,14 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                     onClick={() => {
                       if (editTarget === 'user') onImportUserModel(null);
                       else onImportMuseModel(null);
-                      onToggleAvatarStage?.(false);
+                      onNotify(`Cleared "${activeAppearance.customModelName}" from stage`);
                     }}
-                    className="p-1 rounded-md bg-red-500/10 border border-red-500/35 text-red-400 hover:bg-red-500/20 hover:text-red-300 transition-colors shrink-0"
-                    title="Remove uploaded character and return to visualizer"
-                    aria-label="Remove uploaded character"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/15 border border-red-500/35 text-[10px] font-semibold text-red-300 hover:bg-red-500/25 transition-colors shrink-0"
+                    title="Clear uploaded avatar/object from stage"
+                    aria-label="Clear uploaded character"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <Trash2 className="w-3 h-3" />
+                    <span>Clear</span>
                   </button>
                 )}
               </div>
@@ -283,14 +327,68 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                   <Upload className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
                   <span className="truncate">
                     {activeAppearance.customModelName
-                      ? 'Choose Another Character File'
-                      : 'Click to Browse or Drag & Drop Character File'}
+                      ? 'Upload Another Avatar or 3D Object'
+                      : 'Click to Browse or Drag & Drop Avatar / Object'}
                   </span>
                 </div>
                 <div className="text-[10px] text-[#9CA3AF]">
-                  Loads locally in your browser · Zero cloud upload required
+                  Saved locally in this device’s vault · Restores automatically when you reopen
                 </div>
               </button>
+
+              {/* Saved Uploaded Avatars & 3D Objects Library (with Delete) */}
+              {uploadedModels.length > 0 && (
+                <div className="border-t border-white/[0.08] pt-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF]">
+                    <span>Saved Avatars &amp; Objects ({uploadedModels.length})</span>
+                    <span className="font-mono text-[#6B7280]">Persisted</span>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                    {uploadedModels.map((item) => {
+                      const isActiveOnTarget = activeAppearance.customModelId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-[11px] ${
+                            isActiveOnTarget
+                              ? 'bg-[#22D3EE]/12 border-[#22D3EE]/45 text-white'
+                              : 'bg-[#0A0E17] border-white/[0.06] text-[#D1D5DB]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onSelectUploadedModel?.(editTarget, item.id);
+                              onToggleAvatarStage?.(true);
+                              onNotify(`Loaded "${item.name}" onto ${editTarget === 'user' ? userAvatar.displayName : muse.name}`);
+                            }}
+                            className="flex-1 min-w-0 text-left hover:text-[#22D3EE] transition-colors"
+                            title={`Apply ${item.name} to ${editTarget === 'user' ? userAvatar.displayName : muse.name}`}
+                          >
+                            <div className="font-mono text-[10px] truncate">{item.name}</div>
+                            <div className="text-[9px] text-[#6B7280]">
+                              {formatFileSizeShort(item.size)}
+                              {isActiveOnTarget ? ' · Active' : ' · Click to use'}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void onDeleteUploadedModel?.(item.id);
+                              onNotify(`Deleted "${item.name}" from saved models`);
+                            }}
+                            className="p-1.5 rounded-md bg-red-500/10 border border-red-500/30 text-red-400 hover:bg-red-500/25 hover:text-red-200 transition-colors shrink-0"
+                            title={`Permanently delete "${item.name}"`}
+                            aria-label={`Delete ${item.name}`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Plainly Listed Supported Formats */}
               <div className="border-t border-white/[0.08] pt-2 space-y-1.5">
@@ -545,7 +643,12 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                   <button
                     key={bk.id}
                     type="button"
-                    onClick={() => onUpdateMuse({ ...muse, backend: bk.id as MuseBackendId })}
+                    onClick={() => {
+                      onUpdateMuse({ ...muse, backend: bk.id as MuseBackendId });
+                      if (bk.id === 'ollama') {
+                        void runOllamaDetect();
+                      }
+                    }}
                     className={`px-1.5 py-1.5 rounded text-[10px] font-semibold border truncate ${
                       muse.backend === bk.id
                         ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
@@ -555,6 +658,97 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                     {bk.shortLabel}
                   </button>
                 ))}
+              </div>
+
+              {/* Local Ollama Live Connection & Model Picker */}
+              <div className="rounded-lg bg-[#0A0E17] border border-white/[0.08] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F3F4F6]">
+                    <Cpu className="w-3.5 h-3.5 text-[#22D3EE]" />
+                    <span>Ollama Local Models</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={ollamaDetecting}
+                    onClick={() => void runOllamaDetect()}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#151C2D] border border-white/10 text-[10px] font-semibold text-[#22D3EE] hover:border-[#22D3EE]/50 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${ollamaDetecting ? 'animate-spin' : ''}`} />
+                    <span>{ollamaDetecting ? 'Scanning…' : 'Detect'}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  {ollamaProbe?.connected ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-300 font-medium">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>
+                        Connected · {ollamaProbe.models.length}{' '}
+                        {ollamaProbe.models.length === 1 ? 'model' : 'models'}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-[#9CA3AF]">
+                      {ollamaDetecting ? 'Checking http://127.0.0.1:11434…' : 'Ollama not detected yet'}
+                    </span>
+                  )}
+                  {ollamaProbe?.connected && muse.backend !== 'ollama' && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateMuse({ ...muse, backend: 'ollama' })}
+                      className="px-1.5 py-0.5 rounded bg-[#22D3EE]/15 text-[#22D3EE] font-semibold hover:bg-[#22D3EE]/25"
+                    >
+                      Use Ollama
+                    </button>
+                  )}
+                </div>
+
+                {(muse.backend === 'ollama' || ollamaProbe?.connected) && (
+                  <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                    <input
+                      type="url"
+                      value={muse.ollamaBaseUrl ?? DEFAULT_OLLAMA_BASE_URL}
+                      onChange={(e) =>
+                        onUpdateMuse({ ...muse, ollamaBaseUrl: e.target.value })
+                      }
+                      onBlur={() => void runOllamaDetect(muse.ollamaBaseUrl)}
+                      placeholder={DEFAULT_OLLAMA_BASE_URL}
+                      className="w-full px-2 py-1 rounded bg-[#090C12] border border-white/[0.1] text-[10px] font-mono text-[#D1D5DB] focus:outline-none focus:border-[#22D3EE]"
+                    />
+                    {ollamaProbe && ollamaProbe.models.length > 0 ? (
+                      <select
+                        value={muse.ollamaModel || ollamaProbe.models[0].name}
+                        onChange={(e) =>
+                          onUpdateMuse({
+                            ...muse,
+                            backend: 'ollama',
+                            ollamaModel: e.target.value,
+                          })
+                        }
+                        aria-label="Select Ollama model"
+                        className="w-full px-2 py-1.5 rounded bg-[#090C12] border border-[#22D3EE]/40 text-[11px] font-mono text-[#F3F4F6] focus:outline-none focus:border-[#22D3EE]"
+                      >
+                        {ollamaProbe.models.map((m) => (
+                          <option key={m.name} value={m.name}>
+                            {m.name}
+                            {m.parameterSize ? ` · ${m.parameterSize}` : ''}
+                            {m.size ? ` (${formatOllamaModelSize(m.size)})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={muse.ollamaModel ?? ''}
+                        onChange={(e) =>
+                          onUpdateMuse({ ...muse, ollamaModel: e.target.value })
+                        }
+                        placeholder="Model tag (e.g. llama3.2, mistral, qwen2.5)"
+                        className="w-full px-2 py-1 rounded bg-[#090C12] border border-white/[0.1] text-[11px] font-mono text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#22D3EE]"
+                      />
+                    )}
+                  </div>
+                )}
               </div>
 
               <label className="flex items-center justify-between gap-2 text-[11px] pt-1">

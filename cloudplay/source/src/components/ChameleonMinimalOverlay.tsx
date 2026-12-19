@@ -21,10 +21,12 @@ import {
   Users,
   Volume2,
   VolumeX,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { WebAudioEngine } from '../audio/engine';
+import { SonicTrackType, SpecificSonicTrackType } from '../audio/sonicClassifier';
 import { AudioStateSnapshot, EqPresetName } from '../audio/types';
 import { YouTubeDeckSnapshot } from '../audio/youtubeDeck';
 import { PlayMode, QueueSnapshot, RepeatMode } from '../queue/queue';
@@ -43,6 +45,7 @@ import { SavedPlaylist } from '../storage/stores';
 import { VISUALIZER_PLUGINS } from '../visualizers/registry';
 import { VisualizerQuality } from '../visualizers/types';
 import { ErrorBoundary } from './ErrorBoundary';
+import { SonicGenreChooser } from './SonicGenreChooser';
 import { VisualizerStage } from './VisualizerStage';
 
 export type MinimalStageMedia = 'visualizer' | 'images' | 'video';
@@ -79,6 +82,16 @@ interface ChameleonMinimalOverlayProps {
   onPlayTrack: (track: Track, list?: Track[]) => void;
   onGoToAlbum?: (track: Track) => void;
   onTrackContextMenu?: (e: React.MouseEvent, track: Track) => void;
+  onRemoveTrackFromQueue?: (track: Track) => void;
+  onClearQueue?: () => void;
+
+  // Multi-Genre Sonic Chooser
+  allowedTypes?: SpecificSonicTrackType[];
+  useSonicTrueType?: boolean;
+  sonicTypeCounts?: Partial<Record<SonicTrackType, number>>;
+  onToggleAllowedType?: (type: SonicTrackType) => void;
+  onResetAllowedTypes?: () => void;
+  onToggleUseSonicTrueType?: () => void;
 
   // Playlists & Jams
   savedPlaylists: SavedPlaylist[];
@@ -196,6 +209,14 @@ export function ChameleonMinimalOverlay({
   onPlayTrack,
   onGoToAlbum,
   onTrackContextMenu,
+  onRemoveTrackFromQueue,
+  onClearQueue,
+  allowedTypes = [],
+  useSonicTrueType = true,
+  sonicTypeCounts,
+  onToggleAllowedType,
+  onResetAllowedTypes,
+  onToggleUseSonicTrueType,
   savedPlaylists,
   activeQueuePlaylistId,
   activeJam,
@@ -354,10 +375,10 @@ export function ChameleonMinimalOverlay({
   }, [isSingleStageMode, stageMedia, imageSlideshow, imageCatalog, activeImage, onNextImage, onOpenImage]);
 
   // Opposite-side movable floater positions (Left & Right) + Single-window Stage position
-  const LEFT_W = 324;
-  const RIGHT_W = 276;
-  const PANEL_H = 560;
-  const STAGE_W = typeof window !== 'undefined' ? Math.min(920, window.innerWidth - 32) : 880;
+  const LEFT_W = 360;
+  const RIGHT_W = 296;
+  const PANEL_H = 630;
+  const STAGE_W = typeof window !== 'undefined' ? Math.min(940, window.innerWidth - 32) : 900;
   const STAGE_H = typeof window !== 'undefined' ? Math.min(640, window.innerHeight - 36) : 600;
 
   const computeOppositeSidePositions = useCallback(() => {
@@ -806,11 +827,134 @@ export function ChameleonMinimalOverlay({
               </div>
             </div>
 
+            {/* Prominent Now Playing Hero Header (always unmistakably legible in Glass HUD) */}
+            <div
+              onContextMenu={(e) => {
+                if (!currentTrack) return;
+                if (onTrackContextMenu) {
+                  onTrackContextMenu(e, currentTrack);
+                  return;
+                }
+                if (!onGoToAlbum) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onGoToAlbum(currentTrack);
+              }}
+              title={
+                currentTrack
+                  ? 'Currently playing — right-click for track actions & playlists'
+                  : 'No track loaded'
+              }
+              className="px-3.5 py-3 border-b border-white/[0.1] bg-gradient-to-b from-[#E08E45]/[0.14] via-[#10131A]/85 to-[#0B0D13]/92 space-y-2.5 shrink-0"
+            >
+              <div className="flex items-start gap-3">
+                {/* Artwork / Live Disc Emblem */}
+                <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-[#141822] border border-white/[0.14] shrink-0 flex items-center justify-center shadow-inner">
+                  {currentTrack?.artworkUrl ? (
+                    <img
+                      src={currentTrack.artworkUrl}
+                      alt={currentTrack.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Disc3
+                      className={`w-6 h-6 text-[#E08E45] ${effectivePlaying ? 'animate-spin' : ''}`}
+                      style={effectivePlaying ? { animationDuration: '8s' } : undefined}
+                    />
+                  )}
+                  {effectivePlaying && (
+                    <div
+                      className="absolute bottom-1 right-1 flex items-end gap-[2px] h-2.5 px-1 py-0.5 rounded bg-black/75"
+                      aria-hidden="true"
+                    >
+                      <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar" />
+                      <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-1" />
+                      <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
+                    </div>
+                  )}
+                </div>
+
+                {/* Bold Track Title + Artist / Album Metadata */}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[#E08E45] font-semibold">
+                      {currentTrack ? (effectivePlaying ? 'Now Playing' : 'Paused') : 'Standby'}
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#D1D5DB] shrink-0">
+                      {formatClock(
+                        scrubValue !== null && timePos.duration > 0
+                          ? (scrubValue / 1000) * timePos.duration
+                          : timePos.currentTime
+                      )}{' '}
+                      <span className="text-[#6B7280]">/</span>{' '}
+                      {currentTrack?.isLiveStream ? 'LIVE' : formatClock(timePos.duration)}
+                    </span>
+                  </div>
+                  <div
+                    className={`mt-0.5 text-[15px] leading-snug font-display font-bold line-clamp-2 tracking-[-0.01em] transition-colors ${
+                      showBlinkedMsg && currentTrackAttachedMessage
+                        ? 'text-[#F5CFA0]'
+                        : 'text-white'
+                    }`}
+                  >
+                    {currentTrack
+                      ? showBlinkedMsg && currentTrackAttachedMessage
+                        ? `“${currentTrackAttachedMessage}”`
+                        : currentTrack.title
+                      : 'Nothing Playing'}
+                  </div>
+                  <div className="mt-0.5 text-[12px] text-[#CBD5E1] truncate">
+                    {currentTrack ? (
+                      <>
+                        <span>{currentTrack.artist}</span>
+                        {currentTrack.album && (
+                          <>
+                            <span className="text-[#6B7280] mx-1.5">·</span>
+                            <span className="text-[#9CA3AF]">{currentTrack.album}</span>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-[#9CA3AF]">Pick a track or double-click header for Full UI</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Integrated Precision Seek Scrubber */}
+              <input
+                type="range"
+                min={0}
+                max={1000}
+                step={1}
+                value={scrubValue ?? progressValue}
+                disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  scrubRef.current = v;
+                  setScrubValue(v);
+                  if (timePos.duration > 0) {
+                    onSeek((v / 1000) * timePos.duration);
+                  }
+                }}
+                onPointerUp={() => {
+                  if (scrubRef.current !== null && timePos.duration > 0) {
+                    const sec = (scrubRef.current / 1000) * timePos.duration;
+                    scrubRef.current = null;
+                    setScrubValue(null);
+                    onSeek(sec);
+                  }
+                }}
+                className="studio-slider w-full"
+                aria-label="Playback position"
+              />
+            </div>
+
             {/* List Body: Queue in Library Mode OR Jamming Playlist with Stream-Style Arrows in Jams Mode */}
             {activeTab === 'jams' ? (
               <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
                 {/* Stream-Style Back/Forward Playlist Arrow Switcher */}
-                <div className="px-2.5 py-2 border-b border-white/[0.08] bg-black/35 space-y-1.5 shrink-0">
+                <div className="px-3 py-2 border-b border-white/[0.08] bg-black/30 space-y-1.5 shrink-0">
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45] truncate">
                       {activeJam ? `Jamming · ${activeJam.title}` : 'Jam Playlist Deck'}
@@ -819,7 +963,7 @@ export function ChameleonMinimalOverlay({
                       <button
                         type="button"
                         onClick={() => onUsePlaylistAsQueue(activeJamPlaylist)}
-                        className="px-2 py-0.5 rounded bg-[#E08E45]/20 border border-[#E08E45]/50 text-[10px] font-semibold text-[#F5CFA0] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors whitespace-nowrap"
+                        className="px-2 py-0.5 rounded-md bg-[#E08E45]/20 border border-[#E08E45]/50 text-[10px] font-semibold text-[#F5CFA0] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors whitespace-nowrap"
                         title="Load this playlist as your active Jam queue"
                       >
                         Jam This List
@@ -842,7 +986,7 @@ export function ChameleonMinimalOverlay({
                       <div className="text-xs font-semibold text-[#F3F4F6] truncate">
                         {activeJamPlaylist ? activeJamPlaylist.name : 'No Playlists'}
                       </div>
-                      <div className="text-[10px] font-mono text-[#9CA3AF]">
+                      <div className="text-[10px] font-mono tabular-nums text-[#9CA3AF]">
                         {activeJamPlaylist
                           ? `${activeJamPlaylist.tracks.length} tracks · ${jamPlaylistIdx + 1}/${savedPlaylists.length}`
                           : 'Create playlists in Full UI'}
@@ -871,7 +1015,7 @@ export function ChameleonMinimalOverlay({
                 </div>
 
                 {/* Selected Playlist Tracks */}
-                <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-1 max-h-[250px]">
+                <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-0.5 max-h-[215px]">
                   {!activeJamPlaylist || activeJamPlaylist.tracks.length === 0 ? (
                     <div className="text-center py-8 px-3 text-[11px] text-[#9CA3AF]">
                       {activeJamPlaylist
@@ -896,10 +1040,10 @@ export function ChameleonMinimalOverlay({
                             e.stopPropagation();
                             onGoToAlbum(track);
                           }}
-                          title="Click to play · Right-click for track options & Add to Playlist"
+                          title="Click to play · Right-click for actions & Remove"
                           className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left transition-colors ${
                             isCurrent
-                              ? 'bg-[#E08E45]/20 border border-[#E08E45]/55 text-[#F3F4F6]'
+                              ? 'bg-[#E08E45]/20 border border-[#E08E45]/55 text-white'
                               : 'hover:bg-white/[0.07] text-[#E5E7EB] border border-transparent'
                           }`}
                         >
@@ -922,24 +1066,36 @@ export function ChameleonMinimalOverlay({
                 </div>
               </div>
             ) : (
-              /* Library Mode: Live Queue List (Past + Now Playing + Up Next) */
+              /* Library Mode: Up Next & Recent Play Queue (Right-click or click × to remove) */
               <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <div className="px-3 py-1.5 border-b border-white/[0.08] bg-black/30 flex items-center justify-between text-[11px] shrink-0">
-                  <span className="font-display font-semibold text-[#E5E7EB]">Play Queue</span>
-                  <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF]">
-                    {queueSnap.upNext.length} up next
-                  </span>
+                <div className="px-3.5 py-1.5 border-b border-white/[0.08] bg-black/30 flex items-center justify-between gap-2 text-[11px] shrink-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-display font-semibold text-[#E5E7EB]">Up Next</span>
+                    <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF]">
+                      {queueSnap.upNext.length}
+                    </span>
+                  </div>
+                  {onClearQueue && queueSnap.upNext.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearQueue}
+                      className="text-[10px] font-medium text-[#9CA3AF] hover:text-red-300 transition-colors whitespace-nowrap"
+                      title="Clear upcoming queue"
+                    >
+                      Clear Queue
+                    </button>
+                  )}
                 </div>
-                <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-1 max-h-[265px]">
-                  {queueSnap.past.length > 0 && (
-                    <div className="space-y-0.5 pb-1">
-                      <div className="px-2 text-[10px] font-mono uppercase text-[#9CA3AF]">
-                        Recent
-                      </div>
-                      {queueSnap.past.slice(-3).map((t, i) => (
-                        <button
-                          key={`hist-${t.id}-${i}`}
-                          type="button"
+                <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1.5 space-y-0.5 max-h-[225px]">
+                  {queueSnap.upNext.length === 0 && queueSnap.past.length === 0 ? (
+                    <div className="text-center py-7 px-3 text-[11px] text-[#9CA3AF]">
+                      Queue is empty. Pick a genre below or double-click header for Full UI.
+                    </div>
+                  ) : (
+                    <>
+                      {queueSnap.upNext.slice(0, 50).map((t, idx) => (
+                        <div
+                          key={`up-${t.id}-${idx}`}
                           onClick={() => onPlayTrack(t)}
                           onContextMenu={(e) => {
                             if (onTrackContextMenu) {
@@ -951,156 +1107,105 @@ export function ChameleonMinimalOverlay({
                             e.stopPropagation();
                             onGoToAlbum(t);
                           }}
-                          title="Click to play · Right-click for track options & Add to Playlist"
-                          className="w-full px-2.5 py-1 rounded-md text-left hover:bg-white/[0.06] transition-colors opacity-75 hover:opacity-100"
+                          title="Click to play · Right-click for menu & Remove from Queue"
+                          className="group w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-white/[0.07] transition-colors cursor-pointer"
                         >
-                          <div className="text-[11px] text-[#D1D5DB] truncate">{t.title}</div>
-                          <div className="text-[10px] text-[#9CA3AF] truncate">{t.artist}</div>
-                        </button>
+                          <span className="w-4 font-mono text-[10px] tabular-nums text-[#6B7280] group-hover:text-[#E08E45] shrink-0">
+                            {idx + 1}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium text-[#F3F4F6] truncate">
+                              {t.title}
+                            </div>
+                            <div className="text-[10px] text-[#9CA3AF] truncate">{t.artist}</div>
+                          </div>
+                          {onRemoveTrackFromQueue && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRemoveTrackFromQueue(t);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded-md text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/15 transition-all shrink-0"
+                              title={`Remove "${t.title}" from queue`}
+                              aria-label={`Remove ${t.title} from queue`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
                       ))}
-                    </div>
-                  )}
 
-                  {queueSnap.current ? (
-                    <div
-                      onContextMenu={(e) => {
-                        if (!queueSnap.current) return;
-                        if (onTrackContextMenu) {
-                          onTrackContextMenu(e, queueSnap.current);
-                          return;
-                        }
-                        if (!onGoToAlbum) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onGoToAlbum(queueSnap.current);
-                      }}
-                      title="Right-click for track options & Add to Playlist"
-                      className="px-2.5 py-2 rounded-lg bg-[#E08E45]/18 border border-[#E08E45]/55 cursor-context-menu"
-                    >
-                      <div className="text-[10px] font-mono uppercase text-[#E08E45]">
-                        Now Playing
-                      </div>
-                      <div className="text-xs font-semibold text-[#F3F4F6] truncate mt-0.5">
-                        {showBlinkedMsg && currentTrackAttachedMessage
-                          ? `“${currentTrackAttachedMessage}”`
-                          : queueSnap.current.title}
-                      </div>
-                      <div className="text-[11px] text-[#D1D5DB] truncate">
-                        {queueSnap.current.artist}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-center py-6 px-3 text-[11px] text-[#9CA3AF]">
-                      Queue is idle. Switch to Jams to pick a playlist or double-click header for Full UI.
-                    </div>
+                      {queueSnap.past.length > 0 && (
+                        <div className="pt-2 mt-1 border-t border-white/[0.06] space-y-0.5">
+                          <div className="px-2.5 text-[10px] font-mono uppercase tracking-wider text-[#6B7280]">
+                            Recently Played
+                          </div>
+                          {queueSnap.past.slice(-3).map((t, i) => (
+                            <div
+                              key={`hist-${t.id}-${i}`}
+                              onClick={() => onPlayTrack(t)}
+                              onContextMenu={(e) => {
+                                if (onTrackContextMenu) {
+                                  onTrackContextMenu(e, t);
+                                  return;
+                                }
+                                if (!onGoToAlbum) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onGoToAlbum(t);
+                              }}
+                              title="Click to replay · Right-click for menu & Remove"
+                              className="group w-full flex items-center gap-2 px-2.5 py-1 rounded-md text-left hover:bg-white/[0.06] transition-colors opacity-70 hover:opacity-100 cursor-pointer"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11px] text-[#D1D5DB] truncate">{t.title}</div>
+                                <div className="text-[10px] text-[#9CA3AF] truncate">{t.artist}</div>
+                              </div>
+                              {onRemoveTrackFromQueue && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRemoveTrackFromQueue(t);
+                                  }}
+                                  className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-red-300 hover:bg-red-500/15 transition-all shrink-0"
+                                  title={`Remove "${t.title}" from history`}
+                                  aria-label={`Remove ${t.title} from history`}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
                   )}
-
-                  {queueSnap.upNext.slice(0, 40).map((t, idx) => (
-                    <button
-                      key={`up-${t.id}-${idx}`}
-                      type="button"
-                      onClick={() => onPlayTrack(t)}
-                      onContextMenu={(e) => {
-                        if (onTrackContextMenu) {
-                          onTrackContextMenu(e, t);
-                          return;
-                        }
-                        if (!onGoToAlbum) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onGoToAlbum(t);
-                      }}
-                      title="Click to play · Right-click for track options & Add to Playlist"
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-white/[0.07] transition-colors"
-                    >
-                      <span className="w-4 font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
-                        {idx + 1}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs text-[#E5E7EB] truncate">{t.title}</div>
-                        <div className="text-[10px] text-[#9CA3AF] truncate">{t.artist}</div>
-                      </div>
-                    </button>
-                  ))}
                 </div>
               </div>
             )}
 
-            {/* Pinned High-Contrast Play, Play Mode & Loop Controls Deck */}
-            <div className="p-2.5 border-t border-white/[0.12] bg-[#080A0F]/92 space-y-2.5 shrink-0">
-              {/* Scrub Timeline */}
-              <div className="space-y-1">
-                <div
-                  className="flex items-center justify-between gap-2 text-[11px]"
-                  onContextMenu={(e) => {
-                    if (!currentTrack) return;
-                    if (onTrackContextMenu) {
-                      onTrackContextMenu(e, currentTrack);
-                      return;
-                    }
-                    if (!onGoToAlbum) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onGoToAlbum(currentTrack);
-                  }}
-                  title={currentTrack ? 'Right-click for track options & Add to Playlist' : undefined}
-                >
-                  <span className="font-medium text-[#F3F4F6] truncate">
-                    {currentTrack ? currentTrack.title : 'Nothing Playing'}
-                  </span>
-                  <span className="font-mono text-[10px] tabular-nums text-[#D1D5DB] shrink-0">
-                    {formatClock(
-                      scrubValue !== null && timePos.duration > 0
-                        ? (scrubValue / 1000) * timePos.duration
-                        : timePos.currentTime
-                    )}{' '}
-                    / {currentTrack?.isLiveStream ? 'LIVE' : formatClock(timePos.duration)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1000}
-                  step={1}
-                  value={scrubValue ?? progressValue}
-                  disabled={!currentTrack || Boolean(currentTrack.isLiveStream) || timePos.duration <= 0}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    scrubRef.current = v;
-                    setScrubValue(v);
-                    if (timePos.duration > 0) {
-                      onSeek((v / 1000) * timePos.duration);
-                    }
-                  }}
-                  onPointerUp={() => {
-                    if (scrubRef.current !== null && timePos.duration > 0) {
-                      const sec = (scrubRef.current / 1000) * timePos.duration;
-                      scrubRef.current = null;
-                      setScrubValue(null);
-                      onSeek(sec);
-                    }
-                  }}
-                  className="studio-slider w-full"
-                  aria-label="Playback position"
-                />
-              </div>
-
-              {/* Transport + Volume */}
+            {/* Pinned Studio Transport, Multi-Genre Chooser, Play Mode & Loop Controls Deck */}
+            <div className="p-3 border-t border-white/[0.12] bg-[#090B10]/94 space-y-2.5 shrink-0">
+              {/* Transport + Precision Volume */}
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={onPrev}
-                    className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] text-[#F3F4F6]"
+                    className="p-2 rounded-lg bg-white/[0.07] hover:bg-white/[0.15] text-[#F3F4F6] transition-colors"
                     aria-label="Previous"
+                    title="Previous track"
                   >
                     <SkipBack className="w-3.5 h-3.5 fill-current" />
                   </button>
                   <button
                     type="button"
                     onClick={onTogglePlayPause}
-                    className="w-8 h-8 rounded-full bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] flex items-center justify-center shadow"
+                    className="w-9 h-9 rounded-full bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] flex items-center justify-center shadow-[0_4px_16px_rgba(224,142,69,0.35)] transition-colors"
                     aria-label={effectivePlaying ? 'Pause' : 'Play'}
+                    title={effectivePlaying ? 'Pause' : 'Play'}
                   >
                     {effectivePlaying ? (
                       <Pause className="w-4 h-4 fill-current" />
@@ -1111,8 +1216,9 @@ export function ChameleonMinimalOverlay({
                   <button
                     type="button"
                     onClick={onNext}
-                    className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] text-[#F3F4F6]"
+                    className="p-2 rounded-lg bg-white/[0.07] hover:bg-white/[0.15] text-[#F3F4F6] transition-colors"
                     aria-label="Next"
+                    title="Next track"
                   >
                     <SkipForward className="w-3.5 h-3.5 fill-current" />
                   </button>
@@ -1122,8 +1228,9 @@ export function ChameleonMinimalOverlay({
                   <button
                     type="button"
                     onClick={onToggleMute}
-                    className="p-1 rounded text-[#D1D5DB] hover:text-white"
+                    className="p-1 rounded-md text-[#D1D5DB] hover:text-white transition-colors"
                     aria-label={audioSnap.muted ? 'Unmute' : 'Mute'}
+                    title={audioSnap.muted ? 'Unmute' : 'Mute'}
                   >
                     {audioSnap.muted || audioSnap.volume === 0 ? (
                       <VolumeX className="w-3.5 h-3.5 text-[#E08E45]" />
@@ -1140,51 +1247,66 @@ export function ChameleonMinimalOverlay({
                     className="studio-slider w-20"
                     aria-label="Volume"
                   />
+                  <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF] w-7 text-right">
+                    {audioSnap.muted ? '0%' : `${Math.round(audioSnap.volume * 100)}%`}
+                  </span>
                 </div>
               </div>
 
-              {/* High-Contrast Play Mode Selector */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="font-display font-semibold uppercase tracking-wider text-[#F3F4F6]">
-                    Play Mode
+              {/* Multi-Genre Sonic Filter Row (unfolds via portal outside Glass panel!) */}
+              {onToggleAllowedType && onResetAllowedTypes && onToggleUseSonicTrueType && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-display font-semibold uppercase tracking-wider text-[#9CA3AF] shrink-0">
+                    Genres
                   </span>
-                  <span className="font-mono text-[#E08E45]">{MODE_LABELS[queueSnap.mode]}</span>
+                  <SonicGenreChooser
+                    allowedTypes={allowedTypes}
+                    useSonicTrueType={useSonicTrueType}
+                    counts={sonicTypeCounts}
+                    onToggleType={onToggleAllowedType}
+                    onResetAll={onResetAllowedTypes}
+                    onToggleUseSonicTrueType={onToggleUseSonicTrueType}
+                    size="sm"
+                    align="right"
+                    className="flex-1 max-w-[235px]"
+                  />
                 </div>
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-black/80 border border-white/15">
-                  {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => onSetPlayMode(mode)}
-                      className={`py-1 px-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        queueSnap.mode === mode
-                          ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
-                          : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
-                      }`}
-                    >
-                      {MODE_LABELS[mode]}
-                    </button>
-                  ))}
-                </div>
+              )}
+
+              {/* High-Contrast Play Mode Selector */}
+              <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-black/75 border border-white/12">
+                {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onSetPlayMode(mode)}
+                    className={`py-1 px-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      queueSnap.mode === mode
+                        ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold shadow-sm'
+                        : 'text-[#D1D5DB] hover:text-white hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    {MODE_LABELS[mode]}
+                  </button>
+                ))}
               </div>
 
               {/* High-Contrast Loop Controls */}
-              <div className="flex items-center justify-between gap-1.5 pt-0.5">
-                <span className="inline-flex items-center gap-1 text-[10px] font-display font-semibold uppercase tracking-wider text-[#F3F4F6] shrink-0">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-display font-semibold uppercase tracking-wider text-[#9CA3AF] shrink-0">
                   {queueSnap.repeatMode === 'one' ? (
                     <Repeat1 className="w-3.5 h-3.5 text-[#E08E45]" />
                   ) : (
                     <Repeat
                       className={`w-3.5 h-3.5 ${
-                        queueSnap.repeatMode === 'all' ? 'text-[#E08E45]' : 'text-[#9CA3AF]'
+                        queueSnap.repeatMode === 'all' ? 'text-[#E08E45]' : 'text-[#6B7280]'
                       }`}
                     />
                   )}
                   <span>Loop</span>
                 </span>
                 {!inActiveJam ? (
-                  <div className="flex items-center gap-1 bg-black/80 border border-white/15 p-0.5 rounded-lg">
+                  <div className="flex items-center gap-0.5 bg-black/75 border border-white/12 p-0.5 rounded-lg">
                     {(
                       [
                         ['off', 'Off'],
@@ -1196,7 +1318,7 @@ export function ChameleonMinimalOverlay({
                         key={mode}
                         type="button"
                         onClick={() => onSetRepeatMode(mode)}
-                        className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors ${
                           queueSnap.repeatMode === mode
                             ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
                             : 'text-[#D1D5DB] hover:text-white'
@@ -1207,7 +1329,7 @@ export function ChameleonMinimalOverlay({
                     ))}
                     {queueSnap.repeatMode !== 'off' && (
                       <label
-                        className="inline-flex items-center gap-0.5 pl-1 pr-1 border-l border-white/15 text-[10px] text-[#D1D5DB]"
+                        className="inline-flex items-center gap-0.5 pl-1.5 pr-1 border-l border-white/15 text-[10px] text-[#D1D5DB]"
                         title="Loop times (0 = infinite)"
                       >
                         <span className="font-mono text-[#9CA3AF]">×</span>
@@ -1251,7 +1373,7 @@ export function ChameleonMinimalOverlay({
                 width: `min(${RIGHT_W}px, calc(100vw - 24px))`,
                 maxHeight: 'calc(100dvh - 36px)',
               }}
-              className="fixed pointer-events-auto rounded-2xl border border-[#E08E45]/45 fazer-chameleon-panel flex flex-col overflow-hidden text-xs"
+              className="hidden md:flex fixed pointer-events-auto rounded-2xl border border-[#E08E45]/45 fazer-chameleon-panel flex-col overflow-hidden text-xs"
             >
               {renderPanelEdgeSnappers('right')}
               {/* Draggable Header Bar (Double-click -> Full UI without Chameleon) */}
@@ -1299,20 +1421,21 @@ export function ChameleonMinimalOverlay({
                         chameleonClickThrough: !socialSettings.chameleonClickThrough,
                       })
                     }
+                    aria-pressed={socialSettings.chameleonClickThrough}
                     className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition-colors whitespace-nowrap ${
                       socialSettings.chameleonClickThrough
                         ? 'bg-[#22D3EE] text-[#081018]'
                         : 'bg-white/[0.08] hover:bg-white/[0.15] text-[#D1D5DB]'
                     }`}
-                    title="Let clicks pass through glass to apps below (Alt+Shift+G to toggle)"
+                    title="Let clicks pass through open glass to apps below (saved automatically · Alt+Shift+G to toggle)"
                   >
-                    {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
+                    {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Pass-Through: Off'}
                   </button>
                   <button
                     type="button"
                     onClick={onExitToFullUi}
                     className="px-2 py-0.5 rounded-md bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[10px] font-semibold text-[#F3F4F6] transition-colors whitespace-nowrap"
-                    title="Return to Full UI (Chameleon off) — or double-click header"
+                    title="Return to Full UI (keeps your Pass-Through preference saved) — or double-click header"
                   >
                     Full UI
                   </button>
@@ -1577,14 +1700,15 @@ export function ChameleonMinimalOverlay({
                     chameleonClickThrough: !socialSettings.chameleonClickThrough,
                   })
                 }
+                aria-pressed={socialSettings.chameleonClickThrough}
                 className={`px-2 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors ${
                   socialSettings.chameleonClickThrough
                     ? 'bg-[#22D3EE] text-[#081018]'
                     : 'bg-white/[0.08] hover:bg-white/[0.15] text-[#E5E7EB]'
                 }`}
-                title="Let clicks pass through glass to apps below (Alt+Shift+G to toggle)"
+                title="Let clicks pass through open glass to apps below (saved automatically · Alt+Shift+G to toggle)"
               >
-                {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Click Below'}
+                {socialSettings.chameleonClickThrough ? 'Pass-Through: On' : 'Pass-Through: Off'}
               </button>
 
               {onPullGlassFullscreen && (
@@ -1837,46 +1961,79 @@ export function ChameleonMinimalOverlay({
             )}
           </div>
 
-          {/* Compact High-Contrast Transport, Play Mode & Loop Footer for Single-Window Stage */}
-          <div className="px-3 py-2 border-t border-white/[0.12] bg-[#080A0F]/95 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <button
-                type="button"
-                onClick={onPrev}
-                className="p-1 rounded bg-white/[0.06] hover:bg-white/[0.14] text-[#F3F4F6]"
-                aria-label="Previous"
+          {/* Prominent Transport, Current Title, Multi-Genre Chooser, Play Mode & Loop Footer for Single-Window Stage */}
+          <div className="px-3.5 py-2.5 border-t border-white/[0.12] bg-[#080A0F]/95 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={onPrev}
+                  className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] text-[#F3F4F6] transition-colors"
+                  aria-label="Previous"
+                >
+                  <SkipBack className="w-3.5 h-3.5 fill-current" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onTogglePlayPause}
+                  className="w-8 h-8 rounded-full bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] flex items-center justify-center shrink-0 shadow"
+                  aria-label={effectivePlaying ? 'Pause' : 'Play'}
+                >
+                  {effectivePlaying ? (
+                    <Pause className="w-3.5 h-3.5 fill-current" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onNext}
+                  className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] text-[#F3F4F6] transition-colors"
+                  aria-label="Next"
+                >
+                  <SkipForward className="w-3.5 h-3.5 fill-current" />
+                </button>
+              </div>
+              <div
+                className="min-w-0 flex items-center gap-2.5 cursor-context-menu"
+                onContextMenu={(e) => {
+                  if (!currentTrack || !onTrackContextMenu) return;
+                  onTrackContextMenu(e, currentTrack);
+                }}
               >
-                <SkipBack className="w-3.5 h-3.5 fill-current" />
-              </button>
-              <button
-                type="button"
-                onClick={onTogglePlayPause}
-                className="w-7 h-7 rounded-full bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] flex items-center justify-center shrink-0"
-                aria-label={effectivePlaying ? 'Pause' : 'Play'}
-              >
-                {effectivePlaying ? (
-                  <Pause className="w-3.5 h-3.5 fill-current" />
-                ) : (
-                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={onNext}
-                className="p-1 rounded bg-white/[0.06] hover:bg-white/[0.14] text-[#F3F4F6]"
-                aria-label="Next"
-              >
-                <SkipForward className="w-3.5 h-3.5 fill-current" />
-              </button>
-              <div className="min-w-0 flex items-center gap-1.5">
-                <Disc3 className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
-                <span className="text-xs font-medium text-[#F3F4F6] truncate">
-                  {currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : 'Idle'}
-                </span>
+                <Disc3
+                  className={`w-4 h-4 text-[#E08E45] shrink-0 ${effectivePlaying ? 'animate-spin' : ''}`}
+                  style={effectivePlaying ? { animationDuration: '8s' } : undefined}
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-display font-bold text-white truncate leading-tight">
+                    {currentTrack
+                      ? showBlinkedMsg && currentTrackAttachedMessage
+                        ? `“${currentTrackAttachedMessage}”`
+                        : currentTrack.title
+                      : 'Nothing Playing'}
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF] truncate">
+                    {currentTrack ? currentTrack.artist : 'Idle'}
+                  </div>
+                </div>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onToggleAllowedType && onResetAllowedTypes && onToggleUseSonicTrueType && (
+                <SonicGenreChooser
+                  allowedTypes={allowedTypes}
+                  useSonicTrueType={useSonicTrueType}
+                  counts={sonicTypeCounts}
+                  onToggleType={onToggleAllowedType}
+                  onResetAll={onResetAllowedTypes}
+                  onToggleUseSonicTrueType={onToggleUseSonicTrueType}
+                  size="xs"
+                  align="right"
+                />
+              )}
+
               {/* Crisp Play Mode Switcher */}
               <div className="inline-flex items-center gap-0.5 bg-black/80 border border-white/15 p-0.5 rounded-lg">
                 {(['playlist', 'random', 'sources'] as PlayMode[]).map((mode) => (
@@ -1922,7 +2079,7 @@ export function ChameleonMinimalOverlay({
                 </div>
               )}
 
-              <label className="hidden md:inline-flex items-center gap-1 text-[10px] text-[#D1D5DB]">
+              <label className="hidden md:inline-flex items-center gap-1.5 text-[10px] text-[#D1D5DB]">
                 <Layers className="w-3 h-3 text-[#E08E45]" />
                 <input
                   type="range"
@@ -1936,6 +2093,9 @@ export function ChameleonMinimalOverlay({
                   className="studio-slider w-14"
                   aria-label="Glass opacity"
                 />
+                <span className="font-mono tabular-nums text-[#9CA3AF] w-7">
+                  {Math.round(socialSettings.chameleonOpacity * 100)}%
+                </span>
               </label>
             </div>
           </div>

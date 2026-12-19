@@ -183,7 +183,7 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
   return (
     <aside
       aria-label="Sources, Media Slot, and Online Users"
-      className="hidden lg:flex w-72 xl:w-80 shrink-0 h-full border-l border-white/[0.08] fazer-rail flex-col overflow-hidden"
+      className="hidden xl:flex xl:w-64 2xl:w-80 shrink-0 h-full border-l border-white/[0.08] fazer-rail flex-col overflow-hidden"
     >
       {/* SECTION 1 (TOP): Connected Sources */}
       <section className="px-3.5 py-3 border-b border-white/[0.08] space-y-2.5 shrink-0">

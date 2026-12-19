@@ -456,5 +456,86 @@ export async function snapNativeWindowEdge(edge: WindowSnapEdge): Promise<Window
   return { snapped: false, mode: 'viewport', edge };
 }
 
+export interface NativeOllamaModel {
+  name: string;
+  size: number;
+  parameterSize?: string;
+  family?: string;
+  modifiedAt?: string;
+}
+
+export interface NativeOllamaDetectResult {
+  connected: boolean;
+  baseUrl: string;
+  models: NativeOllamaModel[];
+  error?: string;
+}
+
+/**
+ * Queries a local or LAN Ollama daemon directly from the Rust desktop backend
+ * (bypassing WebView2 CORS/mixed-content blocks) to detect running status and
+ * enumerate pulled models via /api/tags.
+ */
+export async function detectNativeOllamaModels(
+  baseUrl?: string
+): Promise<NativeOllamaDetectResult | null> {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const raw = (await internals.invoke('ollama_detect_models', {
+      baseUrl: baseUrl?.trim() || null,
+    })) as Record<string, unknown>;
+    const rawModels = Array.isArray(raw?.models) ? raw.models : [];
+    const models: NativeOllamaModel[] = rawModels
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+      .map((m) => ({
+        name: String(m.name || '').trim(),
+        size: typeof m.size === 'number' ? m.size : 0,
+        parameterSize: typeof m.parameterSize === 'string' ? m.parameterSize : undefined,
+        family: typeof m.family === 'string' ? m.family : undefined,
+        modifiedAt: typeof m.modifiedAt === 'string' ? m.modifiedAt : undefined,
+      }))
+      .filter((m) => Boolean(m.name));
+    return {
+      connected: Boolean(raw?.connected),
+      baseUrl: typeof raw?.baseUrl === 'string' ? raw.baseUrl : baseUrl || 'http://127.0.0.1:11434',
+      models,
+      error: typeof raw?.error === 'string' ? raw.error : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sends a Listener persona reaction prompt directly to Ollama from the Rust
+ * desktop backend so local Ollama models work natively in the Windows EXE.
+ */
+export async function chatNativeOllama(params: {
+  baseUrl?: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+}): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const text = await internals.invoke('ollama_chat', {
+      baseUrl: params.baseUrl?.trim() || null,
+      model: params.model,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+    });
+    return typeof text === 'string' ? text : null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // If running an older Tauri desktop binary that doesn't have ollama_chat yet, return null so caller can fall back
+    if (/unknown command|not found/i.test(msg)) return null;
+    throw new Error(msg);
+  }
+}
+
 
 

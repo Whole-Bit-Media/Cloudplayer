@@ -308,6 +308,9 @@ html.chameleon-pass-through .fazer-app-shell {
 
 html.chameleon-pass-through [data-glass-unlock-hud="true"],
 html.chameleon-pass-through [data-glass-interactive="true"],
+html.chameleon-pass-through [data-queue-context-menu="true"],
+html.chameleon-pass-through [data-selection-context-menu="true"],
+html.chameleon-pass-through [data-sonic-chooser-menu="true"],
 html.chameleon-pass-through .fazer-chameleon-panel,
 html.chameleon-pass-through [role="dialog"] {
   pointer-events: auto !important;

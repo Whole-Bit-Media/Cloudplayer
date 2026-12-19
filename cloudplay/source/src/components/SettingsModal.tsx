@@ -243,7 +243,6 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
                 checked={settings.chameleonClickThrough}
                 onChange={(e) =>
                   onChange({
-                    chameleonEnabled: true,
                     chameleonClickThrough: e.target.checked,
                   })
                 }

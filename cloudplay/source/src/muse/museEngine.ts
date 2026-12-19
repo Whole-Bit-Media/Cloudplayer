@@ -1,4 +1,9 @@
 import type { EqPresetName } from '../audio/types';
+import {
+  chatNativeOllama,
+  detectNativeOllamaModels,
+  isRunningInTauri,
+} from '../utils/tauriWindow';
 
 export type MbtiType =
   | 'INTJ'
@@ -103,6 +108,8 @@ export interface AvatarAppearance {
   proportionScale: number;
   /** Optional imported local 3D (.vrm/.glb) or 2D character sheet (.png/.jpg/.webp) filename */
   customModelName?: string | null;
+  /** Persistent IndexedDB vault ID for the currently assigned uploaded avatar/object */
+  customModelId?: string | null;
 }
 
 export interface UserAvatarConfig {
@@ -279,6 +286,10 @@ export interface SingleMuseConfig {
   appearance: AvatarAppearance;
   rig: StemReactivityRig;
   backend: MuseBackendId;
+  /** Optional custom Ollama endpoint (defaults to http://127.0.0.1:11434) */
+  ollamaBaseUrl?: string;
+  /** Selected Ollama model tag (e.g. llama3.2:latest, mistral, qwen2.5:7b) */
+  ollamaModel?: string;
   safeword: string;
   safewordTripped: boolean;
   /** Auto-react when track changes while Parti room is open */
@@ -337,6 +348,25 @@ export interface MuseBackendStatusResponse {
   anthropic: boolean;
   ollama: boolean;
   ollamaConfiguredUrl: boolean;
+  ollamaDefaultModel?: string;
+}
+
+export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
+
+export interface OllamaModelInfo {
+  name: string;
+  size: number;
+  parameterSize?: string;
+  family?: string;
+  modifiedAt?: string;
+}
+
+export interface OllamaConnectionResult {
+  connected: boolean;
+  baseUrl: string;
+  models: OllamaModelInfo[];
+  transport: 'tauri' | 'direct' | 'server' | 'none';
+  error?: string;
 }
 
 export interface MuseReactionResult {
@@ -1045,6 +1075,7 @@ export function autofillMuseFromMbtiAndBiases(
       accentStyle,
       proportionScale: formFactor === 'vehicle' ? 1.02 : 1.0,
       customModelName: existing?.appearance?.customModelName ?? null,
+      customModelId: existing?.appearance?.customModelId ?? null,
     },
     rig: {
       bassGain: Number(clamp(bassGain, 0.35, 2.0).toFixed(2)),
@@ -1053,6 +1084,8 @@ export function autofillMuseFromMbtiAndBiases(
       linkedEqPreset: profile.rig.linkedEqPreset,
     },
     backend: existing?.backend ?? 'gemini',
+    ollamaBaseUrl: existing?.ollamaBaseUrl ?? DEFAULT_OLLAMA_BASE_URL,
+    ollamaModel: existing?.ollamaModel ?? '',
     safeword: existing?.safeword ?? 'soundcheck',
     safewordTripped: false,
     autoReactOnTrackChange: existing?.autoReactOnTrackChange ?? true,
@@ -1100,7 +1133,14 @@ export function loadUserAvatarConfig(): UserAvatarConfig {
       appearance: {
         ...def.appearance,
         ...(parsed.appearance ?? {}),
-        customModelName: null, // Local File object URLs cannot survive full page reload
+        customModelName:
+          typeof parsed.appearance?.customModelName === 'string' && parsed.appearance.customModelName.trim()
+            ? parsed.appearance.customModelName.trim()
+            : null,
+        customModelId:
+          typeof parsed.appearance?.customModelId === 'string' && parsed.appearance.customModelId.trim()
+            ? parsed.appearance.customModelId.trim()
+            : null,
       },
       rig: {
         ...def.rig,
@@ -1114,11 +1154,7 @@ export function loadUserAvatarConfig(): UserAvatarConfig {
 
 export function saveUserAvatarConfig(config: UserAvatarConfig): void {
   try {
-    const safeCopy: UserAvatarConfig = {
-      ...config,
-      appearance: { ...config.appearance, customModelName: null },
-    };
-    localStorage.setItem(USER_AVATAR_STORAGE_KEY, JSON.stringify(safeCopy));
+    localStorage.setItem(USER_AVATAR_STORAGE_KEY, JSON.stringify(config));
   } catch {
     // ignore quota errors
   }
@@ -1145,12 +1181,25 @@ export function loadSingleMuseConfig(): SingleMuseConfig {
       appearance: {
         ...base.appearance,
         ...(parsed.appearance ?? {}),
-        customModelName: null,
+        customModelName:
+          typeof parsed.appearance?.customModelName === 'string' && parsed.appearance.customModelName.trim()
+            ? parsed.appearance.customModelName.trim()
+            : null,
+        customModelId:
+          typeof parsed.appearance?.customModelId === 'string' && parsed.appearance.customModelId.trim()
+            ? parsed.appearance.customModelId.trim()
+            : null,
       },
       rig: {
         ...base.rig,
         ...(parsed.rig ?? {}),
       },
+      ollamaBaseUrl:
+        typeof parsed.ollamaBaseUrl === 'string' && /^https?:\/\//i.test(parsed.ollamaBaseUrl.trim())
+          ? parsed.ollamaBaseUrl.trim().replace(/\/+$/, '')
+          : DEFAULT_OLLAMA_BASE_URL,
+      ollamaModel:
+        typeof parsed.ollamaModel === 'string' ? parsed.ollamaModel.trim().slice(0, 120) : '',
       safeword:
         typeof parsed.safeword === 'string' && parsed.safeword.trim()
           ? parsed.safeword.trim().slice(0, 32)
@@ -1163,11 +1212,7 @@ export function loadSingleMuseConfig(): SingleMuseConfig {
 
 export function saveSingleMuseConfig(config: SingleMuseConfig): void {
   try {
-    const safeCopy: SingleMuseConfig = {
-      ...config,
-      appearance: { ...config.appearance, customModelName: null },
-    };
-    localStorage.setItem(SINGLE_MUSE_STORAGE_KEY, JSON.stringify(safeCopy));
+    localStorage.setItem(SINGLE_MUSE_STORAGE_KEY, JSON.stringify(config));
   } catch {
     // ignore quota errors
   }
@@ -1275,6 +1320,227 @@ export function buildLocalMuseReaction(params: {
   };
 }
 
+export function normalizeOllamaBaseUrl(raw?: string): string {
+  const cleaned = (raw ?? '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/.+/i.test(cleaned)) return cleaned;
+  return DEFAULT_OLLAMA_BASE_URL;
+}
+
+export function formatOllamaModelSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  const mb = bytes / (1024 * 1024);
+  return `${Math.round(mb)} MB`;
+}
+
+function parseLooseJsonObject(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    const start = trimmed.indexOf('{');
+    const end = trimmed.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    }
+    return {};
+  }
+}
+
+function parseOllamaTagsPayload(payload: unknown): OllamaModelInfo[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const rawModels = (payload as { models?: unknown }).models;
+  if (!Array.isArray(rawModels)) return [];
+  return rawModels
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const details =
+        item.details && typeof item.details === 'object'
+          ? (item.details as Record<string, unknown>)
+          : {};
+      return {
+        name: typeof item.name === 'string' ? item.name.trim() : '',
+        size: typeof item.size === 'number' ? item.size : 0,
+        parameterSize:
+          typeof details.parameter_size === 'string' ? details.parameter_size : undefined,
+        family: typeof details.family === 'string' ? details.family : undefined,
+        modifiedAt: typeof item.modified_at === 'string' ? item.modified_at : undefined,
+      };
+    })
+    .filter((m) => Boolean(m.name));
+}
+
+/**
+ * Auto-detects a running Ollama daemon and fetches its installed models.
+ * Order:
+ * 1. Native Rust backend in Tauri desktop app (no CORS/WebView2 issues)
+ * 2. Direct browser fetch to local Ollama (works on localhost or with OLLAMA_ORIGINS=*)
+ * 3. Express server /api/muse/ollama/models when OLLAMA_BASE_URL is configured on the server
+ */
+export async function detectOllamaConnection(
+  baseUrlInput?: string
+): Promise<OllamaConnectionResult> {
+  const baseUrl = normalizeOllamaBaseUrl(baseUrlInput);
+
+  // 1. Tauri native desktop transport (preferred on Windows EXE — zero CORS blocks)
+  if (isRunningInTauri()) {
+    const nativeRes = await detectNativeOllamaModels(baseUrl);
+    if (nativeRes) {
+      if (nativeRes.connected) {
+        return {
+          connected: true,
+          baseUrl: nativeRes.baseUrl,
+          models: nativeRes.models,
+          transport: 'tauri',
+        };
+      }
+      // Fall through to direct fetch just in case
+    }
+  }
+
+  // 2. Direct local browser fetch (works when Ollama allows origin or on localhost)
+  const urlsToTry = [baseUrl];
+  if (baseUrl === DEFAULT_OLLAMA_BASE_URL) {
+    urlsToTry.push('http://localhost:11434');
+  }
+  for (const candidate of urlsToTry) {
+    const controller = new AbortController();
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 3200) : null;
+    try {
+      const res = await fetch(`${candidate}/api/tags`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const json = await res.json().catch(() => ({}));
+        return {
+          connected: true,
+          baseUrl: candidate,
+          models: parseOllamaTagsPayload(json),
+          transport: 'direct',
+        };
+      }
+    } catch {
+      // Blocked by CORS, mixed content, or Ollama offline — try next transport
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  }
+
+  // 3. Express server proxy route (when running web studio with OLLAMA_BASE_URL configured)
+  if (!isRunningInTauri()) {
+    const controller = new AbortController();
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 4000) : null;
+    try {
+      const res = await fetch('/api/muse/ollama/models', { signal: controller.signal });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          connected?: boolean;
+          models?: OllamaModelInfo[];
+          error?: string;
+        };
+        if (data.connected) {
+          return {
+            connected: true,
+            baseUrl,
+            models: Array.isArray(data.models) ? data.models : [],
+            transport: 'server',
+          };
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
+    }
+  }
+
+  return {
+    connected: false,
+    baseUrl,
+    models: [],
+    transport: 'none',
+    error: isRunningInTauri()
+      ? `No Ollama daemon responded at ${baseUrl}. Start Ollama on this computer and click Detect again.`
+      : `Could not reach Ollama at ${baseUrl}. Make sure Ollama is running (and set OLLAMA_ORIGINS=* for web browsers, or use the desktop app).`,
+  };
+}
+
+function buildMusePrompts(params: {
+  muse: SingleMuseConfig;
+  trackTitle: string;
+  trackArtist: string;
+  trackAlbum?: string;
+  trackGenre?: string;
+  bpm?: number | null;
+  energy: { bass: number; mid: number; treble: number };
+  userPrompt?: string;
+  extraBiases?: MuseBiasFilter[];
+}): { systemPrompt: string; userPrompt: string } {
+  const { muse, extraBiases = [], userPrompt = '' } = params;
+  const biasLines = getBiasObjects(muse.biases, extraBiases).map(
+    (b) => `${b.label}: ${b.description}`
+  );
+  const bpmText =
+    typeof params.bpm === 'number' && Number.isFinite(params.bpm) && params.bpm > 30 && params.bpm < 260
+      ? `${Math.round(params.bpm)} BPM`
+      : 'unknown BPM';
+
+  const systemPrompt =
+    `You are "${muse.name}", an autonomous ${muse.mbti} (${muse.archetype || 'Music Persona'}) music listener hanging out in a 3D listening room ("Parti").\n` +
+    `CRITICAL AUTONOMY RULE: Do NOT flatter, mirror, or blindly obey the user. You are your OWN musical self with independent taste, filtered strictly through your ${muse.mbti} personality and bias filters.\n` +
+    `If the user pushes a track that clashes with your biases, politely or playfully push back in character and pitch an alternative direction.\n` +
+    `Your stance: ${muse.musicStance || 'Independent discerning listener.'}\n` +
+    (biasLines.length > 0 ? `Your active bias filters:\n- ${biasLines.join('\n- ')}\n` : '') +
+    `Keep your reaction vivid, authentic, and under 36 words (1–2 crisp sentences, no hashtags, no emojis). ` +
+    `Always reply strictly as JSON with keys: reaction (string), mood (one of: hyped, skeptical, absorbed, unimpressed, inspired), vibeScore (integer 0-100), counterTrackIdea (short 4-10 word musical suggestion).`;
+
+  const cleanUserPrompt = userPrompt.trim().slice(0, 280);
+  const userContent =
+    `Now spinning in the room:\n` +
+    `Track: "${params.trackTitle || 'No track loaded'}" — ${params.trackArtist || 'Unknown Artist'}` +
+    (params.trackAlbum ? ` (Album: ${params.trackAlbum})` : '') +
+    (params.trackGenre ? ` [Genre: ${params.trackGenre}]` : '') +
+    ` | Tempo: ${bpmText}\n` +
+    `Live stem energy (0–100%): Bass ${Math.round(clamp(params.energy.bass, 0, 1) * 100)}%, Mids ${Math.round(clamp(params.energy.mid, 0, 1) * 100)}%, Treble ${Math.round(clamp(params.energy.treble, 0, 1) * 100)}%.\n` +
+    (cleanUserPrompt
+      ? `The host says to you: """${cleanUserPrompt}"""\nRespond honestly from your own ${muse.mbti} + bias perspective.`
+      : `Give your unfiltered live reaction to what is playing right now.`);
+
+  return { systemPrompt, userPrompt: userContent };
+}
+
+function normalizeParsedReaction(
+  parsed: Record<string, unknown>,
+  backendUsed: MuseBackendId
+): MuseReactionResult {
+  const allowedMoods = new Set(['hyped', 'skeptical', 'absorbed', 'unimpressed', 'inspired', 'paused']);
+  const rawMood = typeof parsed.mood === 'string' ? parsed.mood.trim().toLowerCase() : 'absorbed';
+  const mood = (allowedMoods.has(rawMood) ? rawMood : 'absorbed') as MuseReactionResult['mood'];
+  const vibeNum = Number(parsed.vibeScore);
+  const vibeScore = Number.isFinite(vibeNum) ? clamp(Math.round(vibeNum), 0, 100) : 65;
+  const reaction =
+    typeof parsed.reaction === 'string' && parsed.reaction.trim()
+      ? parsed.reaction.trim().slice(0, 260)
+      : 'Listening closely through my own lens — interesting groove.';
+  const counterTrackIdea =
+    typeof parsed.counterTrackIdea === 'string' ? parsed.counterTrackIdea.trim().slice(0, 120) : '';
+  return {
+    reaction,
+    mood,
+    vibeScore,
+    counterTrackIdea,
+    backendUsed,
+    safewordTriggered: false,
+    timestamp: Date.now(),
+  };
+}
+
 export async function fetchMuseBackendStatus(): Promise<MuseBackendStatusResponse> {
   const controller = new AbortController();
   const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 4000) : null;
@@ -1318,11 +1584,92 @@ export async function requestMuseReaction(params: {
     return buildLocalMuseReaction(params);
   }
 
+  // Dedicated Local Ollama execution path: works natively in Windows desktop EXE,
+  // directly from browser when reachable, or via Express server proxy.
+  if (muse.backend === 'ollama') {
+    const baseUrl = normalizeOllamaBaseUrl(muse.ollamaBaseUrl);
+    let selectedModel = (muse.ollamaModel ?? '').trim();
+
+    if (!selectedModel) {
+      const detected = await detectOllamaConnection(baseUrl);
+      if (detected.connected && detected.models.length > 0) {
+        selectedModel = detected.models[0].name;
+      } else {
+        selectedModel = 'llama3.2';
+      }
+    }
+
+    const { systemPrompt, userPrompt: userContent } = buildMusePrompts(params);
+
+    // 1. Native Tauri Rust bridge (zero CORS/WebView2 blockers)
+    if (isRunningInTauri()) {
+      const nativeContent = await chatNativeOllama({
+        baseUrl,
+        model: selectedModel,
+        systemPrompt,
+        userPrompt: userContent,
+      });
+      if (nativeContent !== null) {
+        return normalizeParsedReaction(parseLooseJsonObject(nativeContent), 'ollama');
+      }
+    }
+
+    // 2. Direct browser fetch to local Ollama
+    try {
+      const controller = new AbortController();
+      const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 30000) : null;
+      try {
+        const directRes = await fetch(`${baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: selectedModel,
+            stream: false,
+            format: 'json',
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userContent },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        if (directRes.ok) {
+          const directJson = (await directRes.json().catch(() => ({}))) as {
+            message?: { content?: string };
+          };
+          return normalizeParsedReaction(
+            parseLooseJsonObject(directJson.message?.content ?? '{}'),
+            'ollama'
+          );
+        }
+        if (directRes.status === 404) {
+          throw new Error(
+            `Ollama model "${selectedModel}" was not found. Pick an installed model or run: ollama pull ${selectedModel}`
+          );
+        }
+      } finally {
+        if (timer !== null) window.clearTimeout(timer);
+      }
+    } catch (directErr) {
+      if (directErr instanceof Error && directErr.message.includes('was not found')) {
+        throw directErr;
+      }
+      // If running inside Tauri with no Express backend, surface a clear Ollama error immediately
+      if (isRunningInTauri()) {
+        throw new Error(
+          `Could not reach local Ollama at ${baseUrl}. Make sure Ollama is running and "${selectedModel}" is installed.`
+        );
+      }
+      // Otherwise fall through to Express /api/muse/react below
+    }
+  }
+
   const res = await fetch('/api/muse/react', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       backend: muse.backend,
+      ollamaModel: muse.backend === 'ollama' ? (muse.ollamaModel ?? '').trim() : undefined,
       muse: {
         name: muse.name,
         handle: muse.handle,

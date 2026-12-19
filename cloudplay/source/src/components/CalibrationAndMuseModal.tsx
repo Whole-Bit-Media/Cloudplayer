@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Dices,
   FileText,
   FolderSync,
@@ -15,6 +16,7 @@ import {
   Sliders,
   Smartphone,
   Sparkles,
+  Trash2,
   Upload,
   User,
   Wand2,
@@ -25,12 +27,15 @@ import type { Track } from '../sources/types';
 import {
   AVATAR_ACCEPT_STRING,
   CUSTOMIZATION_TIPS,
+  DEFAULT_OLLAMA_BASE_URL,
   MBTI_LIST,
   MBTI_PROFILES,
   MUSE_BACKENDS,
   MUSE_BIAS_POOL,
   autofillMuseFromMbtiAndBiases,
+  detectOllamaConnection,
   fetchMuseBackendStatus,
+  formatOllamaModelSize,
   isSupportedAvatarFileName,
   requestMuseReaction,
   rollRandomBiases,
@@ -41,6 +46,7 @@ import {
   type MuseBackendId,
   type MuseBackendStatusResponse,
   type MuseReactionResult,
+  type OllamaConnectionResult,
   type SingleMuseConfig,
   type UserAvatarConfig,
 } from '../muse/museEngine';
@@ -54,6 +60,11 @@ import {
   getDriveAccessToken,
   signInWithGoogleDrive,
 } from '../social/firebase';
+import {
+  formatFileSizeShort,
+  type AvatarModelSlot,
+  type UploadedAvatarModelMeta,
+} from '../storage/avatarModelVault';
 import { PartiAvatarCanvas } from './PartiAvatarCanvas';
 
 export type CalibrationStudioTab = 'customizer' | 'muse' | 'backend';
@@ -74,6 +85,9 @@ interface CalibrationAndMuseModalProps {
   onUpdateMuse: (next: SingleMuseConfig) => void;
   museModelUrl: string | null;
   onImportMuseModel: (file: File | null) => void;
+  uploadedModels?: UploadedAvatarModelMeta[];
+  onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
+  onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
   lastReaction: MuseReactionResult | null;
   onReactionResult: (res: MuseReactionResult) => void;
   mookSnapshot: MookSyncSnapshot | null;
@@ -119,6 +133,9 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
   onUpdateMuse,
   museModelUrl,
   onImportMuseModel,
+  uploadedModels = [],
+  onSelectUploadedModel,
+  onDeleteUploadedModel,
   lastReaction,
   onReactionResult,
   mookSnapshot,
@@ -130,6 +147,8 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
   const [tipsExpanded, setTipsExpanded] = useState(true);
   const [backendStatus, setBackendStatus] = useState<MuseBackendStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
+  const [ollamaProbe, setOllamaProbe] = useState<OllamaConnectionResult | null>(null);
+  const [ollamaDetecting, setOllamaDetecting] = useState(false);
   const [testingMuse, setTestingMuse] = useState(false);
   const [testError, setTestError] = useState<string | null>(null);
   const [mookSyncing, setMookSyncing] = useState(false);
@@ -168,13 +187,40 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const runOllamaDetect = async (urlOverride?: string) => {
+    setOllamaDetecting(true);
+    try {
+      const result = await detectOllamaConnection(urlOverride ?? muse.ollamaBaseUrl);
+      setOllamaProbe(result);
+      if (result.connected && result.models.length > 0) {
+        const currentModel = (muse.ollamaModel ?? '').trim();
+        const hasCurrent = result.models.some((m) => m.name === currentModel);
+        if (!currentModel || !hasCurrent) {
+          onUpdateMuse({
+            ...muse,
+            ollamaBaseUrl: result.baseUrl,
+            ollamaModel: result.models[0].name,
+          });
+        } else if (result.baseUrl !== muse.ollamaBaseUrl) {
+          onUpdateMuse({
+            ...muse,
+            ollamaBaseUrl: result.baseUrl,
+          });
+        }
+      }
+    } finally {
+      setOllamaDetecting(false);
+    }
+  };
+
   const refreshBackendStatus = async () => {
     setStatusLoading(true);
     try {
-      const status = await fetchMuseBackendStatus();
+      const [status] = await Promise.all([
+        fetchMuseBackendStatus().catch(() => null),
+        runOllamaDetect(),
+      ]);
       setBackendStatus(status);
-    } catch {
-      setBackendStatus(null);
     } finally {
       setStatusLoading(false);
     }
@@ -243,31 +289,19 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
     }
     if (inspectedIsMuse) {
       onImportMuseModel(file);
-      onUpdateMuse({
-        ...muse,
-        appearance: { ...muse.appearance, customModelName: file.name },
-      });
     } else {
       onImportUserModel(file);
-      onUpdateUserAvatar({
-        ...userAvatar,
-        appearance: { ...userAvatar.appearance, customModelName: file.name },
-      });
     }
-    onNotify(`Loaded custom 3D model "${file.name}" onto the calibration stage.`);
+    onNotify(`Saved & loaded "${file.name}" onto the calibration stage.`);
   };
 
   const handleClearCustomModel = () => {
     if (inspectedIsMuse) {
       onImportMuseModel(null);
-      onUpdateMuse({ ...muse, appearance: { ...muse.appearance, customModelName: null } });
     } else {
       onImportUserModel(null);
-      onUpdateUserAvatar({
-        ...userAvatar,
-        appearance: { ...userAvatar.appearance, customModelName: null },
-      });
     }
+    onNotify('Cleared custom model from the active stage slot.');
   };
 
   const mookContext = mookSnapshot
@@ -376,6 +410,7 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
 
   const isBackendReady = (id: MuseBackendId): boolean => {
     if (id === 'local') return true;
+    if (id === 'ollama') return Boolean(ollamaProbe?.connected || backendStatus?.ollama);
     if (!backendStatus) return false;
     return Boolean(backendStatus[id]);
   };
@@ -467,10 +502,11 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                   <button
                     type="button"
                     onClick={handleClearCustomModel}
-                    className="px-2 py-1 rounded-md text-[11px] bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25"
-                    title="Revert to procedural 3D rig"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-red-500/15 text-red-300 border border-red-500/35 hover:bg-red-500/25"
+                    title="Clear uploaded model from stage"
                   >
-                    Reset
+                    <Trash2 className="w-3 h-3" />
+                    <span>Clear</span>
                   </button>
                 )}
               </div>
@@ -864,6 +900,93 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                     </div>
                   </div>
 
+                  {/* Saved Uploaded Avatars & 3D Objects Manager */}
+                  <div className="rounded-xl border border-white/[0.08] bg-[#121622] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-[#F3F4F6]">
+                          Saved Uploaded Avatars &amp; 3D Objects ({uploadedModels.length})
+                        </div>
+                        <p className="text-[11px] text-[#9CA3AF]">
+                          Uploaded models are stored locally in this device’s vault so they stay loaded when you reopen the app.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[#E0F2FE] hover:bg-[#22D3EE]/25 shrink-0"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-[#22D3EE]" />
+                        <span>Upload</span>
+                      </button>
+                    </div>
+
+                    {uploadedModels.length === 0 ? (
+                      <div className="rounded-lg bg-[#0D1018] border border-white/[0.06] px-3 py-2.5 text-[11px] text-[#9CA3AF]">
+                        No custom avatars or 3D objects uploaded yet. Click Upload above to save a .vrm, .glb, .fbx, .obj, or character sheet.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                        {uploadedModels.map((item) => {
+                          const isUserActive = userAvatar.appearance.customModelId === item.id;
+                          const isMuseActive = muse.appearance.customModelId === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-[#0D1018] border border-white/[0.07] px-3 py-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-mono text-[#F3F4F6] truncate">
+                                  {item.name}
+                                </div>
+                                <div className="text-[10px] text-[#9CA3AF] flex items-center gap-2 mt-0.5">
+                                  <span>{formatFileSizeShort(item.size)}</span>
+                                  {isUserActive && (
+                                    <span className="text-[#E08E45] font-semibold">Active on You</span>
+                                  )}
+                                  {isMuseActive && (
+                                    <span className="text-[#22D3EE] font-semibold">
+                                      Active on {muse.name}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void onSelectUploadedModel?.(
+                                      inspectedIsMuse ? 'muse' : 'user',
+                                      item.id
+                                    );
+                                    onNotify(
+                                      `Loaded "${item.name}" onto ${inspectedIsMuse ? muse.name : userAvatar.displayName}.`
+                                    );
+                                  }}
+                                  className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[#182032] border border-white/10 text-[#E5E7EB] hover:border-[#22D3EE]/60 hover:text-white"
+                                >
+                                  Use on {inspectedIsMuse ? muse.name : 'You'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void onDeleteUploadedModel?.(item.id);
+                                    onNotify(`Deleted "${item.name}" from saved models.`);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-red-500/15 border border-red-500/35 text-red-300 hover:bg-red-500/25"
+                                  title={`Permanently delete "${item.name}"`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Delete</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Customization Tips */}
                   <div className="rounded-xl border border-white/[0.08] bg-[#121622] overflow-hidden">
                     <button
@@ -1144,7 +1267,11 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                   <div className="rounded-xl border border-white/[0.08] bg-[#121622] p-3.5 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="text-xs font-semibold text-[#F3F4F6]">
-                        Audition {muse.name} on Now Playing ({selectedBackendDesc.shortLabel})
+                        Audition {muse.name} on Now Playing (
+                        {muse.backend === 'ollama' && muse.ollamaModel
+                          ? `Ollama · ${muse.ollamaModel}`
+                          : selectedBackendDesc.shortLabel}
+                        )
                       </div>
                       <button
                         type="button"
@@ -1251,7 +1378,12 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                         <button
                           key={b.id}
                           type="button"
-                          onClick={() => onUpdateMuse({ ...muse, backend: b.id })}
+                          onClick={() => {
+                            onUpdateMuse({ ...muse, backend: b.id });
+                            if (b.id === 'ollama') {
+                              void runOllamaDetect();
+                            }
+                          }}
                           className={`text-left rounded-xl p-3 border transition-colors space-y-1.5 ${
                             selected
                               ? 'bg-[#E08E45]/12 border-[#E08E45]'
@@ -1267,7 +1399,15 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                                   : 'bg-white/[0.06] text-[#9CA3AF] border border-white/[0.08]'
                               }`}
                             >
-                              {b.id === 'local' ? 'READY OFFLINE' : ready ? 'CONFIGURED' : 'KEY NEEDED'}
+                              {b.id === 'local'
+                                ? 'READY OFFLINE'
+                                : b.id === 'ollama'
+                                  ? ready
+                                    ? `CONNECTED (${ollamaProbe?.models.length ?? 0})`
+                                    : 'DETECT'
+                                  : ready
+                                    ? 'CONFIGURED'
+                                    : 'KEY NEEDED'}
                             </span>
                           </div>
                           <div
@@ -1290,6 +1430,169 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                         </button>
                       );
                     })}
+                  </div>
+
+                  {/* Interactive Local Ollama Connection Detector & Model Picker */}
+                  <div className="rounded-xl border border-[#22D3EE]/35 bg-[#111726] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="inline-flex items-center gap-2 text-xs font-semibold text-[#F3F4F6]">
+                          <Cpu className="w-4 h-4 text-[#22D3EE]" />
+                          <span>Ollama Local Connection &amp; Model Picker</span>
+                        </div>
+                        <p className="text-[11px] text-[#9CA3AF] mt-0.5">
+                          Automatically detects a running Ollama daemon on this computer or LAN and lists all pulled models for {muse.name}.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={ollamaDetecting}
+                          onClick={() => void runOllamaDetect()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#22D3EE] text-[#081018] hover:bg-[#38BDF8] disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${ollamaDetecting ? 'animate-spin' : ''}`} />
+                          <span>{ollamaDetecting ? 'Detecting…' : 'Detect Ollama'}</span>
+                        </button>
+                        {ollamaProbe?.connected && muse.backend !== 'ollama' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateMuse({ ...muse, backend: 'ollama' });
+                              onNotify(`Switched ${muse.name} to local Ollama.`);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]"
+                          >
+                            Use Ollama
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Endpoint URL + Live Status */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <div className="sm:col-span-7">
+                        <label className="block text-[10px] font-mono uppercase tracking-wider text-[#9CA3AF] mb-1">
+                          Ollama Endpoint URL
+                        </label>
+                        <input
+                          type="url"
+                          value={muse.ollamaBaseUrl ?? DEFAULT_OLLAMA_BASE_URL}
+                          onChange={(e) =>
+                            onUpdateMuse({ ...muse, ollamaBaseUrl: e.target.value })
+                          }
+                          placeholder={DEFAULT_OLLAMA_BASE_URL}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A0E17] border border-white/[0.12] text-xs font-mono text-[#F3F4F6] focus:outline-none focus:border-[#22D3EE]"
+                        />
+                      </div>
+                      <div className="sm:col-span-5">
+                        <div className="text-[10px] font-mono uppercase tracking-wider text-[#9CA3AF] mb-1">
+                          Connection Status
+                        </div>
+                        <div
+                          className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center justify-between gap-2 ${
+                            ollamaProbe?.connected
+                              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                              : 'bg-[#0A0E17] border-white/[0.08] text-[#9CA3AF]'
+                          }`}
+                        >
+                          <span className="truncate">
+                            {ollamaDetecting
+                              ? 'Probing Ollama…'
+                              : ollamaProbe?.connected
+                                ? `Connected (${ollamaProbe.transport})`
+                                : 'Not detected'}
+                          </span>
+                          {ollamaProbe?.connected && (
+                            <span className="font-mono text-[10px] shrink-0">
+                              {ollamaProbe.models.length} models
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {ollamaProbe && !ollamaProbe.connected && ollamaProbe.error && (
+                      <div className="rounded-lg bg-amber-500/10 border border-amber-400/25 px-3 py-2 text-[11px] text-amber-200">
+                        {ollamaProbe.error}
+                      </div>
+                    )}
+
+                    {/* Model Dropdown + Clickable Model Chips */}
+                    <div className="space-y-2 pt-1 border-t border-white/[0.07]">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[11px] font-semibold text-[#D1D5DB]">
+                          Active Ollama Model for {muse.name}
+                        </label>
+                        {muse.ollamaModel && (
+                          <span className="text-[10px] font-mono text-[#22D3EE]">
+                            {muse.ollamaModel}
+                          </span>
+                        )}
+                      </div>
+
+                      {ollamaProbe && ollamaProbe.models.length > 0 ? (
+                        <>
+                          <select
+                            value={muse.ollamaModel || ollamaProbe.models[0].name}
+                            onChange={(e) =>
+                              onUpdateMuse({
+                                ...muse,
+                                backend: 'ollama',
+                                ollamaModel: e.target.value,
+                              })
+                            }
+                            aria-label="Choose detected Ollama model"
+                            className="w-full px-2.5 py-2 rounded-lg bg-[#0A0E17] border border-[#22D3EE]/45 text-xs font-mono text-[#F3F4F6] focus:outline-none focus:border-[#22D3EE]"
+                          >
+                            {ollamaProbe.models.map((m) => (
+                              <option key={m.name} value={m.name}>
+                                {m.name}
+                                {m.parameterSize ? ` · ${m.parameterSize}` : ''}
+                                {m.size ? ` · ${formatOllamaModelSize(m.size)}` : ''}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="flex flex-wrap gap-1.5">
+                            {ollamaProbe.models.map((m) => {
+                              const active = (muse.ollamaModel || ollamaProbe.models[0].name) === m.name;
+                              return (
+                                <button
+                                  key={m.name}
+                                  type="button"
+                                  onClick={() => {
+                                    onUpdateMuse({
+                                      ...muse,
+                                      backend: 'ollama',
+                                      ollamaModel: m.name,
+                                    });
+                                    onNotify(`Selected Ollama model "${m.name}" for ${muse.name}.`);
+                                  }}
+                                  className={`px-2.5 py-1 rounded-md text-[11px] font-mono border transition-colors ${
+                                    active
+                                      ? 'bg-[#22D3EE]/20 border-[#22D3EE] text-white'
+                                      : 'bg-[#0A0E17] border-white/[0.08] text-[#9CA3AF] hover:text-white hover:border-white/25'
+                                  }`}
+                                >
+                                  {m.name}
+                                  {m.parameterSize ? ` · ${m.parameterSize}` : ''}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      ) : (
+                        <input
+                          type="text"
+                          value={muse.ollamaModel ?? ''}
+                          onChange={(e) =>
+                            onUpdateMuse({ ...muse, ollamaModel: e.target.value })
+                          }
+                          placeholder="Enter Ollama model tag (e.g. llama3.2, mistral, qwen2.5:7b) or click Detect Ollama"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#0A0E17] border border-white/[0.12] text-xs font-mono text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#22D3EE]"
+                        />
+                      )}
+                    </div>
                   </div>
 
                   {/* Guided Keys Setup Walkthrough for Active Backend */}

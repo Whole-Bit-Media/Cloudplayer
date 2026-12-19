@@ -85,7 +85,7 @@ export function BottomPartiHoverTab({
         e.preventDefault();
         e.stopPropagation();
       }}
-      className="fixed bottom-0 left-1/2 -translate-x-1/2 z-[85] w-[240px] flex flex-col items-center justify-end pointer-events-none"
+      className="hidden md:flex fixed bottom-0 left-1/2 -translate-x-1/2 z-[85] w-[240px] flex-col items-center justify-end pointer-events-none"
     >
       {/* Revealed Pull-Up Parti Tab */}
       <div

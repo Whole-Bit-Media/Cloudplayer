@@ -8,7 +8,6 @@ import {
   Calendar,
   Check,
   CheckCircle2,
-  ChevronDown,
   Disc3,
   ExternalLink,
   Film,
@@ -44,6 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  formatAllowedTypesLabel,
   getTrackEffectiveGenre,
   loadAllSonicProfiles,
   loadLibraryRandomizerPrefs,
@@ -51,10 +51,13 @@ import {
   scanTrackAudioUrlSonicProfile,
   SONIC_TYPE_OPTIONS,
   SonicTrackType,
+  SpecificSonicTrackType,
   subscribeLibraryRandomizerPrefs,
   subscribeSonicProfiles,
+  toggleAllowedSonicType,
   trackMatchesAllowedType,
 } from '../audio/sonicClassifier';
+import { SonicGenreChooser } from './SonicGenreChooser';
 import { PlayMode, RepeatMode } from '../queue/queue';
 import {
   clearActiveDraggedTrack,
@@ -440,12 +443,10 @@ export function LibraryView({
   const [songsShuffleSeed, setSongsShuffleSeed] = useState<number>(() => makeShuffleSeed());
   const [sonicRev, setSonicRev] = useState(0);
   const [randomizerPrefs, setRandomizerPrefs] = useState(() => loadLibraryRandomizerPrefs());
-  const allowedType = randomizerPrefs.allowedType;
+  const allowedTypes = randomizerPrefs.allowedTypes;
   const useSonicTrueType = randomizerPrefs.useSonicTrueType;
   const [libraryRandomizeOn, setLibraryRandomizeOn] = useState<boolean>(() => playMode === 'random');
   const [libraryShuffleSeed, setLibraryShuffleSeed] = useState<number>(() => makeShuffleSeed());
-  const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
-  const typeDropdownRef = useRef<HTMLDivElement | null>(null);
   const [scanningSonic, setScanningSonic] = useState<{
     active: boolean;
     done: number;
@@ -524,25 +525,6 @@ export function LibraryView({
   useEffect(() => {
     setLibraryRandomizeOn(playMode === 'random');
   }, [playMode]);
-
-  // Dismiss Allowed Types radio dropdown on outside click or Escape
-  useEffect(() => {
-    if (!typeDropdownOpen) return;
-    const onDocDown = (e: MouseEvent) => {
-      const target = e.target as Node | null;
-      if (typeDropdownRef.current && target && typeDropdownRef.current.contains(target)) return;
-      setTypeDropdownOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTypeDropdownOpen(false);
-    };
-    window.addEventListener('mousedown', onDocDown);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', onDocDown);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [typeDropdownOpen]);
 
   useEffect(() => {
     if (forcedSubtab) {
@@ -941,8 +923,8 @@ export function LibraryView({
       }
       return list.filter((t) =>
         isImageTrack(t) || isVideoTrack(t)
-          ? allowedType === 'all'
-          : trackMatchesAllowedType(t, allowedType, useSonicTrueType, { allowSpokenInAll: true })
+          ? allowedTypes.length === 0
+          : trackMatchesAllowedType(t, allowedTypes, useSonicTrueType, { allowSpokenInAll: true })
       );
     }
 
@@ -990,9 +972,9 @@ export function LibraryView({
 
     return list.filter((t) => {
       if (isImageTrack(t) || isVideoTrack(t)) {
-        return allowedType === 'all' && !activePlaylist ? true : allowedType === 'all';
+        return allowedTypes.length === 0;
       }
-      return trackMatchesAllowedType(t, allowedType, useSonicTrueType, {
+      return trackMatchesAllowedType(t, allowedTypes, useSonicTrueType, {
         allowSpokenInAll: subtab === 'podcasts' || Boolean(activePlaylist),
       });
     });
@@ -1009,7 +991,7 @@ export function LibraryView({
     selectedGenre,
     songsSort,
     songsShuffleSeed,
-    allowedType,
+    allowedTypes,
     useSonicTrueType,
     sonicRev,
   ]);
@@ -1251,14 +1233,14 @@ export function LibraryView({
     options?: {
       useCurrentContext?: boolean;
       randomized?: boolean;
-      allowedTypeOverride?: SonicTrackType;
+      allowedTypesOverride?: SpecificSonicTrackType[];
       useSonicOverride?: boolean;
       seed?: number;
       silent?: boolean;
     }
   ) => {
     const isRand = options?.randomized ?? libraryRandomizeOn;
-    const typeFilter = options?.allowedTypeOverride ?? allowedType;
+    const typeFilter = options?.allowedTypesOverride ?? allowedTypes;
     const sonic = options?.useSonicOverride ?? useSonicTrueType;
     const seed = options?.seed ?? (isRand ? makeShuffleSeed() : libraryShuffleSeed);
     if (isRand) {
@@ -1286,18 +1268,16 @@ export function LibraryView({
       })
     );
 
+    const typeLabel = formatAllowedTypesLabel(typeFilter, false);
+
     if (filtered.length === 0) {
       if (!options?.silent) {
-        const typeLabel =
-          SONIC_TYPE_OPTIONS.find((o) => o.id === typeFilter)?.shortLabel ?? typeFilter;
         onNotify?.(`No "${typeLabel}" tracks found in ${label}`);
       }
       return;
     }
 
     const ordered = isRand ? fisherYatesShuffle(filtered, seed) : filtered;
-    const typeLabel =
-      SONIC_TYPE_OPTIONS.find((o) => o.id === typeFilter)?.shortLabel ?? 'All Music';
     const notice = options?.silent
       ? undefined
       : `${isRand ? 'Reshuffled' : 'In Order'} · ${label} (${typeLabel} · ${ordered.length} tracks)`;
@@ -1336,16 +1316,35 @@ export function LibraryView({
     });
   };
 
-  const handleSelectAllowedType = (nextType: SonicTrackType) => {
-    const nextPrefs = { allowedType: nextType, useSonicTrueType };
+  const handleToggleAllowedType = (clickedType: SonicTrackType) => {
+    const nextTypes = toggleAllowedSonicType(allowedTypes, clickedType);
+    const nextPrefs = saveLibraryRandomizerPrefs({
+      allowedTypes: nextTypes,
+      useSonicTrueType,
+    });
     setRandomizerPrefs(nextPrefs);
-    saveLibraryRandomizerPrefs(nextPrefs);
-    setTypeDropdownOpen(false);
     const nextSeed = makeShuffleSeed();
     applyLibrarySettingOrder(subtab, selectedGenre, {
       useCurrentContext: true,
       randomized: libraryRandomizeOn,
-      allowedTypeOverride: nextType,
+      allowedTypesOverride: nextTypes,
+      useSonicOverride: useSonicTrueType,
+      seed: nextSeed,
+      silent: false,
+    });
+  };
+
+  const handleResetAllowedTypes = () => {
+    const nextPrefs = saveLibraryRandomizerPrefs({
+      allowedTypes: [],
+      useSonicTrueType,
+    });
+    setRandomizerPrefs(nextPrefs);
+    const nextSeed = makeShuffleSeed();
+    applyLibrarySettingOrder(subtab, selectedGenre, {
+      useCurrentContext: true,
+      randomized: libraryRandomizeOn,
+      allowedTypesOverride: [],
       useSonicOverride: useSonicTrueType,
       seed: nextSeed,
       silent: false,
@@ -1354,14 +1353,16 @@ export function LibraryView({
 
   const handleToggleUseSonicTrueType = () => {
     const nextUseSonic = !useSonicTrueType;
-    const nextPrefs = { allowedType, useSonicTrueType: nextUseSonic };
+    const nextPrefs = saveLibraryRandomizerPrefs({
+      allowedTypes,
+      useSonicTrueType: nextUseSonic,
+    });
     setRandomizerPrefs(nextPrefs);
-    saveLibraryRandomizerPrefs(nextPrefs);
     const nextSeed = makeShuffleSeed();
     applyLibrarySettingOrder(subtab, selectedGenre, {
       useCurrentContext: true,
       randomized: libraryRandomizeOn,
-      allowedTypeOverride: allowedType,
+      allowedTypesOverride: allowedTypes,
       useSonicOverride: nextUseSonic,
       seed: nextSeed,
       silent: false,
@@ -1571,13 +1572,13 @@ export function LibraryView({
     const base = deduplicateTracks(activeTabPlaylist.tracks);
     const filtered = base.filter((t) =>
       isImageTrack(t) || isVideoTrack(t)
-        ? allowedType === 'all'
-        : trackMatchesAllowedType(t, allowedType, useSonicTrueType, { allowSpokenInAll: true })
+        ? allowedTypes.length === 0
+        : trackMatchesAllowedType(t, allowedTypes, useSonicTrueType, { allowSpokenInAll: true })
     );
     return libraryRandomizeOn ? fisherYatesShuffle(filtered, libraryShuffleSeed) : filtered;
   }, [
     activeTabPlaylist,
-    allowedType,
+    allowedTypes,
     useSonicTrueType,
     libraryRandomizeOn,
     libraryShuffleSeed,
@@ -2603,161 +2604,50 @@ export function LibraryView({
                 <span>{libraryRandomizeOn ? 'Randomize' : 'In Order'}</span>
               </button>
 
-              <div className="relative" ref={typeDropdownRef}>
-                <button
-                  type="button"
-                  onClick={() => setTypeDropdownOpen((o) => !o)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                    allowedType !== 'all'
-                      ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/20'
-                      : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-[#F3F4F6] hover:border-white/25'
-                  }`}
-                  title="Select allowed track types for this library tab & randomizer (uses true acoustic style, not broken genre tags)"
-                  aria-haspopup="menu"
-                  aria-expanded={typeDropdownOpen}
-                >
-                  <AudioWaveform
-                    className={`w-3.5 h-3.5 ${
-                      allowedType !== 'all' ? 'text-cyan-300' : 'text-[#9CA3AF]'
-                    }`}
-                  />
-                  <span>
-                    {SONIC_TYPE_OPTIONS.find((o) => o.id === allowedType)?.shortLabel ?? 'All Music'}
-                  </span>
-                  <ChevronDown
-                    className={`w-3 h-3 opacity-75 transition-transform ${
-                      typeDropdownOpen ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-
-                {typeDropdownOpen && (
-                  <div
-                    role="menu"
-                    className="absolute right-0 top-full mt-1.5 w-80 max-w-[90vw] rounded-xl bg-[#13161D] border border-white/15 shadow-2xl z-50 overflow-hidden"
-                  >
-                    <div className="px-3.5 py-2.5 border-b border-white/[0.08] bg-[#171B24] flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-xs font-semibold text-[#F3F4F6]">
-                          Allowed Track Types
-                        </div>
-                        <div className="text-[11px] text-[#9CA3AF]">
-                          Reshuffles current library setting by true sonic type
-                        </div>
-                      </div>
-                      {allowedType !== 'all' && (
-                        <button
-                          type="button"
-                          onClick={() => handleSelectAllowedType('all')}
-                          className="text-[11px] text-[#E08E45] hover:underline shrink-0"
-                        >
-                          Reset
-                        </button>
-                      )}
-                    </div>
-
-                    <div
-                      role="radiogroup"
-                      aria-label="Allowed Track Types"
-                      className="max-h-72 overflow-y-auto py-1.5 divide-y divide-white/[0.04]"
-                    >
-                      {SONIC_TYPE_OPTIONS.map((opt) => {
-                        const checked = allowedType === opt.id;
-                        const count = currentSettingTypeCounts[opt.id] ?? 0;
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={checked}
-                            onClick={() => handleSelectAllowedType(opt.id)}
-                            className={`w-full text-left px-3.5 py-2 flex items-start gap-2.5 transition-colors ${
-                              checked
-                                ? 'bg-[#E08E45]/12 text-[#F3F4F6]'
-                                : 'text-[#D1D5DB] hover:bg-white/[0.04]'
-                            }`}
-                          >
-                            <span
-                              className={`mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
-                                checked
-                                  ? 'border-[#E08E45] bg-[#E08E45]/20'
-                                  : 'border-white/30 bg-transparent'
-                              }`}
-                            >
-                              {checked && (
-                                <span className="w-1.5 h-1.5 rounded-full bg-[#E08E45]" />
-                              )}
+              <SonicGenreChooser
+                allowedTypes={allowedTypes}
+                useSonicTrueType={useSonicTrueType}
+                counts={currentSettingTypeCounts}
+                onToggleType={handleToggleAllowedType}
+                onResetAll={handleResetAllowedTypes}
+                onToggleUseSonicTrueType={handleToggleUseSonicTrueType}
+                size="md"
+                align="right"
+                footerExtra={
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/[0.06]">
+                    <span className="text-[10px] font-mono tabular-nums text-[#9CA3AF]">
+                      {sonicFingerprintedCount > 0
+                        ? `${sonicFingerprintedCount} audio-verified`
+                        : 'Auto-learns as tracks play'}
+                    </span>
+                    {onResolveTrackAudioUrl && (
+                      <button
+                        type="button"
+                        onClick={() => void handleScanAudioSpectra()}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                          scanningSonic.active
+                            ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                            : 'bg-[#181B22] border-white/12 text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50'
+                        }`}
+                      >
+                        {scanningSonic.active ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>
+                              Scanning {scanningSonic.done}/{scanningSonic.total}…
                             </span>
-                            <span className="flex-1 min-w-0">
-                              <span className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-medium truncate">{opt.label}</span>
-                                <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF] shrink-0">
-                                  {count.toLocaleString()}
-                                </span>
-                              </span>
-                              <span className="block text-[10px] text-[#6B7280] leading-snug mt-0.5">
-                                {opt.description}
-                              </span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="px-3.5 py-2.5 border-t border-white/[0.08] bg-[#101319] space-y-2">
-                      <label className="flex items-start gap-2 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={useSonicTrueType}
-                          onChange={handleToggleUseSonicTrueType}
-                          className="mt-0.5 accent-[#E08E45] rounded"
-                        />
-                        <span className="text-[11px] leading-snug text-[#D1D5DB]">
-                          <span className="font-medium text-[#F3F4F6]">
-                            True Sonic Detection
-                          </span>{' '}
-                          <span className="text-[#9CA3AF]">
-                            (ignores bad Electronica labels; detects Ambient by onset density &amp; beat regularity)
-                          </span>
-                        </span>
-                      </label>
-
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <span className="text-[10px] font-mono tabular-nums text-[#6B7280]">
-                          {sonicFingerprintedCount > 0
-                            ? `${sonicFingerprintedCount} audio-verified`
-                            : 'Auto-learns as tracks play'}
-                        </span>
-                        {onResolveTrackAudioUrl && (
-                          <button
-                            type="button"
-                            onClick={() => void handleScanAudioSpectra()}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
-                              scanningSonic.active
-                                ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
-                                : 'bg-[#181B22] border-white/12 text-[#D1D5DB] hover:text-[#E08E45] hover:border-[#E08E45]/50'
-                            }`}
-                          >
-                            {scanningSonic.active ? (
-                              <>
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                                <span>
-                                  Scanning {scanningSonic.done}/{scanningSonic.total}…
-                                </span>
-                              </>
-                            ) : (
-                              <>
-                                <AudioWaveform className="w-3 h-3 text-[#E08E45]" />
-                                <span>Scan Audio Spectra</span>
-                              </>
-                            )}
-                          </button>
+                          </>
+                        ) : (
+                          <>
+                            <AudioWaveform className="w-3 h-3 text-[#E08E45]" />
+                            <span>Scan Spectra</span>
+                          </>
                         )}
-                      </div>
-                    </div>
+                      </button>
+                    )}
                   </div>
-                )}
-              </div>
+                }
+              />
             </div>
           )}
 
@@ -2974,7 +2864,7 @@ export function LibraryView({
                 <span>Where are iTunes playlists kept?</span>
               </button>
               {showItunesTip && (
-                <div className="absolute right-0 top-7 z-30 w-96 rounded-lg bg-[#161920] border border-white/12 p-3.5 text-xs text-[#9CA3AF] shadow-2xl space-y-2">
+                <div className="absolute right-0 top-7 z-30 w-96 max-w-[calc(100vw-2rem)] rounded-lg bg-[#161920] border border-white/12 p-3.5 text-xs text-[#9CA3AF] shadow-2xl space-y-2">
                   <div className="font-medium text-[#D1D5DB]">iTunes Playlist Locations</div>
                   <p className="leading-relaxed">
                     <span className="text-[#D1D5DB]">Windows:</span>{' '}
@@ -5289,8 +5179,9 @@ export function LibraryView({
         return (
         <div
           data-selection-context-menu="true"
+          data-glass-interactive="true"
           style={{ left: `${selectionContextMenu.x}px`, top: `${selectionContextMenu.y}px` }}
-          className="fixed z-[95] w-68 rounded-xl bg-[#141822] border border-white/15 shadow-2xl py-1.5 text-xs text-[#E5E7EB]"
+          className="fixed z-[140] w-68 rounded-xl bg-[#121620]/98 backdrop-blur-xl border border-white/[0.16] shadow-[0_24px_60px_rgba(0,0,0,0.72)] py-1.5 text-xs text-[#E5E7EB]"
           onContextMenu={(e) => e.preventDefault()}
         >
           <div className="px-3 py-1.5 border-b border-white/[0.07] flex items-center justify-between gap-2 text-[11px]">

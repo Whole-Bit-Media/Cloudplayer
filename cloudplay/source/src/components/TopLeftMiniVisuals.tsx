@@ -14,6 +14,7 @@ import {
   SkipBack,
   SkipForward,
   Sliders,
+  Trash2,
   Upload,
   Users,
   Waves,
@@ -37,6 +38,7 @@ import {
   type UserAvatarConfig,
 } from '../muse/museEngine';
 import type { MookSyncSnapshot } from '../muse/mookDriveSync';
+import type { AvatarModelSlot, UploadedAvatarModelMeta } from '../storage/avatarModelVault';
 import { PartiAvatarCanvas } from './PartiAvatarCanvas';
 import {
   SameRoomCalibrationDrawer,
@@ -123,6 +125,9 @@ interface TopLeftMiniVisualsProps {
   onUpdateMuse: (next: SingleMuseConfig) => void;
   museModelUrl: string | null;
   onImportMuseModel: (file: File | null) => void;
+  uploadedModels?: UploadedAvatarModelMeta[];
+  onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
+  onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
   lastReaction: MuseReactionResult | null;
   onReactionResult: (res: MuseReactionResult) => void;
   mookSnapshot: MookSyncSnapshot | null;
@@ -160,6 +165,9 @@ export function TopLeftMiniVisuals({
   onUpdateMuse,
   museModelUrl,
   onImportMuseModel,
+  uploadedModels = [],
+  onSelectUploadedModel,
+  onDeleteUploadedModel,
   lastReaction,
   onReactionResult,
   mookSnapshot,
@@ -670,9 +678,9 @@ export function TopLeftMiniVisuals({
 
   return (
     <>
-      {/* Compact Top-Left Mini Visuals Window */}
+      {/* Compact Top-Left Mini Visuals Window (shown from sm/tablet upward to keep phone header uncluttered) */}
       <div
-        className="flex items-center gap-1 rounded-lg bg-[#0B0C0E]/90 border border-white/12 px-1 py-0.5 shrink-0 shadow-inner"
+        className="hidden sm:flex items-center gap-1 rounded-lg bg-[#0B0C0E]/90 border border-white/12 px-1 py-0.5 shrink-0 shadow-inner"
         title={
           enabled
             ? 'Mini Visuals — tap to open Room Visualizer'
@@ -1083,8 +1091,12 @@ export function TopLeftMiniVisuals({
                 const museBiasLabels = muse.biases
                   .map((id) => combinedBiasLookup.find((b) => b.id === id)?.shortTag ?? id)
                   .slice(0, 4);
-                const museBackendLabel =
+                const baseBackendLabel =
                   MUSE_BACKENDS.find((b) => b.id === muse.backend)?.shortLabel ?? muse.backend;
+                const museBackendLabel =
+                  muse.backend === 'ollama' && muse.ollamaModel
+                    ? `${baseBackendLabel} · ${muse.ollamaModel}`
+                    : baseBackendLabel;
 
                 return (
                   <div className="absolute inset-x-0 bottom-3 z-20 pointer-events-none px-4">
@@ -1173,8 +1185,28 @@ export function TopLeftMiniVisuals({
                                 className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[11px] font-semibold text-[#E0F2FE] hover:bg-[#22D3EE]/25 transition-colors whitespace-nowrap"
                               >
                                 <Upload className="w-3 h-3 text-[#22D3EE]" />
-                                <span>Upload Format</span>
+                                <span>Upload</span>
                               </button>
+                              {userFmt.isCustom && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const id = userAvatar.appearance.customModelId;
+                                    if (id && onDeleteUploadedModel) {
+                                      void onDeleteUploadedModel(id);
+                                    } else {
+                                      onImportUserModel(null);
+                                    }
+                                    setInspectedAvatar(null);
+                                    onNotify(`Deleted "${userFmt.sourceLabel}"`);
+                                  }}
+                                  className="p-1.5 rounded-lg bg-red-500/15 border border-red-500/35 text-red-300 hover:bg-red-500/25 transition-colors shrink-0"
+                                  title={`Delete uploaded "${userFmt.sourceLabel}"`}
+                                  aria-label="Delete uploaded avatar"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
                         )}
@@ -1283,8 +1315,28 @@ export function TopLeftMiniVisuals({
                                   className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[11px] font-semibold text-[#E0F2FE] hover:bg-[#22D3EE]/25 transition-colors whitespace-nowrap"
                                 >
                                   <Upload className="w-3 h-3 text-[#22D3EE]" />
-                                  <span>Upload Format</span>
+                                  <span>Upload</span>
                                 </button>
+                                {museFmt.isCustom && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const id = muse.appearance.customModelId;
+                                      if (id && onDeleteUploadedModel) {
+                                        void onDeleteUploadedModel(id);
+                                      } else {
+                                        onImportMuseModel(null);
+                                      }
+                                      setInspectedAvatar(null);
+                                      onNotify(`Deleted "${museFmt.sourceLabel}"`);
+                                    }}
+                                    className="p-1.5 rounded-lg bg-red-500/15 border border-red-500/35 text-red-300 hover:bg-red-500/25 transition-colors shrink-0"
+                                    title={`Delete uploaded "${museFmt.sourceLabel}"`}
+                                    aria-label="Delete uploaded Listener avatar"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           )}
@@ -1389,6 +1441,9 @@ export function TopLeftMiniVisuals({
                 muse={muse}
                 onUpdateMuse={onUpdateMuse}
                 onImportMuseModel={onImportMuseModel}
+                uploadedModels={uploadedModels}
+                onSelectUploadedModel={onSelectUploadedModel}
+                onDeleteUploadedModel={onDeleteUploadedModel}
                 mookSnapshot={mookSnapshot}
                 onMookSnapshotChange={onMookSnapshotChange}
                 onOpenFullBackendGuide={onOpenFullBackendGuide}
@@ -1457,6 +1512,39 @@ export function TopLeftMiniVisuals({
                 <Upload className="w-3.5 h-3.5" />
                 <span>Upload Character</span>
               </button>
+
+              {(userModelUrl || museModelUrl) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const userId = userAvatar.appearance.customModelId;
+                    const museId = muse.appearance.customModelId;
+                    if (userModelUrl) {
+                      if (userId && onDeleteUploadedModel) {
+                        void onDeleteUploadedModel(userId);
+                      } else {
+                        onImportUserModel(null);
+                      }
+                      onNotify(`Deleted "${userAvatar.appearance.customModelName || 'uploaded character'}"`);
+                    } else if (museModelUrl) {
+                      if (museId && onDeleteUploadedModel) {
+                        void onDeleteUploadedModel(museId);
+                      } else {
+                        onImportMuseModel(null);
+                      }
+                      onNotify(`Deleted "${muse.appearance.customModelName || 'uploaded character'}"`);
+                    }
+                    if (!museModelUrl || !userModelUrl) {
+                      setAvatarStageVisible(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-red-500/12 border border-red-500/35 text-red-300 hover:bg-red-500/25 transition-colors whitespace-nowrap"
+                  title="Delete the active uploaded avatar or 3D object"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Upload</span>
+                </button>
+              )}
 
               {avatarStageVisible && (
                 <button
