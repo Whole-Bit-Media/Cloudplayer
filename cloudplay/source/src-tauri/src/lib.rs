@@ -1,4 +1,4 @@
-mod auth;
+﻿mod auth;
 mod history;
 mod loopback;
 mod taskbar;
@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
+use reqwest::Client;
+use serde::Serialize;
 use tokio::sync::RwLock;
 
 use auth::TokenVault;
