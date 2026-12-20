@@ -51,7 +51,7 @@ jobs:
 
   build-ios:
     name: iOS App (Unsigned Archive)
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -71,12 +71,38 @@ jobs:
         run: |
           npm run build
           npx tauri ios init --ci
-          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release
-          PROJ=$(find src-tauri/gen/apple -maxdepth 2 -name "*.xcodeproj" | head -n 1)
-          echo "Using Xcode project: $PROJ"
-          SCHEME=$(xcodebuild -project "$PROJ" -list -json | python3 -c "import sys,json; s=json.load(sys.stdin)['project']['schemes']; print(next((x for x in s if 'iOS' in x or 'ios' in x.lower()), s[0]))")
-          echo "Using scheme: $SCHEME"
-          xcodebuild -project "$PROJ" -scheme "$SCHEME" -configuration Release -destination 'generic/platform=iOS' -archivePath build/CloudPlay.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          python3 - <<'PY'
+          import pathlib, re
+          pbx = next(pathlib.Path("src-tauri/gen/apple").glob("*.xcodeproj/project.pbxproj"))
+          txt = pbx.read_text(encoding="utf-8")
+          txt = re.sub(
+              r'(buildSettings\s*=\s*\{)',
+              r'\1\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGN_IDENTITY = "";',
+              txt,
+          )
+          pbx.write_text(txt, encoding="utf-8")
+          print("Patched unsigned settings in", pbx)
+          PY
+          set +e
+          npx tauri ios build --ci --target aarch64
+          BUILD_RC=$?
+          set -e
+          mkdir -p build
+          ARCHIVE=$(find src-tauri/gen/apple -name "*.xcarchive" -type d | head -n 1)
+          if [ -n "$ARCHIVE" ]; then
+            echo "Found archive: $ARCHIVE"
+            cp -R "$ARCHIVE" build/CloudPlay.xcarchive
+          else
+            APP=$(find src-tauri/gen/apple -name "*.app" -type d | head -n 1)
+            if [ -n "$APP" ]; then
+              echo "Found app bundle: $APP"
+              mkdir -p build/CloudPlay.xcarchive/Products/Applications
+              cp -R "$APP" build/CloudPlay.xcarchive/Products/Applications/
+            else
+              echo "No .xcarchive or .app produced (tauri ios build rc=$BUILD_RC)"
+              exit 1
+            fi
+          fi
       - name: Upload iOS Archive
         uses: actions/upload-artifact@v6
         with:
