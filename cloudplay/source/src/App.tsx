@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Bell,
@@ -293,7 +293,7 @@ import {
 import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
 import { VisualizerQuality } from './visualizers/types';
 
-type AppTab = 'library' | 'visualizer' | 'sources' | 'jams' | 'images' | 'dossier' | 'repo';
+type AppTab = 'library' | 'queue' | 'visualizer' | 'sources' | 'jams' | 'images' | 'dossier' | 'repo';
 
 const IS_TAURI_DESKTOP =
   typeof window !== 'undefined' &&
@@ -5574,14 +5574,17 @@ export default function App() {
               className={`${
                 mobileDrawerOpen
                   ? 'fixed inset-y-0 left-0 z-50 w-[min(320px,86vw)] flex shadow-2xl pt-safe pb-safe border-r border-white/[0.08]'
-                  : 'hidden'
-              } lg:static lg:z-auto lg:flex shrink-0 fazer-rail flex-col overflow-hidden ${
+                  : activeTab === 'queue'
+                    ? 'flex-1 w-full flex px-4 py-3 gap-3'
+                    : 'hidden'
+              } lg:static lg:z-auto lg:flex ${activeTab === 'queue' && !mobileDrawerOpen ? 'min-w-0 flex-1' : 'shrink-0'} fazer-rail flex-col overflow-hidden ${
                 libraryViewLayout === 'split'
                   ? 'lg:w-52 xl:w-[236px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
                   : 'lg:w-60 xl:w-64 2xl:w-[292px] border-r border-white/[0.07] px-3.5 py-3.5 gap-3.5'
               }`}
             >
               {/* Mobile Drawer Close Header */}
+              {mobileDrawerOpen && (
               <div className="flex lg:hidden items-center justify-between pb-2 border-b border-white/[0.07] shrink-0">
                 <span className="text-sm font-display font-semibold text-[#F3F4F6]">
                   Queue &amp; Sources
@@ -5595,9 +5598,10 @@ export default function App() {
                   <X className="w-4 h-4" />
                 </button>
               </div>
+              )}
 
               {/* Connected Sources (Shown on Mobile/Tablet Drawer & Laptop < xl — xl+ Desktop hosts Connected Sources at top of Right Studio Rail) */}
-              <section className="space-y-2.5 shrink-0 xl:hidden">
+              <section className={`space-y-2.5 shrink-0 xl:hidden ${activeTab === 'queue' && !mobileDrawerOpen ? 'hidden lg:block' : ''}`}>
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
                     Connected Sources
@@ -6398,7 +6402,7 @@ export default function App() {
 
         {/* Primary View Stage */}
         <main
-          className={`flex-1 min-w-0 flex flex-col overflow-hidden ${
+          className={`${activeTab === 'queue' ? 'hidden lg:flex' : 'flex'} flex-1 min-w-0 flex-col overflow-hidden ${
             activeTab === 'library' || activeTab === 'images'
               ? ''
               : libraryViewLayout === 'split'
@@ -8565,9 +8569,9 @@ export default function App() {
             {(
               [
                 ['library', 'Library', Library],
+                ['queue', 'Queue', ListMusic],
                 ['visualizer', 'Visuals', Sparkles],
                 ['jams', 'Jams', Radio],
-                ['sources', 'Sources', Headphones],
               ] as const
             ).map(([id, label, Icon]) => {
               const active = activeTab === id;
@@ -8587,6 +8591,11 @@ export default function App() {
                     <Icon className="w-5 h-5" />
                     {id === 'jams' && activeJam && (
                       <span className="w-2 h-2 rounded-full bg-emerald-400 absolute -top-0.5 -right-1" />
+                    )}
+                    {id === 'queue' && (queueSnap.manualQueue.length + queueSnap.upNext.length) > 0 && (
+                      <span className="px-1 min-w-[16px] h-4 rounded-full bg-[#E08E45] text-[#0B0C0E] text-[9px] font-bold leading-4 text-center absolute -top-1.5 -right-2.5">
+                        {(queueSnap.manualQueue.length + queueSnap.upNext.length)}
+                      </span>
                     )}
                   </span>
                   <span className="text-[10px] font-medium tracking-tight">{label}</span>
@@ -8668,13 +8677,17 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setActiveTab('sources');
                   setMobileMoreOpen(false);
-                  setMobileDrawerOpen(true);
                 }}
-                className="min-h-[48px] px-3.5 rounded-xl bg-[#171B24] border border-white/[0.08] text-[#E5E7EB] flex items-center gap-2.5 font-medium"
+                className={`min-h-[48px] px-3.5 rounded-xl border flex items-center gap-2.5 font-medium ${
+                  activeTab === 'sources'
+                    ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#E08E45]'
+                    : 'bg-[#171B24] border-white/[0.08] text-[#E5E7EB]'
+                }`}
               >
-                <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
-                <span>Queue &amp; Play Mode</span>
+                <Headphones className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Sources</span>
               </button>
               <button
                 type="button"

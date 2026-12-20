@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "cloudplay",
   "private": true,
   "license": "UNLICENSED",
@@ -6,7 +6,7 @@
   "version": "0.7.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --configLoader native",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",

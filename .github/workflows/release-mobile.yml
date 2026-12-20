@@ -1,0 +1,84 @@
+name: Release CloudPlay Mobile (Android & iOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  build-android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK & build-tools
+        run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install frontend dependencies
+        working-directory: cloudplay/source
+        run: npm install --no-audit --no-fund
+      - name: Initialize & build Android APK
+        working-directory: cloudplay/source
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          RUST_BACKTRACE: 1
+        run: |
+          npx tauri android init --ci
+          npx tauri android build --apk --target aarch64
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: CloudPlay-Android-APK
+          path: cloudplay/source/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
+  build-ios:
+    name: iOS App (Unsigned Archive)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Install frontend dependencies
+        working-directory: cloudplay/source
+        run: npm install --no-audit --no-fund
+      - name: Initialize & build iOS (unsigned xcarchive)
+        working-directory: cloudplay/source
+        env:
+          RUST_BACKTRACE: 1
+        run: |
+          npx tauri ios init --ci
+          npm run build
+          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release
+          xcodebuild -workspace src-tauri/gen/apple/cloudplay-desktop.xcworkspace -scheme cloudplay-desktop_iOS -configuration Release -destination 'generic/platform=iOS' -archivePath build/CloudPlay.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" || true
+      - name: Upload iOS Archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: CloudPlay-iOS
+          path: |
+            cloudplay/source/build/CloudPlay.xcarchive/**
+            cloudplay/source/src-tauri/target/aarch64-apple-ios/release/*.a
+          if-no-files-found: warn

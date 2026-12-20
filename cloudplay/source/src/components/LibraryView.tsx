@@ -2791,9 +2791,14 @@ export function LibraryView({
         <div className="px-3 sm:px-5 py-2 border-b border-white/[0.06] bg-[#0B0C0E] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
           {!forcedSubtab ? (
             <div
+              onWheel={(e) => {
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                  e.currentTarget.scrollLeft += e.deltaY;
+                }
+              }}
               className={`${
                 isSplitLayout ? 'flex lg:hidden' : 'flex'
-              } items-center gap-1 overflow-x-auto no-scrollbar max-w-full`}
+              } items-center gap-1 overflow-x-auto touch-pan-x w-full max-w-full pb-1`}
             >
               {subtabs.map((tab) => {
                 const active = subtab === tab.id && !selectedArtist;

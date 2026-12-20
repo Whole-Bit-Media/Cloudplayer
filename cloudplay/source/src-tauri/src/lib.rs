@@ -125,7 +125,7 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
                 }
             }
 
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(not(target_os = "windows"), not(target_os = "android"), not(target_os = "ios")))]
             {
                 let _ = was_hotkey_down;
                 if let (Ok(cursor), Ok(origin)) =
