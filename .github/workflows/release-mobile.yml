@@ -35,9 +35,10 @@ jobs:
       - name: Initialize & build Android APK
         working-directory: cloudplay/source
         env:
-          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
           RUST_BACKTRACE: 1
         run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
           echo "ANDROID_HOME=$ANDROID_HOME NDK_HOME=$NDK_HOME"
           npx tauri android init --ci
           npx tauri android build --apk --target aarch64
