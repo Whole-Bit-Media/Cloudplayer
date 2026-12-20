@@ -26,9 +26,6 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - name: Install Android NDK & build-tools
-        run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
@@ -38,9 +35,10 @@ jobs:
       - name: Initialize & build Android APK
         working-directory: cloudplay/source
         env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
           RUST_BACKTRACE: 1
         run: |
+          echo "ANDROID_HOME=$ANDROID_HOME NDK_HOME=$NDK_HOME"
           npx tauri android init --ci
           npx tauri android build --apk --target aarch64
       - name: Upload Android APK

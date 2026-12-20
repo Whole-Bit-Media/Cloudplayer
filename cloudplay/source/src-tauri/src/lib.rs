@@ -45,6 +45,10 @@ fn glass_interactive_rects_slot() -> &'static Mutex<Vec<GlassInteractiveRect>> {
     GLASS_INTERACTIVE_RECTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+#[cfg(not(desktop))]
+fn stop_pass_through_watcher(_window: &tauri::WebviewWindow) {}
+
+#[cfg(desktop)]
 fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(false, Ordering::SeqCst);
     GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst);
@@ -52,6 +56,10 @@ fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     let _ = window.set_ignore_cursor_events(false);
 }
 
+#[cfg(not(desktop))]
+fn start_pass_through_watcher(_window: tauri::WebviewWindow) {}
+
+#[cfg(desktop)]
 fn start_pass_through_watcher(window: tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
     let gen = GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -190,6 +198,19 @@ fn record_listening_history(app: AppHandle, record: HistoryRecord) -> Result<Str
     append_history_record(&app, &record)
 }
 
+#[cfg(not(desktop))]
+#[tauri::command]
+fn set_chameleon_window(
+    _window: tauri::WebviewWindow,
+    _enabled: bool,
+    _layer: String,
+    _click_through: bool,
+    _pull_fullscreen: Option<bool>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
 #[tauri::command]
 fn set_chameleon_window(
     window: tauri::WebviewWindow,
@@ -343,6 +364,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn close_app_window(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(desktop)]
     let _ = window.close();
     app.exit(0);
     Ok(())
@@ -526,6 +548,13 @@ async fn ollama_chat(
     Ok(content)
 }
 
+#[cfg(not(desktop))]
+#[tauri::command]
+fn snap_window_edge(_window: tauri::WebviewWindow, _edge: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
 #[tauri::command]
 fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
     let monitor = window
