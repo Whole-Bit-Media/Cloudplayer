@@ -8,6 +8,7 @@ import {
   Maximize2,
   MessageCircle,
   Minimize2,
+  Music2,
   Pause,
   Play,
   Send,
@@ -39,7 +40,20 @@ import {
 } from '../muse/museEngine';
 import type { MookSyncSnapshot } from '../muse/mookDriveSync';
 import type { AvatarModelSlot, UploadedAvatarModelMeta } from '../storage/avatarModelVault';
-import { PartiAvatarCanvas } from './PartiAvatarCanvas';
+import {
+  BUILTIN_DANCE_CAPTURES,
+  type DanceCaptureRecord,
+} from '../muse/danceCaptureDatabase';
+import {
+  deleteDanceCapture,
+  subscribeDanceCaptureVault,
+} from '../storage/danceCaptureVault';
+import type { FabricMaterialId } from '../muse/clothMeshSolver';
+import {
+  PartiAvatarCanvas,
+  type PartiMotionLiveStatus,
+  type PartiMotionMode,
+} from './PartiAvatarCanvas';
 import {
   SameRoomCalibrationDrawer,
   type RoomDrawerSection,
@@ -200,6 +214,15 @@ export function TopLeftMiniVisuals({
   const [inspectedAvatar, setInspectedAvatar] = useState<'user' | 'muse' | null>(null);
   const [reacting, setReacting] = useState(false);
   const [reactError, setReactError] = useState<string | null>(null);
+  const [danceCaptures, setDanceCaptures] = useState<DanceCaptureRecord[]>(BUILTIN_DANCE_CAPTURES);
+  const [motionMode, setMotionMode] = useState<PartiMotionMode>('auto');
+  const [pinnedCaptureId, setPinnedCaptureId] = useState<string | null>(null);
+  const [routineSeed, setRoutineSeed] = useState(0);
+  const [motionStatus, setMotionStatus] = useState<PartiMotionLiveStatus | null>(null);
+  const [clothPhysicsEnabled, setClothPhysicsEnabled] = useState(true);
+  const [clothFabricOverrides, setClothFabricOverrides] = useState<Record<string, FabricMaterialId>>({});
+  const [networkUserModelUrl, setNetworkUserModelUrl] = useState<string | null>(null);
+  const [networkMuseModelUrl, setNetworkMuseModelUrl] = useState<string | null>(null);
   const stemMetersRef = useRef({ bass: 0, pulse: 0, air: 0 });
   const bassMeterElRef = useRef<HTMLDivElement | null>(null);
   const pulseMeterElRef = useRef<HTMLDivElement | null>(null);
@@ -211,6 +234,21 @@ export function TopLeftMiniVisuals({
   const lastTrackIdRef = useRef<string | null>(null);
   const lastAutoReactTrackRef = useRef<string | null>(null);
   const lastShownReactionTsRef = useRef<number>(lastReaction?.timestamp ?? 0);
+
+  // Subscribe to persistent IndexedDB Dance Capture Database (built-in + extracted FBX/GLB captures)
+  useEffect(() => {
+    return subscribeDanceCaptureVault((all) => {
+      setDanceCaptures(all);
+    });
+  }, []);
+
+  // Clear network URL overrides if the user uploads a local file for that slot
+  useEffect(() => {
+    if (userModelUrl) setNetworkUserModelUrl(null);
+  }, [userModelUrl]);
+  useEffect(() => {
+    if (museModelUrl) setNetworkMuseModelUrl(null);
+  }, [museModelUrl]);
 
   // Honor external open / customize / parti room commands (defaulting to Visualizer in room)
   useEffect(() => {
@@ -224,7 +262,7 @@ export function TopLeftMiniVisuals({
     }
     if (roomCommand.open) {
       setBassCircleVisible(true);
-      setAvatarStageVisible(Boolean(userModelUrl || museModelUrl));
+      setAvatarStageVisible(Boolean(userModelUrl || museModelUrl || networkUserModelUrl || networkMuseModelUrl));
       setPartiVisible(typeof roomCommand.parti === 'boolean' ? roomCommand.parti : true);
     } else if (typeof roomCommand.parti === 'boolean') {
       setPartiVisible(roomCommand.parti);
@@ -233,7 +271,13 @@ export function TopLeftMiniVisuals({
       setCustomizeOpen(roomCommand.customize);
     }
     if (roomCommand.section) {
-      setDrawerSection(roomCommand.section === 'muse' ? 'muse' : 'avatar');
+      setDrawerSection(
+        roomCommand.section === 'muse'
+          ? 'muse'
+          : roomCommand.section === 'dances'
+            ? 'dances'
+            : 'avatar'
+      );
     }
   }, [roomCommand?.seq]);
 
@@ -903,22 +947,36 @@ export function TopLeftMiniVisuals({
                           : 'parti-full'
                     }
                     transparentStage={bassCircleVisible}
+                    currentTrack={currentTrack}
+                    detectedBpm={detectedBpm}
+                    motionMode={motionMode}
+                    pinnedCaptureId={pinnedCaptureId}
+                    routineSeed={routineSeed}
+                    danceCaptures={danceCaptures}
+                    clothPhysicsEnabled={clothPhysicsEnabled}
+                    clothFabricOverrides={clothFabricOverrides}
+                    onMotionCaptured={(cap, report) => {
+                      onNotify(
+                        `Detected ${report.classification === 'dance' ? 'dance' : 'idle'} pattern "${cap.name}" (${report.skeletonLabel}, ~${cap.nativeBpm} BPM) — saved to Dance Database`
+                      );
+                    }}
+                    onMotionStatus={setMotionStatus}
                     primaryActor={{
                       id: 'user-circle-room',
                       label: userAvatar.displayName,
                       appearance: userAvatar.appearance,
                       rig: userAvatar.rig,
-                      customModelUrl: userModelUrl,
+                      customModelUrl: networkUserModelUrl ?? userModelUrl,
                       mood: 'absorbed',
                     }}
                     museActor={
-                      partiVisible && muse.enabled && Boolean(museModelUrl)
+                      partiVisible && muse.enabled && Boolean(networkMuseModelUrl || museModelUrl)
                         ? {
                             id: muse.id,
                             label: muse.name,
                             appearance: muse.appearance,
                             rig: muse.rig,
-                            customModelUrl: museModelUrl,
+                            customModelUrl: networkMuseModelUrl ?? museModelUrl,
                             mood: muse.safewordTripped ? 'paused' : lastReaction?.mood ?? 'absorbed',
                           }
                         : null
@@ -1444,6 +1502,24 @@ export function TopLeftMiniVisuals({
                 uploadedModels={uploadedModels}
                 onSelectUploadedModel={onSelectUploadedModel}
                 onDeleteUploadedModel={onDeleteUploadedModel}
+                danceCaptures={danceCaptures}
+                motionMode={motionMode}
+                onChangeMotionMode={setMotionMode}
+                pinnedCaptureId={pinnedCaptureId}
+                onPinCapture={setPinnedCaptureId}
+                onRemixSongRoutine={() => setRoutineSeed((s) => s + 1)}
+                motionStatus={motionStatus}
+                onDeleteDanceCapture={deleteDanceCapture}
+                onLoadNetworkAvatarUrl={(slot, url) => {
+                  if (slot === 'muse') setNetworkMuseModelUrl(url);
+                  else setNetworkUserModelUrl(url);
+                }}
+                clothPhysicsEnabled={clothPhysicsEnabled}
+                onToggleClothPhysics={setClothPhysicsEnabled}
+                clothFabricOverrides={clothFabricOverrides}
+                onOverrideClothFabric={(meshUuid, fabric) =>
+                  setClothFabricOverrides((prev) => ({ ...prev, [meshUuid]: fabric }))
+                }
                 mookSnapshot={mookSnapshot}
                 onMookSnapshotChange={onMookSnapshotChange}
                 onOpenFullBackendGuide={onOpenFullBackendGuide}
@@ -1564,21 +1640,49 @@ export function TopLeftMiniVisuals({
               )}
             </div>
 
-            {/* Customize Button */}
-            <button
-              type="button"
-              onClick={() => setCustomizeOpen((v) => !v)}
-              aria-pressed={customizeOpen}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                customizeOpen
-                  ? 'bg-[#A78BFA] border-[#A78BFA] text-[#0B0C0E]'
-                  : 'bg-[#151924] border-[#A78BFA]/40 text-[#D1D5DB] hover:text-white hover:border-[#A78BFA]'
-              }`}
-              title="Open character upload formats & customization preview"
-            >
-              <Sliders className="w-3.5 h-3.5" />
-              <span>Customize</span>
-            </button>
+            {/* Dance Database & Customize Triggers */}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerSection('dances');
+                  setCustomizeOpen((cur) => (drawerSection === 'dances' ? !cur : true));
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  customizeOpen && drawerSection === 'dances'
+                    ? 'bg-[#22D3EE] border-[#22D3EE] text-[#081018]'
+                    : 'bg-[#151924] border-[#22D3EE]/35 text-[#D1D5DB] hover:text-white hover:border-[#22D3EE]'
+                }`}
+                title="Open Dance Capture Database, Mixamo/Unreal Retargeting & Cloth Solver"
+              >
+                <Music2 className="w-3.5 h-3.5" />
+                <span>
+                  {motionStatus && avatarStageVisible
+                    ? motionStatus.modeResolved === 'dance'
+                      ? `Dance · ${motionStatus.songBpm} BPM`
+                      : 'Casual Idle'
+                    : `Dances (${danceCaptures.length})`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerSection('avatar');
+                  setCustomizeOpen((cur) => (drawerSection === 'avatar' ? !cur : true));
+                }}
+                aria-pressed={customizeOpen && drawerSection !== 'dances'}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  customizeOpen && drawerSection !== 'dances'
+                    ? 'bg-[#A78BFA] border-[#A78BFA] text-[#0B0C0E]'
+                    : 'bg-[#151924] border-[#A78BFA]/40 text-[#D1D5DB] hover:text-white hover:border-[#A78BFA]'
+                }`}
+                title="Open character upload formats & customization preview"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Customize</span>
+              </button>
+            </div>
           </div>
 
           {/* Draggable Drop-Blind Bottom Pull Handle (only in half-screen blind mode) */}

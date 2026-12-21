@@ -260,20 +260,22 @@ export function EqualizerView({
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#9CA3AF]">Transition Window</span>
                 <span className="font-mono tabular-nums text-[#F3F4F6]">
-                  {snapshot.crossfadeSeconds}s
+                  {snapshot.crossfadeSeconds <= 0 ? 'Instant (0s)' : `${snapshot.crossfadeSeconds}s`}
                 </span>
               </div>
               <input
                 type="range"
-                min={1}
+                min={0}
                 max={15}
+                step={0.25}
                 value={snapshot.crossfadeSeconds}
                 onChange={(e) => onCrossfadeSecondsChange(Number(e.target.value))}
                 className="studio-slider w-full"
                 aria-label="Crossfade Duration"
               />
               <div className="flex justify-between text-[11px] font-mono text-[#6B7280] tabular-nums">
-                <span>1s</span>
+                <span>0s</span>
+                <span>0.5s</span>
                 <span>6s</span>
                 <span>15s</span>
               </div>

@@ -341,6 +341,7 @@ export interface PersistedSettings {
   videoEndAction?: 'stop' | 'next' | 'random';
   uiSizeMode?: 'compact' | 'standard' | 'large';
   eqCalibrationVersion?: number;
+  queueFadeVersion?: number;
 }
 
 export function loadSettings(): Partial<PersistedSettings> {

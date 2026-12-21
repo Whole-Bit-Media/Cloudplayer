@@ -51,7 +51,7 @@ export class WebAudioEngine implements IAudioEngine {
   private volume = 0.68;
   private muted = false;
   private crossfadeEnabled = true;
-  private crossfadeSeconds = 6;
+  private crossfadeSeconds = 0.5;
   private suppressCrossfade = false;
   private eqGains: number[] = [...DEFAULT_EQ_GAINS];
   private playbackSpeed = 1.0;
@@ -247,9 +247,10 @@ export class WebAudioEngine implements IAudioEngine {
         !this.skipCrossfadeForCurrent &&
         !withinSeekGrace &&
         this.crossfadeEnabled &&
+        this.crossfadeSeconds >= 0.1 &&
         !this.crossfadeTriggeredForCurrent &&
         currentTime > 0.5 &&
-        duration > this.crossfadeSeconds * 2 &&
+        duration > this.crossfadeSeconds * 2 + 0.5 &&
         duration - currentTime <= this.crossfadeSeconds &&
         !deck.el.paused
       ) {
@@ -512,6 +513,7 @@ export class WebAudioEngine implements IAudioEngine {
     const shouldFade =
       !promotedVideoToBg &&
       Boolean(options.crossfade ?? this.crossfadeEnabled) &&
+      this.crossfadeSeconds >= 0.05 &&
       !prevDeck.el.paused &&
       Boolean(prevDeck.url);
 
@@ -627,7 +629,7 @@ export class WebAudioEngine implements IAudioEngine {
     const now = ctx.currentTime;
 
     if (shouldFade && prevDeck.gain && nextDeck.gain) {
-      const fadeDur = Math.max(0.5, this.crossfadeSeconds);
+      const fadeDur = Math.max(0.05, this.crossfadeSeconds);
       const steps = 32;
       const fadeInCurve = new Float32Array(steps);
       const fadeOutCurve = new Float32Array(steps);
@@ -933,11 +935,26 @@ export class WebAudioEngine implements IAudioEngine {
 
   setCrossfadeEnabled(enabled: boolean): void {
     this.crossfadeEnabled = enabled;
+    if (!enabled && this.isCrossfading) {
+      this.clearFadeTimer();
+      const activeDeck = this.decks[this.activeIdx];
+      const otherDeck = this.decks[this.activeIdx === 0 ? 1 : 0];
+      if (this.ctx && activeDeck.gain) {
+        const now = this.ctx.currentTime;
+        activeDeck.gain.gain.cancelScheduledValues(now);
+        activeDeck.gain.gain.setValueAtTime(1, now);
+      }
+      if (otherDeck.url) {
+        this.cleanupDeck(otherDeck);
+      }
+      this.isCrossfading = false;
+    }
     this.emitState();
   }
 
   setCrossfadeSeconds(seconds: number): void {
-    this.crossfadeSeconds = Math.max(1, Math.min(15, Math.round(seconds)));
+    const clamped = Number.isFinite(seconds) ? Math.max(0, Math.min(15, seconds)) : 0.5;
+    this.crossfadeSeconds = Math.round(clamped * 100) / 100;
     this.emitState();
   }
 
@@ -1136,7 +1153,7 @@ export class WebAudioEngine implements IAudioEngine {
     this.autoBeatMatch = false;
     this.targetBpm = 120;
     this.crossfadeEnabled = true;
-    this.crossfadeSeconds = 6;
+    this.crossfadeSeconds = 0.5;
     this.volume = 0.68;
     this.muted = false;
     this.applyPreampGain(0.03);

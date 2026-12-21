@@ -37,9 +37,7 @@ import { computeMatchKey } from '../sources/match';
 import { Track } from '../sources/types';
 import { HistoryEntry, PlaylistVisibility, SavedPlaylist } from '../storage/stores';
 import { isRunningInTauri, openExternalUrl } from '../utils/tauriWindow';
-import { ChemWorld3DView } from './ChemWorld3DView';
 import { JamKratesWorkspace, LocalSessionMessage } from './JamKratesWorkspace';
-import { MixProxyDatapanView } from './MixProxyDatapanView';
 import { SessionsTabView } from './SessionsTabView';
 import { SoloDaysView } from './SoloDaysView';
 
@@ -114,7 +112,7 @@ interface JamsAndSocialViewProps {
   onNotify: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
-type SocialSubtab = 'jams' | 'proxy' | 'chem3d' | 'drops' | 'solo' | 'sessions' | 'people';
+type SocialSubtab = 'jams' | 'drops' | 'history' | 'sessions' | 'people';
 
 const STATUS_META: Record<PresenceStatus, { label: string; dot: string }> = {
   here: { label: 'Here', dot: 'bg-emerald-400' },
@@ -248,12 +246,10 @@ export function JamsAndSocialView({
           {(
             [
               ['jams', 'Jams & Krates'],
-              ['proxy', 'Mix Proxy'],
-              ['chem3d', 'Chem World 3D'],
               ['drops', `FAZE Drops${fazeInbox.length > 0 ? ` (${fazeInbox.length})` : ''}`],
               ['people', 'Proxy Vine & Rooms'],
               ['sessions', 'Sessions'],
-              ['solo', 'Solo'],
+              ['history', 'History'],
             ] as Array<[SocialSubtab, string]>
           ).map(([id, label]) => (
             <button
@@ -653,44 +649,11 @@ export function JamsAndSocialView({
           windowStreamRecording={windowStreamRecording}
           onNotify={onNotify}
         />
-      ) : subtab === 'chem3d' ? (
-        <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-5 overflow-hidden">
-          <ChemWorld3DView
-            jams={jams}
-            publicProfiles={publicProfiles}
-            onSelectJam={(jamId) => {
-              onSelectJam(jamId);
-              setSubtab('jams');
-            }}
-            onOpenProxyRoom={onOpenProxyRoom}
-            onNotify={onNotify}
-          />
-        </div>
       ) : (
       <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-7 py-4 sm:py-6">
-        <div className={`${subtab === 'proxy' ? 'max-w-7xl' : 'max-w-6xl'} mx-auto space-y-6`}>
-          {/* ─── TAB: MIX PROXY — MUSICAL GRAVITATION DATAPAN & JEV LIGHTSPEED LISTENER ─── */}
-          {subtab === 'proxy' && (
-            <MixProxyDatapanView
-              audio={audio}
-              catalog={catalog}
-              currentTrack={currentTrack}
-              publicProfiles={publicProfiles}
-              jams={jams}
-              myUid={user?.uid}
-              onPlayTrack={onPlayTrack}
-              onPlayPlaylistTracks={onPlayPlaylistTracks}
-              onSelectJam={(jamId) => {
-                onSelectJam(jamId);
-                setSubtab('jams');
-              }}
-              onOpenProxyRoom={onOpenProxyRoom}
-              onNotify={onNotify}
-            />
-          )}
-
-          {/* ─── TAB 2: SOLO (DAYS YOU OPENED FAZE + WHAT WAS PLAYED) ─── */}
-          {subtab === 'solo' && (
+        <div className="max-w-6xl mx-auto space-y-6">
+          {/* ─── TAB 2: HISTORY (DAYS YOU OPENED FAZE + WHAT WAS PLAYED) ─── */}
+          {subtab === 'history' && (
             <SoloDaysView
               soloOpenDays={soloOpenDays}
               historyEntries={historyEntries}

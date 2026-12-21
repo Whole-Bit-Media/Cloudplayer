@@ -168,7 +168,7 @@ export class YouTubeDeckController {
   private crossfadeTriggered = false;
   private skipCrossfadeForCurrent = false;
   private seekGraceUntil = 0;
-  private crossfadeSeconds = 6;
+  private crossfadeSeconds = 0.5;
   private crossfadeEnabled = true;
   private suppressCrossfade = false;
   private singleLoop = false;
@@ -762,7 +762,7 @@ export class YouTubeDeckController {
 
   setCrossfadeConfig(enabled: boolean, seconds: number): void {
     this.crossfadeEnabled = enabled;
-    this.crossfadeSeconds = Math.max(1, Math.min(15, seconds));
+    this.crossfadeSeconds = Math.max(0, Math.min(15, seconds));
   }
 
   setSuppressCrossfade(suppress: boolean): void {
@@ -903,10 +903,11 @@ export class YouTubeDeckController {
           !this.skipCrossfadeForCurrent &&
           !withinSeekGrace &&
           this.crossfadeEnabled &&
+          this.crossfadeSeconds >= 0.1 &&
           !this.crossfadeTriggered &&
           this.playing &&
           cur > 0.5 &&
-          dur > this.crossfadeSeconds * 2 &&
+          dur > this.crossfadeSeconds * 2 + 0.5 &&
           dur - cur <= this.crossfadeSeconds
         ) {
           this.crossfadeTriggered = true;

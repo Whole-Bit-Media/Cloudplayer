@@ -6,7 +6,7 @@
   "version": "0.7.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --configLoader native",
+    "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",

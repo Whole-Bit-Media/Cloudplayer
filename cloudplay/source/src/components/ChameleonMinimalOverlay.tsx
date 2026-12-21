@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AudioWaveform,
   ChevronLeft,
   ChevronRight,
   Columns2,
@@ -80,6 +81,7 @@ interface ChameleonMinimalOverlayProps {
   onSetRepeatMode: (mode: RepeatMode) => void;
   onSetLoopCount: (count: number) => void;
   onPlayTrack: (track: Track, list?: Track[]) => void;
+  onPlayFromQueue?: (track: Track) => void;
   onGoToAlbum?: (track: Track) => void;
   onTrackContextMenu?: (e: React.MouseEvent, track: Track) => void;
   onRemoveTrackFromQueue?: (track: Track) => void;
@@ -207,6 +209,7 @@ export function ChameleonMinimalOverlay({
   onSetRepeatMode,
   onSetLoopCount,
   onPlayTrack,
+  onPlayFromQueue,
   onGoToAlbum,
   onTrackContextMenu,
   onRemoveTrackFromQueue,
@@ -1096,7 +1099,11 @@ export function ChameleonMinimalOverlay({
                       {queueSnap.upNext.slice(0, 50).map((t, idx) => (
                         <div
                           key={`up-${t.id}-${idx}`}
-                          onClick={() => onPlayTrack(t)}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            (onPlayFromQueue ?? onPlayTrack)(t);
+                          }}
                           onContextMenu={(e) => {
                             if (onTrackContextMenu) {
                               onTrackContextMenu(e, t);
@@ -1108,13 +1115,16 @@ export function ChameleonMinimalOverlay({
                             onGoToAlbum(t);
                           }}
                           title="Click to play · Right-click for menu & Remove from Queue"
-                          className="group w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-white/[0.07] transition-colors cursor-pointer"
+                          className="group w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left hover:bg-[#E08E45]/12 hover:border-white/10 active:bg-[#E08E45]/20 transition-colors cursor-pointer"
                         >
-                          <span className="w-4 font-mono text-[10px] tabular-nums text-[#6B7280] group-hover:text-[#E08E45] shrink-0">
-                            {idx + 1}
+                          <span className="w-5 h-5 flex items-center justify-center shrink-0">
+                            <span className="font-mono text-[10px] tabular-nums text-[#6B7280] group-hover:hidden">
+                              {idx + 1}
+                            </span>
+                            <Play className="w-3 h-3 text-[#E08E45] fill-current hidden group-hover:block" />
                           </span>
                           <div className="min-w-0 flex-1">
-                            <div className="text-xs font-medium text-[#F3F4F6] truncate">
+                            <div className="text-xs font-medium text-[#F3F4F6] group-hover:text-white truncate">
                               {t.title}
                             </div>
                             <div className="text-[10px] text-[#9CA3AF] truncate">{t.artist}</div>
@@ -1122,6 +1132,7 @@ export function ChameleonMinimalOverlay({
                           {onRemoveTrackFromQueue && (
                             <button
                               type="button"
+                              onMouseDown={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onRemoveTrackFromQueue(t);
@@ -1144,7 +1155,11 @@ export function ChameleonMinimalOverlay({
                           {queueSnap.past.slice(-3).map((t, i) => (
                             <div
                               key={`hist-${t.id}-${i}`}
-                              onClick={() => onPlayTrack(t)}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                (onPlayFromQueue ?? onPlayTrack)(t);
+                              }}
                               onContextMenu={(e) => {
                                 if (onTrackContextMenu) {
                                   onTrackContextMenu(e, t);
@@ -1156,15 +1171,17 @@ export function ChameleonMinimalOverlay({
                                 onGoToAlbum(t);
                               }}
                               title="Click to replay · Right-click for menu & Remove"
-                              className="group w-full flex items-center gap-2 px-2.5 py-1 rounded-md text-left hover:bg-white/[0.06] transition-colors opacity-70 hover:opacity-100 cursor-pointer"
+                              className="group w-full flex items-center gap-2 px-2.5 py-1 rounded-md text-left hover:bg-[#E08E45]/12 transition-colors opacity-75 hover:opacity-100 cursor-pointer"
                             >
+                              <Play className="w-2.5 h-2.5 text-[#E08E45] fill-current opacity-60 group-hover:opacity-100 shrink-0" />
                               <div className="min-w-0 flex-1">
-                                <div className="text-[11px] text-[#D1D5DB] truncate">{t.title}</div>
+                                <div className="text-[11px] text-[#D1D5DB] group-hover:text-white truncate">{t.title}</div>
                                 <div className="text-[10px] text-[#9CA3AF] truncate">{t.artist}</div>
                               </div>
                               {onRemoveTrackFromQueue && (
                                 <button
                                   type="button"
+                                  onMouseDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onRemoveTrackFromQueue(t);
@@ -1182,6 +1199,45 @@ export function ChameleonMinimalOverlay({
                       )}
                     </>
                   )}
+                </div>
+
+                {/* Queue Fade On/Off Toggle Bar directly below queue */}
+                <div className="px-3.5 py-1.5 border-t border-white/[0.08] bg-black/40 flex items-center justify-between gap-2 text-[11px] shrink-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AudioWaveform className={`w-3.5 h-3.5 shrink-0 ${audioSnap.crossfadeEnabled ? 'text-[#E08E45]' : 'text-[#6B7280]'}`} />
+                    <span className="font-medium text-[#D1D5DB] truncate">Fade</span>
+                    <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF]">
+                      {audioSnap.crossfadeEnabled
+                        ? audioSnap.crossfadeSeconds <= 0
+                          ? '0s'
+                          : `${audioSnap.crossfadeSeconds}s`
+                        : 'Instant'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={audioSnap.crossfadeEnabled}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => onCrossfadeToggle(!audioSnap.crossfadeEnabled)}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${
+                      audioSnap.crossfadeEnabled
+                        ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
+                        : 'bg-white/[0.05] border-white/10 text-[#9CA3AF] hover:text-white'
+                    }`}
+                    title={
+                      audioSnap.crossfadeEnabled
+                        ? `Fade ON (${audioSnap.crossfadeSeconds}s) — click to turn OFF for instant skipping`
+                        : 'Fade OFF (instant skip) — click to turn Fade ON'
+                    }
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        audioSnap.crossfadeEnabled ? 'bg-[#E08E45]' : 'bg-[#6B7280]'
+                      }`}
+                    />
+                    <span>{audioSnap.crossfadeEnabled ? 'ON' : 'OFF'}</span>
+                  </button>
                 </div>
               </div>
             )}

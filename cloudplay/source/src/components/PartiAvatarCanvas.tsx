@@ -15,6 +15,62 @@ import type {
   AvatarGraphicStyle,
   StemReactivityRig,
 } from '../muse/museEngine';
+import {
+  analyzeAndExtractMotionPattern,
+  applyCanonicalPoseToRigMap,
+  buildUniversalRigMap,
+  type MotionAnalysisReport,
+  type SkeletonFamily,
+  type UniversalRigMap,
+} from '../muse/skeletonRetargeter';
+import {
+  BUILTIN_DANCE_CAPTURES,
+  blendPoseBuffers,
+  classifyTrackForDance,
+  computeTempoSyncRate,
+  createCanonicalPoseBuffer,
+  createSongDanceRoutine,
+  sampleCaptureIntoBuffer,
+  type CanonicalPoseBuffer,
+  type DanceCaptureRecord,
+  type SongDanceRoutine,
+} from '../muse/danceCaptureDatabase';
+import {
+  buildDanceCaptureRecordFromReport,
+  saveDanceCapture,
+} from '../storage/danceCaptureVault';
+import {
+  overrideClothMeshFabric,
+  resetAvatarClothRig,
+  scanAndBuildClothRig,
+  stepAvatarClothRig,
+  type AvatarClothRig,
+  type DetectedClothMeshSummary,
+  type FabricMaterialId,
+} from '../muse/clothMeshSolver';
+import type { Track } from '../sources/types';
+
+export type PartiMotionMode = 'auto' | 'dance' | 'idle';
+
+export interface PartiMotionLiveStatus {
+  primarySkeletonFamily: SkeletonFamily;
+  primarySkeletonLabel: string;
+  primaryMappedBones: number;
+  museSkeletonFamily?: SkeletonFamily;
+  museSkeletonLabel?: string;
+  museMappedBones?: number;
+  modeResolved: 'dance' | 'idle';
+  genreLabel: string;
+  songBpm: number;
+  tempoSyncRate: number;
+  activePatternName: string;
+  nextPatternName: string | null;
+  blendAlpha: number;
+  routineNames: string[];
+  lastExtractedName: string | null;
+  clothMeshes: DetectedClothMeshSummary[];
+  clothTotalVerts: number;
+}
 
 export interface PartiActorSpec {
   id: string;
@@ -34,6 +90,16 @@ export interface PartiAvatarCanvasProps {
   transparentStage?: boolean;
   primaryActor: PartiActorSpec;
   museActor?: PartiActorSpec | null;
+  currentTrack?: Track | null;
+  detectedBpm?: number | null;
+  motionMode?: PartiMotionMode;
+  pinnedCaptureId?: string | null;
+  routineSeed?: number;
+  danceCaptures?: DanceCaptureRecord[];
+  clothPhysicsEnabled?: boolean;
+  clothFabricOverrides?: Record<string, FabricMaterialId>;
+  onMotionCaptured?: (capture: DanceCaptureRecord, report: MotionAnalysisReport) => void;
+  onMotionStatus?: (status: PartiMotionLiveStatus) => void;
   onEnergyFrame?: (energy: { bass: number; mid: number; treble: number }) => void;
   className?: string;
 }
@@ -73,6 +139,14 @@ interface RigHandles {
   /** Native @pixiv/three-vrm VRM 0.x / 1.0 instance with spring-bones & expressions */
   vrm?: VRM | null;
   vrmHipsBaseY?: number;
+  /** Universal retargeting map across Mixamo, Unreal (UE4/UE5), VRM, Rigify & Humanoid rigs */
+  rigMap?: UniversalRigMap | null;
+  motionReport?: MotionAnalysisReport | null;
+  /** Real-time NeDO-inspired fabric-labeled cloth mesh rig */
+  clothRig?: AvatarClothRig | null;
+  prevHipX?: number;
+  prevHipY?: number;
+  prevYaw?: number;
   isCustomModel?: boolean;
   hairSpring: SpringState;
   scarfSpring: SpringState;
@@ -1111,6 +1185,16 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
   transparentStage = false,
   primaryActor,
   museActor = null,
+  currentTrack = null,
+  detectedBpm = null,
+  motionMode = 'auto',
+  pinnedCaptureId = null,
+  routineSeed = 0,
+  danceCaptures,
+  clothPhysicsEnabled = true,
+  clothFabricOverrides,
+  onMotionCaptured,
+  onMotionStatus,
   onEnergyFrame,
   className = '',
 }) => {
@@ -1119,12 +1203,35 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
   const primaryRef = useRef(primaryActor);
   const museRef = useRef(museActor);
   const variantRef = useRef(fullStageVariant);
+  const trackRef = useRef(currentTrack);
+  const bpmRef = useRef(detectedBpm);
+  const motionModeRef = useRef<PartiMotionMode>(motionMode);
+  const pinnedCaptureIdRef = useRef<string | null>(pinnedCaptureId);
+  const routineSeedRef = useRef(routineSeed);
+  const danceCapturesRef = useRef<DanceCaptureRecord[]>(
+    danceCaptures && danceCaptures.length > 0 ? danceCaptures : BUILTIN_DANCE_CAPTURES
+  );
+  const clothEnabledRef = useRef(clothPhysicsEnabled);
+  const clothOverridesRef = useRef<Record<string, FabricMaterialId>>(clothFabricOverrides ?? {});
+  const onMotionCapturedRef = useRef(onMotionCaptured);
+  const onMotionStatusRef = useRef(onMotionStatus);
   const onEnergyRef = useRef(onEnergyFrame);
 
   playingRef.current = playing;
   primaryRef.current = primaryActor;
   museRef.current = museActor;
   variantRef.current = fullStageVariant;
+  trackRef.current = currentTrack;
+  bpmRef.current = detectedBpm;
+  motionModeRef.current = motionMode;
+  pinnedCaptureIdRef.current = pinnedCaptureId;
+  routineSeedRef.current = routineSeed;
+  danceCapturesRef.current =
+    danceCaptures && danceCaptures.length > 0 ? danceCaptures : BUILTIN_DANCE_CAPTURES;
+  clothEnabledRef.current = clothPhysicsEnabled;
+  clothOverridesRef.current = clothFabricOverrides ?? {};
+  onMotionCapturedRef.current = onMotionCaptured;
+  onMotionStatusRef.current = onMotionStatus;
   onEnergyRef.current = onEnergyFrame;
 
   const actorSignature = JSON.stringify({
@@ -1331,7 +1438,62 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
     const loadedCustomObjects: THREE.Object3D[] = [];
     const loadedVrms: VRM[] = [];
 
-    function mountNormalizedObject(target: RigHandles, model: THREE.Object3D) {
+    let lastExtractedCaptureName: string | null = null;
+    let forceRoutineRebuild = false;
+
+    function inferNameFromUrl(url: string, fallback?: string | null): string {
+      if (fallback && fallback.trim()) return fallback.trim();
+      try {
+        const pathname = new URL(url, window.location.href).pathname;
+        const seg = pathname.split('/').filter(Boolean).pop();
+        if (seg) return decodeURIComponent(seg);
+      } catch {
+        // ignore URL parse failure on blob URLs
+      }
+      return '';
+    }
+
+    function bindUniversalRigAndCloth(
+      target: RigHandles,
+      modelRoot: THREE.Object3D,
+      resolvedName: string,
+      options?: { vrm?: VRM | null; embeddedClips?: THREE.AnimationClip[] }
+    ) {
+      const rigMap = buildUniversalRigMap(modelRoot, {
+        vrm: options?.vrm ?? null,
+        embeddedClips: options?.embeddedClips ?? [],
+      });
+      target.rigMap = rigMap;
+
+      // Scan garment / textile sub-meshes (cotton, denim, silk, leather, wool, nylon, etc.)
+      target.clothRig = scanAndBuildClothRig(modelRoot);
+
+      // Detect embedded dance/idle motion patterns in dropped/network FBX, GLB, or DAE files
+      if (rigMap.embeddedClips.length > 0 && rigMap.mappedCount >= 3) {
+        const report = analyzeAndExtractMotionPattern(rigMap, resolvedName);
+        target.motionReport = report;
+        if (report.hasMotion && report.classification !== 'static' && report.extractedFrames?.length) {
+          const record = buildDanceCaptureRecordFromReport(report, resolvedName);
+          if (record) {
+            lastExtractedCaptureName = record.name;
+            // Immediately make the extracted capture available in the active ref pool
+            if (!danceCapturesRef.current.some((c) => c.id === record.id)) {
+              danceCapturesRef.current = [record, ...danceCapturesRef.current];
+              forceRoutineRebuild = true;
+            }
+            void saveDanceCapture(record);
+            onMotionCapturedRef.current?.(record, report);
+          }
+        }
+      }
+    }
+
+    function mountNormalizedObject(
+      target: RigHandles,
+      model: THREE.Object3D,
+      resolvedName = '',
+      embeddedClips: THREE.AnimationClip[] = []
+    ) {
       const box = new THREE.Box3().setFromObject(model);
       const size = box.getSize(new THREE.Vector3());
       const center = box.getCenter(new THREE.Vector3());
@@ -1372,12 +1534,19 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
       target.root.add(pivot);
       target.bodyPivot = pivot;
       target.vrm = null;
+      target.rigMap = null;
+      target.clothRig = null;
       target.isCustomModel = true;
       loadedCustomObjects.push(model);
+
+      // Update world matrices before sampling rest poses for skeleton retargeting & cloth weights
+      target.root.updateMatrixWorld(true);
+      bindUniversalRigAndCloth(target, model, resolvedName, { embeddedClips });
     }
 
     function attachCustomModel(target: RigHandles, url: string, fileName?: string | null) {
-      const lowerName = (fileName || '').toLowerCase();
+      const resolvedName = inferNameFromUrl(url, fileName);
+      const lowerName = resolvedName.toLowerCase();
       const isImageSheet = /\.(png|jpe?g|webp)$/i.test(lowerName);
       if (isImageSheet) {
         texLoader.load(
@@ -1416,6 +1585,8 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
             target.root.add(pivot);
             target.bodyPivot = pivot;
             target.vrm = null;
+            target.rigMap = null;
+            target.clothRig = null;
             target.isCustomModel = true;
             loadedCustomObjects.push(cardMesh);
           },
@@ -1433,7 +1604,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
               disposeObject3D(group);
               return;
             }
-            mountNormalizedObject(target, group);
+            mountNormalizedObject(target, group, resolvedName, group.animations || []);
           },
           undefined,
           () => {}
@@ -1459,7 +1630,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
                 });
               }
             });
-            mountNormalizedObject(target, group);
+            mountNormalizedObject(target, group, resolvedName, []);
           },
           undefined,
           () => {}
@@ -1476,7 +1647,12 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
               disposeObject3D(collada.scene);
               return;
             }
-            mountNormalizedObject(target, collada.scene);
+            mountNormalizedObject(
+              target,
+              collada.scene,
+              resolvedName,
+              collada.scene.animations || []
+            );
           },
           undefined,
           () => {}
@@ -1629,39 +1805,16 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
             target.vrmHipsBaseY = hips ? hips.position.y : 0;
             target.isCustomModel = true;
             loadedVrms.push(vrm);
+            target.root.updateMatrixWorld(true);
+            bindUniversalRigAndCloth(target, model, resolvedName, {
+              vrm,
+              embeddedClips: gltf.animations || [],
+            });
             return;
           }
 
-          // Standard non-VRM .glb / .gltf fallback
-          const model = gltf.scene;
-          const box = new THREE.Box3().setFromObject(model);
-          const size = box.getSize(new THREE.Vector3());
-          const center = box.getCenter(new THREE.Vector3());
-          const maxY = Math.max(0.01, size.y, size.x, size.z);
-          const normScale = 1.78 / maxY;
-
-          model.scale.setScalar(normScale);
-          model.position.set(-center.x * normScale, -box.min.y * normScale, -center.z * normScale);
-          model.traverse((node: THREE.Object3D) => {
-            const m = node as THREE.Mesh;
-            if (m.isMesh && !isSoftwareGl) {
-              m.castShadow = true;
-              m.receiveShadow = true;
-            }
-          });
-
-          while (target.root.children.length > 0) {
-            const c = target.root.children[0];
-            target.root.remove(c);
-            disposeObject3D(c);
-          }
-          const pivot = new THREE.Group();
-          pivot.add(model);
-          target.root.add(pivot);
-          target.bodyPivot = pivot;
-          target.vrm = null;
-          target.isCustomModel = true;
-          loadedCustomObjects.push(model);
+          // Standard non-VRM .glb / .gltf fallback (supports Mixamo, Unreal, ReadyPlayerMe, Rigify skeletons!)
+          mountNormalizedObject(target, gltf.scene, resolvedName, gltf.animations || []);
         },
         undefined,
         () => {}
@@ -1744,12 +1897,196 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
     let smoothMid = 0.1;
     let smoothTreble = 0.1;
     let lastReportTime = 0;
+    let lastMotionStatusTime = 0;
     const clock = new THREE.Clock();
 
+    // Per-song tempo-synced dance & casual idle choreographer state (zero per-frame GC!)
+    const dancePoseBufA: CanonicalPoseBuffer = createCanonicalPoseBuffer();
+    const dancePoseBufB: CanonicalPoseBuffer = createCanonicalPoseBuffer();
+    const dancePoseBlended: CanonicalPoseBuffer = createCanonicalPoseBuffer();
+    const idlePoseBuf: CanonicalPoseBuffer = createCanonicalPoseBuffer();
+    const finalPoseBuf: CanonicalPoseBuffer = createCanonicalPoseBuffer();
+
+    let activeRoutineKey = '';
+    let activeRoutine: SongDanceRoutine = createSongDanceRoutine(
+      'init',
+      classifyTrackForDance({ track: trackRef.current, detectedBpm: bpmRef.current }),
+      danceCapturesRef.current,
+      routineSeedRef.current
+    );
+    let songBeatClock = 0;
+    let danceBlendWeight = 0;
+    let prevClothEnabled = clothEnabledRef.current;
+
+    function resolveActiveChoreography(dt: number, phaseBeatOffset: number): {
+      pose: CanonicalPoseBuffer;
+      modeResolved: 'dance' | 'idle';
+      activePatternName: string;
+      nextPatternName: string | null;
+      blendAlpha: number;
+      tempoSyncRate: number;
+    } {
+      const trk = trackRef.current;
+      const curCaptures = danceCapturesRef.current;
+      const curSeed = routineSeedRef.current;
+      const nextKey = `${trk?.id || trk?.title || 'lounge-session'}|${curSeed}|${curCaptures.length}`;
+
+      if (nextKey !== activeRoutineKey || forceRoutineRebuild) {
+        activeRoutineKey = nextKey;
+        forceRoutineRebuild = false;
+        const danceCtx = classifyTrackForDance({
+          track: trk,
+          detectedBpm: bpmRef.current,
+        });
+        activeRoutine = createSongDanceRoutine(
+          trk?.id || trk?.title || 'lounge-session',
+          danceCtx,
+          curCaptures,
+          curSeed
+        );
+        songBeatClock = 0;
+      }
+
+      const modeSetting = motionModeRef.current;
+      const isPlaying = playingRef.current;
+      const pinnedId = pinnedCaptureIdRef.current;
+      const pinnedCapture = pinnedId ? curCaptures.find((c) => c.id === pinnedId) ?? null : null;
+
+      const wantDance = pinnedCapture
+        ? pinnedCapture.kind === 'dance'
+        : modeSetting === 'dance'
+          ? true
+          : modeSetting === 'idle'
+            ? false
+            : isPlaying && activeRoutine.isDanceGenre;
+
+      const targetWeight = wantDance ? 1 : 0;
+      danceBlendWeight = THREE.MathUtils.damp(danceBlendWeight, targetWeight, 3.6, dt);
+
+      const songBpm =
+        typeof bpmRef.current === 'number' && bpmRef.current >= 52 && bpmRef.current <= 200
+          ? bpmRef.current
+          : activeRoutine.songBpm;
+
+      // Advance beat clock smoothly (even when paused, idle breathing still ticks gently)
+      const activeTempoBpm = wantDance || isPlaying ? songBpm : 66;
+      const beatIncrement = (dt * activeTempoBpm) / 60;
+      if (phaseBeatOffset === 0) {
+        songBeatClock += beatIncrement;
+      }
+      const localBeat = songBeatClock + phaseBeatOffset;
+
+      // 1) Evaluate Dance Layer (blending across the song's 3-4 pattern set every 4 bars / 16 beats)
+      let activeDanceCap: DanceCaptureRecord =
+        pinnedCapture && pinnedCapture.kind === 'dance'
+          ? pinnedCapture
+          : activeRoutine.danceSet[0];
+      let nextDanceCap: DanceCaptureRecord | null = null;
+      let crossfadeAlpha = 0;
+
+      if (!pinnedCapture && activeRoutine.danceSet.length > 1) {
+        const setLen = activeRoutine.danceSet.length;
+        const slotBeats = activeRoutine.beatsPerPattern;
+        const slotIndex = Math.floor(localBeat / slotBeats) % setLen;
+        const nextIndex = (slotIndex + 1) % setLen;
+        const beatInSlot = localBeat % slotBeats;
+        activeDanceCap = activeRoutine.danceSet[slotIndex];
+        nextDanceCap = activeRoutine.danceSet[nextIndex];
+
+        const fadeStart = slotBeats - activeRoutine.crossfadeBeats;
+        if (beatInSlot > fadeStart) {
+          crossfadeAlpha = Math.max(
+            0,
+            Math.min(1, (beatInSlot - fadeStart) / activeRoutine.crossfadeBeats)
+          );
+        }
+      }
+
+      const tempoRateA = computeTempoSyncRate(songBpm, activeDanceCap.nativeBpm);
+      const phaseA = (localBeat * tempoRateA) / Math.max(1, activeDanceCap.beatsPerLoop);
+      sampleCaptureIntoBuffer(activeDanceCap, phaseA, dancePoseBufA);
+
+      if (nextDanceCap && crossfadeAlpha > 0.001) {
+        const tempoRateB = computeTempoSyncRate(songBpm, nextDanceCap.nativeBpm);
+        const phaseB = (localBeat * tempoRateB) / Math.max(1, nextDanceCap.beatsPerLoop);
+        sampleCaptureIntoBuffer(nextDanceCap, phaseB, dancePoseBufB);
+        blendPoseBuffers(dancePoseBufA, dancePoseBufB, crossfadeAlpha, dancePoseBlended);
+      } else {
+        blendPoseBuffers(dancePoseBufA, dancePoseBufA, 0, dancePoseBlended);
+      }
+
+      // 2) Evaluate Casual Idle Layer (used for Ambient, Classical, Spoken, Chill, or Paused)
+      const idleCap =
+        pinnedCapture && pinnedCapture.kind === 'idle'
+          ? pinnedCapture
+          : activeRoutine.idleSet[0] || BUILTIN_DANCE_CAPTURES[10];
+      const idlePhase = localBeat / Math.max(4, idleCap.beatsPerLoop * 1.15);
+      sampleCaptureIntoBuffer(idleCap, idlePhase, idlePoseBuf);
+
+      // 3) Smoothly blend Casual Idle <-> Tempo-Synced Dance Set
+      blendPoseBuffers(idlePoseBuf, dancePoseBlended, danceBlendWeight, finalPoseBuf);
+
+      const modeResolved: 'dance' | 'idle' = danceBlendWeight >= 0.45 ? 'dance' : 'idle';
+      return {
+        pose: finalPoseBuf,
+        modeResolved,
+        activePatternName: modeResolved === 'dance' ? activeDanceCap.name : idleCap.name,
+        nextPatternName:
+          modeResolved === 'dance' && nextDanceCap && nextDanceCap.id !== activeDanceCap.id
+            ? nextDanceCap.name
+            : null,
+        blendAlpha: crossfadeAlpha,
+        tempoSyncRate: tempoRateA,
+      };
+    }
+
+    function applyFabricOverridesAndStepCloth(
+      handles: RigHandles,
+      dt: number,
+      elapsed: number,
+      hipX: number,
+      hipY: number,
+      yaw: number,
+      bass: number
+    ) {
+      const clothRig = handles.clothRig;
+      if (!clothRig || clothRig.bindings.length === 0) return;
+
+      const overrides = clothOverridesRef.current;
+      for (let i = 0; i < clothRig.bindings.length; i++) {
+        const uuid = clothRig.bindings[i].summary.meshUuid;
+        const ov = overrides[uuid];
+        if (ov && clothRig.bindings[i].summary.fabric !== ov) {
+          overrideClothMeshFabric(clothRig, uuid, ov);
+        }
+      }
+
+      const enabled = clothEnabledRef.current;
+      if (!enabled) {
+        if (prevClothEnabled) {
+          resetAvatarClothRig(clothRig);
+        }
+        return;
+      }
+
+      const prevX = handles.prevHipX ?? hipX;
+      const prevY = handles.prevHipY ?? hipY;
+      const prevYaw = handles.prevYaw ?? yaw;
+      const invDt = 1 / Math.max(0.01, dt);
+      const accelX = THREE.MathUtils.clamp((hipX - prevX) * invDt, -4, 4);
+      const accelY = THREE.MathUtils.clamp((hipY - prevY) * invDt, -4, 4);
+      const yawVel = THREE.MathUtils.clamp((yaw - prevYaw) * invDt, -5, 5);
+      handles.prevHipX = hipX;
+      handles.prevHipY = hipY;
+      handles.prevYaw = yaw;
+
+      stepAvatarClothRig(clothRig, dt, elapsed, accelX, accelY, yawVel, bass, true);
+    }
+
     /**
-     * Subtle, grounded listening-lounge audio-IK motion (NO cheesy canned dance loops!).
-     * Drives native @pixiv/three-vrm humanoid bones + spring-bone physics when a VRM is loaded,
-     * and matches the exact same understated groove + simulated spring-bones on the House Pack.
+     * Universal tempo-synced dance choreographer + casual idle + audio-IK accents.
+     * Drives Mixamo FBX, Unreal Engine (UE4/UE5) FBX, VRM 0.x/1.0, Rigify, GLB/DAE rigs,
+     * and the built-in Stylized MToon House Pack seamlessly.
      */
     function animateActor(
       handles: RigHandles,
@@ -1760,7 +2097,8 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
       mid: number,
       treble: number,
       phaseOffset: number,
-      mood: PartiActorSpec['mood'] = 'absorbed'
+      mood: PartiActorSpec['mood'] = 'absorbed',
+      pose: CanonicalPoseBuffer
     ) {
       const pausedMood = mood === 'paused';
       const damp = pausedMood ? 0.22 : 1.0;
@@ -1768,95 +2106,86 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
       const m = Math.min(1.4, mid * rig.midGain * damp);
       const t = Math.min(1.4, treble * rig.trebleGain * damp);
 
-      // Smoothly damp groove envelopes so motion always carries weight and never jitters
+      // Smoothly damp groove envelopes for subtle live audio-IK accents layered over the dance capture
       const beatPulse = Math.max(0, Math.sin(elapsed * 4.2 + phaseOffset));
       const targetBounce = Math.min(0.18, 0.015 + b * 0.11 * (0.45 + 0.55 * beatPulse));
-      const targetNod = 0.025 + Math.sin(elapsed * 4.2 + phaseOffset) * (0.02 + b * 0.075 + m * 0.045);
+      const targetNod =
+        0.025 + Math.sin(elapsed * 4.2 + phaseOffset) * (0.02 + b * 0.075 + m * 0.045);
       const targetSway = Math.sin(elapsed * 1.45 + phaseOffset) * (0.022 + m * 0.042);
 
       handles.smoothBounce = THREE.MathUtils.damp(handles.smoothBounce, targetBounce, 11, dt);
       handles.smoothNod = THREE.MathUtils.damp(handles.smoothNod, targetNod, 12, dt);
       handles.smoothSway = THREE.MathUtils.damp(handles.smoothSway, targetSway, 7, dt);
 
-      // 1) Native VRM 0.x / 1.0 Humanoid Audio-IK + Real Spring-Bone Physics + Expressions
-      if (handles.vrm) {
-        const vrm = handles.vrm;
-        const hum = vrm.humanoid;
-        if (hum) {
-          const hips = hum.getNormalizedBoneNode('hips');
-          const spine = hum.getNormalizedBoneNode('spine');
-          const chest = hum.getNormalizedBoneNode('chest');
-          const neck = hum.getNormalizedBoneNode('neck');
-          const head = hum.getNormalizedBoneNode('head');
-          const lUpper = hum.getNormalizedBoneNode('leftUpperArm');
-          const rUpper = hum.getNormalizedBoneNode('rightUpperArm');
-          const lLower = hum.getNormalizedBoneNode('leftLowerArm');
-          const rLower = hum.getNormalizedBoneNode('rightLowerArm');
-          const lLeg = hum.getNormalizedBoneNode('leftUpperLeg');
-          const rLeg = hum.getNormalizedBoneNode('rightUpperLeg');
-          const lKnee = hum.getNormalizedBoneNode('leftLowerLeg');
-          const rKnee = hum.getNormalizedBoneNode('rightLowerLeg');
+      const hipOff = pose.hipsOffset;
+      const pHips = pose.bones.hips;
+      const pSpine = pose.bones.spine;
+      const pChest = pose.bones.chest;
+      const pHead = pose.bones.head;
+      const pLArm = pose.bones.leftUpperArm;
+      const pRArm = pose.bones.rightUpperArm;
+      const pLFore = pose.bones.leftLowerArm;
+      const pRFore = pose.bones.rightLowerArm;
+      const pLThigh = pose.bones.leftUpperLeg;
+      const pRThigh = pose.bones.rightUpperLeg;
+      const pLShin = pose.bones.leftLowerLeg;
+      const pRShin = pose.bones.rightLowerLeg;
 
-          if (hips) {
-            hips.position.y = (handles.vrmHipsBaseY ?? 0) - handles.smoothBounce * 0.24;
-            hips.rotation.y = handles.smoothSway * 0.7;
+      // 1) Universal Retargeted Humanoid Skeleton (Mixamo FBX, Unreal UE4/UE5 FBX, VRM, Rigify, GLB, DAE)
+      if (handles.rigMap && handles.rigMap.mappedCount >= 3) {
+        const audioGain = 0.85 + Math.min(0.35, (b + m) * 0.22);
+        applyCanonicalPoseToRigMap(handles.rigMap, pose.bones, pose.hipsOffset, Math.min(1.15, audioGain));
+
+        // Ground-contact sway accent on outer pivot so unrooted rigs feel alive without floating
+        handles.bodyPivot.position.x = hipOff[0] * 0.35;
+        handles.bodyPivot.position.y = Math.min(0.05, hipOff[1] * 0.25 - handles.smoothBounce * 0.06);
+
+        // If VRM is loaded, preserve authentic facial expressions, blink cycle & spring-bones
+        if (handles.vrm) {
+          const vrm = handles.vrm;
+          if (vrm.expressionManager) {
+            const blinkCycle = (elapsed + phaseOffset * 1.7) % 4.3;
+            const blinkVal =
+              blinkCycle > 4.14 ? Math.sin(((blinkCycle - 4.14) / 0.16) * Math.PI) : 0;
+            vrm.expressionManager.setValue('blink', Math.max(0, Math.min(1, blinkVal)));
+            vrm.expressionManager.setValue(
+              'happy',
+              mood === 'hyped' ? 0.65 : danceBlendWeight > 0.5 ? 0.32 : mood === 'inspired' ? 0.42 : 0.08
+            );
+            vrm.expressionManager.setValue('relaxed', mood === 'absorbed' ? 0.35 : 0);
+            vrm.expressionManager.setValue('surprised', mood === 'inspired' ? 0.28 : 0);
           }
-          if (lLeg && rLeg && lKnee && rKnee) {
-            const flex = handles.smoothBounce * 0.9;
-            lLeg.rotation.x = flex;
-            rLeg.rotation.x = flex;
-            lKnee.rotation.x = -flex * 1.8;
-            rKnee.rotation.x = -flex * 1.8;
-          }
-          if (spine) {
-            spine.rotation.z = handles.smoothSway * 0.45;
-            spine.rotation.x = handles.smoothBounce * 0.22;
-          }
-          if (chest) {
-            chest.rotation.y = handles.smoothSway * 0.55;
-          }
-          if (neck) {
-            neck.rotation.x = handles.smoothNod * 0.45;
-          }
-          if (head) {
-            head.rotation.x = handles.smoothNod * 0.85;
-            head.rotation.y = Math.sin(elapsed * 0.85 + phaseOffset) * 0.09;
-            head.rotation.z = Math.cos(elapsed * 1.45 + phaseOffset) * (0.02 + m * 0.035);
-          }
-          // Relaxed natural arms (subtle shoulder pocket groove, zero canned dance flapping)
-          if (lUpper && rUpper) {
-            lUpper.rotation.z = 1.16 + handles.smoothSway * 0.28;
-            rUpper.rotation.z = -1.16 + handles.smoothSway * 0.28;
-            lUpper.rotation.x = 0.07 + t * 0.06;
-            rUpper.rotation.x = 0.07 + t * 0.06;
-          }
-          if (lLower && rLower) {
-            lLower.rotation.y = 0.24 + t * 0.14;
-            rLower.rotation.y = -0.24 - t * 0.14;
-          }
+          vrm.update(dt);
         }
 
-        // Authentic VRM facial expressions + natural blink cycle
-        if (vrm.expressionManager) {
-          const blinkCycle = (elapsed + phaseOffset * 1.7) % 4.3;
-          const blinkVal =
-            blinkCycle > 4.14 ? Math.sin(((blinkCycle - 4.14) / 0.16) * Math.PI) : 0;
-          vrm.expressionManager.setValue('blink', Math.max(0, Math.min(1, blinkVal)));
-          vrm.expressionManager.setValue('happy', mood === 'hyped' ? 0.65 : mood === 'inspired' ? 0.42 : 0.08);
-          vrm.expressionManager.setValue('relaxed', mood === 'absorbed' ? 0.35 : 0);
-          vrm.expressionManager.setValue('surprised', mood === 'inspired' ? 0.28 : 0);
-        }
-
-        // Advance real spring-bones (hair, jackets, ribbons) + lookAt + expressions
-        vrm.update(dt);
+        applyFabricOverridesAndStepCloth(
+          handles,
+          dt,
+          elapsed,
+          hipOff[0],
+          hipOff[1],
+          pHips[1] + pChest[1],
+          b
+        );
         return;
       }
 
-      // 2) Generic non-VRM .glb or 2.5D character sheet
+      // 2) Unrigged custom .glb / .obj / .stl / .ply / 2.5D character sheet (still rides dance/idle groove)
       if (handles.isCustomModel) {
-        handles.bodyPivot.position.y = -handles.smoothBounce * 0.18;
-        handles.bodyPivot.rotation.z = handles.smoothSway * 0.55;
-        handles.bodyPivot.rotation.x = handles.smoothNod * 0.25;
+        handles.bodyPivot.position.x = hipOff[0] * 0.75;
+        handles.bodyPivot.position.y = hipOff[1] * 0.85 - handles.smoothBounce * 0.12;
+        handles.bodyPivot.rotation.z = pHips[2] * 0.9 + handles.smoothSway * 0.35;
+        handles.bodyPivot.rotation.y = pHips[1] * 0.85;
+        handles.bodyPivot.rotation.x = pSpine[0] * 0.45 + handles.smoothNod * 0.18;
+        applyFabricOverridesAndStepCloth(
+          handles,
+          dt,
+          elapsed,
+          hipOff[0],
+          hipOff[1],
+          pHips[1],
+          b
+        );
         return;
       }
 
@@ -1878,68 +2207,70 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
           }
         }
       } else {
-        // 4) Stylized MToon House Pack — Grounded Listening-Lounge Groove + Simulated Spring-Bones
-        handles.bodyPivot.position.y = -handles.smoothBounce * 0.28;
-        handles.bodyPivot.position.x = handles.smoothSway * 0.45;
+        // 4) Stylized MToon House Pack — Driven by the exact same Dance/Casual Idle Blender + Spring-Bones!
+        handles.bodyPivot.position.y = hipOff[1] * 1.15 - handles.smoothBounce * 0.14;
+        handles.bodyPivot.position.x = hipOff[0] * 1.25 + handles.smoothSway * 0.18;
 
         if (handles.leftThigh && handles.rightThigh && handles.leftShin && handles.rightShin) {
-          const flex = handles.smoothBounce * 1.05;
-          handles.leftThigh.rotation.x = -flex * 0.85;
-          handles.rightThigh.rotation.x = -flex * 0.85;
-          handles.leftShin.rotation.x = flex * 1.65;
-          handles.rightShin.rotation.x = flex * 1.65;
+          handles.leftThigh.rotation.x = pLThigh[0] * 0.95 - handles.smoothBounce * 0.35;
+          handles.leftThigh.rotation.z = pLThigh[2] * 0.7;
+          handles.rightThigh.rotation.x = pRThigh[0] * 0.95 - handles.smoothBounce * 0.35;
+          handles.rightThigh.rotation.z = pRThigh[2] * 0.7;
+          handles.leftShin.rotation.x = Math.max(0, pLShin[0] * 0.95 + handles.smoothBounce * 0.65);
+          handles.rightShin.rotation.x = Math.max(0, pRShin[0] * 0.95 + handles.smoothBounce * 0.65);
         }
 
         const breath = Math.sin(elapsed * 1.6 + phaseOffset) * 0.011;
         if (handles.torsoGroup) {
-          handles.torsoGroup.rotation.y = handles.smoothSway * 1.15;
-          handles.torsoGroup.rotation.z = handles.smoothSway * 0.42;
+          handles.torsoGroup.rotation.x = (pSpine[0] + pChest[0]) * 0.75;
+          handles.torsoGroup.rotation.y = (pHips[1] + pChest[1]) * 0.95 + handles.smoothSway * 0.35;
+          handles.torsoGroup.rotation.z = (pHips[2] + pSpine[2]) * 0.85 + handles.smoothSway * 0.2;
           handles.torsoGroup.scale.set(1 + breath, 1 + breath * 0.4, 1 + breath * 1.1);
         }
 
         if (handles.headGroup) {
-          handles.headGroup.rotation.x = handles.smoothNod * 1.35;
-          handles.headGroup.rotation.y = Math.sin(elapsed * 0.85 + phaseOffset) * 0.11;
-          handles.headGroup.rotation.z = Math.cos(elapsed * 1.45 + phaseOffset) * (0.02 + m * 0.045);
+          handles.headGroup.rotation.x = pHead[0] * 0.95 + handles.smoothNod * 0.55;
+          handles.headGroup.rotation.y = pHead[1] * 0.95 + Math.sin(elapsed * 0.85 + phaseOffset) * 0.06;
+          handles.headGroup.rotation.z = pHead[2] * 0.9 + Math.cos(elapsed * 1.45 + phaseOffset) * (0.015 + m * 0.025);
         }
 
         // Secondary spring-bone physics for sculpted hair blades & scarf tail
         stepSpring(
           handles.hairSpring,
-          -handles.smoothNod * 0.85 - handles.smoothBounce * 0.45,
-          -handles.smoothSway * 1.35,
+          -(pHead[0] + handles.smoothNod * 0.6) * 0.9 - handles.smoothBounce * 0.45,
+          -(pHips[2] + handles.smoothSway) * 1.25,
           82,
           9.5,
           dt
         );
         if (handles.hairSwayGroup) {
-          handles.hairSwayGroup.rotation.x = THREE.MathUtils.clamp(handles.hairSpring.angleX, -0.22, 0.22);
-          handles.hairSwayGroup.rotation.z = THREE.MathUtils.clamp(handles.hairSpring.angleZ, -0.18, 0.18);
+          handles.hairSwayGroup.rotation.x = THREE.MathUtils.clamp(handles.hairSpring.angleX, -0.24, 0.24);
+          handles.hairSwayGroup.rotation.z = THREE.MathUtils.clamp(handles.hairSpring.angleZ, -0.2, 0.2);
         }
 
         stepSpring(
           handles.scarfSpring,
-          handles.smoothBounce * 1.15 + handles.smoothNod * 0.55,
-          -handles.smoothSway * 1.85,
+          (-hipOff[1] * 4.5 + handles.smoothBounce) * 0.95 + handles.smoothNod * 0.45,
+          -(pHips[1] + handles.smoothSway) * 1.45,
           68,
           7.8,
           dt
         );
         if (handles.scarfSwayGroup) {
-          handles.scarfSwayGroup.rotation.x = THREE.MathUtils.clamp(handles.scarfSpring.angleX, -0.24, 0.28);
-          handles.scarfSwayGroup.rotation.z = THREE.MathUtils.clamp(handles.scarfSpring.angleZ, -0.22, 0.22);
+          handles.scarfSwayGroup.rotation.x = THREE.MathUtils.clamp(handles.scarfSpring.angleX, -0.28, 0.32);
+          handles.scarfSwayGroup.rotation.z = THREE.MathUtils.clamp(handles.scarfSpring.angleZ, -0.24, 0.24);
         }
 
-        // Relaxed cool listening posture on arms (subtle pocket/groove micro-sway, NO canned waving!)
+        // Expressive dance & casual idle arms from canonical retarget pose
         if (handles.leftArm && handles.rightArm) {
-          handles.leftArm.rotation.x = -0.06 - t * 0.09 + handles.smoothNod * 0.22;
-          handles.leftArm.rotation.z = 0.13 + handles.smoothSway * 0.25;
-          handles.rightArm.rotation.x = -0.06 - t * 0.09 - handles.smoothNod * 0.18;
-          handles.rightArm.rotation.z = -0.13 + handles.smoothSway * 0.25;
+          handles.leftArm.rotation.x = pLArm[0] * 0.85 - t * 0.06;
+          handles.leftArm.rotation.z = 0.08 + pLArm[2] * 0.85;
+          handles.rightArm.rotation.x = pRArm[0] * 0.85 - t * 0.06;
+          handles.rightArm.rotation.z = -0.08 + pRArm[2] * 0.85;
         }
         if (handles.leftForearm && handles.rightForearm) {
-          handles.leftForearm.rotation.x = -0.28 - t * 0.18;
-          handles.rightForearm.rotation.x = -0.26 - t * 0.16;
+          handles.leftForearm.rotation.x = pLFore[0] * 0.72 - t * 0.1;
+          handles.rightForearm.rotation.x = pRFore[0] * 0.72 - t * 0.1;
         }
 
         // Mood-reactive crisp graphic brows & mouth accent
@@ -2067,6 +2398,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
       _scratchColor.setHex(0x38bdf8).lerp(_amberRimColor, smoothBass * 0.35);
       rimLight.color.copy(_scratchColor);
 
+      const primaryChoreo = resolveActiveChoreography(dt, 0);
       const pActor = primaryRef.current;
       animateActor(
         primaryHandles,
@@ -2077,10 +2409,13 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
         smoothMid,
         smoothTreble,
         0,
-        pActor.mood ?? 'absorbed'
+        pActor.mood ?? 'absorbed',
+        primaryChoreo.pose
       );
 
       if (museHandles && museRef.current) {
+        // Give the paired Listener avatar a 2-beat offset so duo dancing feels organic rather than robotic clones
+        const museChoreo = resolveActiveChoreography(dt, 2.0);
         animateActor(
           museHandles,
           museRef.current.rig,
@@ -2090,9 +2425,12 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
           smoothMid,
           smoothTreble,
           1.45,
-          museRef.current.mood ?? 'absorbed'
+          museRef.current.mood ?? 'absorbed',
+          museChoreo.pose
         );
       }
+
+      prevClothEnabled = clothEnabledRef.current;
 
       const isFull = mode === 'parti-full';
       const isBeatmatch = isFull && variantRef.current === 'beatmatch';
@@ -2128,6 +2466,37 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
           bass: smoothBass,
           mid: smoothMid,
           treble: smoothTreble,
+        });
+      }
+
+      if (onMotionStatusRef.current && nowMs - lastMotionStatusTime > 260) {
+        lastMotionStatusTime = nowMs;
+        const primaryCloth = primaryHandles.clothRig?.summaries ?? [];
+        const museCloth = museHandles?.clothRig?.summaries ?? [];
+        const combinedCloth = [...primaryCloth, ...museCloth];
+        onMotionStatusRef.current({
+          primarySkeletonFamily: primaryHandles.rigMap?.family ?? (primaryHandles.isCustomModel ? 'unrigged' : 'house-pack'),
+          primarySkeletonLabel: primaryHandles.rigMap?.familyLabel ?? (primaryHandles.isCustomModel ? 'Custom Mesh' : 'Stylized House Rig'),
+          primaryMappedBones: primaryHandles.rigMap?.mappedCount ?? (primaryHandles.isCustomModel ? 0 : 12),
+          museSkeletonFamily: museHandles?.rigMap?.family ?? (museHandles ? (museHandles.isCustomModel ? 'unrigged' : 'house-pack') : undefined),
+          museSkeletonLabel: museHandles?.rigMap?.familyLabel ?? (museHandles ? (museHandles.isCustomModel ? 'Custom Mesh' : 'Stylized House Rig') : undefined),
+          museMappedBones: museHandles?.rigMap?.mappedCount ?? (museHandles ? (museHandles.isCustomModel ? 0 : 12) : undefined),
+          modeResolved: primaryChoreo.modeResolved,
+          genreLabel: activeRoutine.genreLabel,
+          songBpm:
+            typeof bpmRef.current === 'number' && bpmRef.current >= 52 && bpmRef.current <= 200
+              ? Math.round(bpmRef.current)
+              : activeRoutine.songBpm,
+          tempoSyncRate: primaryChoreo.tempoSyncRate,
+          activePatternName: primaryChoreo.activePatternName,
+          nextPatternName: primaryChoreo.nextPatternName,
+          blendAlpha: primaryChoreo.blendAlpha,
+          routineNames: activeRoutine.danceSet.map((c) => c.name),
+          lastExtractedName: lastExtractedCaptureName,
+          clothMeshes: combinedCloth,
+          clothTotalVerts:
+            (primaryHandles.clothRig?.totalSimulatedVerts ?? 0) +
+            (museHandles?.clothRig?.totalSimulatedVerts ?? 0),
         });
       }
 

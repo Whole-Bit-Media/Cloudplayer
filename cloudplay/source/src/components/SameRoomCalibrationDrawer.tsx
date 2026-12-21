@@ -1,12 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Bot,
   CheckCircle2,
   Cpu,
+  Download,
+  FileUp,
+  Globe,
   KeyRound,
   Lock,
+  Music2,
   RefreshCw,
   ShieldAlert,
+  Shirt,
+  Shuffle,
   Sliders,
   Trash2,
   Upload,
@@ -39,8 +46,26 @@ import {
   type AvatarModelSlot,
   type UploadedAvatarModelMeta,
 } from '../storage/avatarModelVault';
+import {
+  BUILTIN_DANCE_CAPTURES,
+  type DanceCaptureRecord,
+} from '../muse/danceCaptureDatabase';
+import {
+  exportDanceCapturesPack,
+  extractDanceCaptureFromFile,
+  importDanceCapturesPack,
+} from '../storage/danceCaptureVault';
+import {
+  DEFAULT_NEDO_SIDECAR_URL,
+  FABRIC_PRESETS,
+  FABRIC_PRESET_LIST,
+  probeLocalNedoSidecar,
+  type FabricMaterialId,
+  type NedoSidecarStatus,
+} from '../muse/clothMeshSolver';
+import type { PartiMotionLiveStatus, PartiMotionMode } from './PartiAvatarCanvas';
 
-export type RoomDrawerSection = 'avatar' | 'calibrate' | 'muse';
+export type RoomDrawerSection = 'avatar' | 'dances' | 'calibrate' | 'muse';
 
 interface SameRoomCalibrationDrawerProps {
   engine: IAudioEngine;
@@ -54,6 +79,19 @@ interface SameRoomCalibrationDrawerProps {
   uploadedModels?: UploadedAvatarModelMeta[];
   onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
   onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
+  danceCaptures?: DanceCaptureRecord[];
+  motionMode?: PartiMotionMode;
+  onChangeMotionMode?: (mode: PartiMotionMode) => void;
+  pinnedCaptureId?: string | null;
+  onPinCapture?: (id: string | null) => void;
+  onRemixSongRoutine?: () => void;
+  motionStatus?: PartiMotionLiveStatus | null;
+  onDeleteDanceCapture?: (id: string) => void | Promise<void>;
+  onLoadNetworkAvatarUrl?: (slot: 'user' | 'muse', url: string) => void;
+  clothPhysicsEnabled?: boolean;
+  onToggleClothPhysics?: (enabled: boolean) => void;
+  clothFabricOverrides?: Record<string, FabricMaterialId>;
+  onOverrideClothFabric?: (meshUuid: string, fabric: FabricMaterialId) => void;
   mookSnapshot: MookSyncSnapshot | null;
   onMookSnapshotChange: (snapshot: MookSyncSnapshot | null) => void;
   onOpenFullBackendGuide: () => void;
@@ -80,6 +118,19 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   uploadedModels = [],
   onSelectUploadedModel,
   onDeleteUploadedModel,
+  danceCaptures = BUILTIN_DANCE_CAPTURES,
+  motionMode = 'auto',
+  onChangeMotionMode,
+  pinnedCaptureId = null,
+  onPinCapture,
+  onRemixSongRoutine,
+  motionStatus = null,
+  onDeleteDanceCapture,
+  onLoadNetworkAvatarUrl,
+  clothPhysicsEnabled = true,
+  onToggleClothPhysics,
+  clothFabricOverrides = {},
+  onOverrideClothFabric,
   mookSnapshot,
   onOpenFullBackendGuide,
   onNotify,
@@ -89,17 +140,27 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   avatarStageVisible = false,
   onToggleAvatarStage,
 }) => {
-  const [section, setSection] = useState<'avatar' | 'muse'>(
-    initialSection === 'muse' ? 'muse' : 'avatar'
+  const [section, setSection] = useState<'avatar' | 'dances' | 'muse'>(
+    initialSection === 'muse' ? 'muse' : initialSection === 'dances' ? 'dances' : 'avatar'
   );
   const [editTarget, setEditTarget] = useState<'user' | 'muse'>(initialTarget);
   const [dropActive, setDropActive] = useState(false);
   const [ollamaProbe, setOllamaProbe] = useState<OllamaConnectionResult | null>(null);
   const [ollamaDetecting, setOllamaDetecting] = useState(false);
+  const [captureFilter, setCaptureFilter] = useState<'all' | 'dance' | 'idle' | 'extracted'>('all');
+  const [networkAvatarUrl, setNetworkAvatarUrl] = useState('');
+  const [extractingCaptures, setExtractingCaptures] = useState(false);
+  const [nedoUrl, setNedoUrl] = useState(DEFAULT_NEDO_SIDECAR_URL);
+  const [nedoStatus, setNedoStatus] = useState<NedoSidecarStatus | null>(null);
+  const [nedoDetecting, setNedoDetecting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const captureImportInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonPackInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setSection(initialSection === 'muse' ? 'muse' : 'avatar');
+    setSection(
+      initialSection === 'muse' ? 'muse' : initialSection === 'dances' ? 'dances' : 'avatar'
+    );
   }, [initialSection]);
 
   useEffect(() => {
@@ -179,10 +240,11 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
 
       {/* Section Tabs */}
       <div className="px-3 pt-2.5 pb-2 bg-[#111521] border-b border-white/[0.07] space-y-2 shrink-0">
-        <div className="grid grid-cols-2 gap-1 bg-[#090C12] p-1 rounded-lg border border-white/[0.06]">
+        <div className="grid grid-cols-3 gap-1 bg-[#090C12] p-1 rounded-lg border border-white/[0.06]">
           {(
             [
-              ['avatar', 'Upload & Builder', User],
+              ['avatar', 'Avatar', User],
+              ['dances', 'Dances & Cloth', Music2],
               ['muse', 'Listener', Bot],
             ] as const
           ).map(([id, label, Icon]) => (
@@ -190,14 +252,14 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
               key={id}
               type="button"
               onClick={() => setSection(id)}
-              className={`inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-[11px] font-semibold transition-colors ${
+              className={`inline-flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-md text-[10.5px] font-semibold transition-colors whitespace-nowrap ${
                 section === id
                   ? 'bg-[#E08E45] text-[#0B0C0E]'
                   : 'text-[#9CA3AF] hover:text-white'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span>{label}</span>
+              <span className="truncate">{label}</span>
             </button>
           ))}
         </div>
@@ -594,6 +656,514 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
             </div>
           </>
         )}
+
+        {section === 'dances' && (() => {
+          const filteredCaptures = danceCaptures.filter((c) => {
+            if (captureFilter === 'dance') return c.kind === 'dance';
+            if (captureFilter === 'idle') return c.kind === 'idle';
+            if (captureFilter === 'extracted') return c.source !== 'built-in';
+            return true;
+          });
+          const extractedCount = danceCaptures.filter((c) => c.source !== 'built-in').length;
+          const danceCount = danceCaptures.filter((c) => c.kind === 'dance').length;
+          const idleCount = danceCaptures.filter((c) => c.kind === 'idle').length;
+
+          const handleBatchExtractFiles = async (files: FileList | null) => {
+            if (!files || files.length === 0) return;
+            setExtractingCaptures(true);
+            let added = 0;
+            let staticSkipped = 0;
+            try {
+              for (const f of Array.from(files)) {
+                const res = await extractDanceCaptureFromFile(f);
+                if (res.record) {
+                  added++;
+                } else if (res.report && !res.report.hasMotion) {
+                  staticSkipped++;
+                }
+              }
+              if (added > 0) {
+                onNotify(
+                  `Extracted ${added} motion ${added === 1 ? 'capture' : 'captures'} into Dance Database${
+                    staticSkipped ? ` (${staticSkipped} static rig skipped)` : ''
+                  }`
+                );
+              } else {
+                onNotify(
+                  'No animated bone pattern detected in selected file(s). Ensure FBX/GLB includes animation tracks.',
+                  'warn'
+                );
+              }
+            } finally {
+              setExtractingCaptures(false);
+            }
+          };
+
+          const handleExportPack = () => {
+            const json = exportDanceCapturesPack(danceCaptures);
+            const blob = new Blob([json], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `fazer-dance-captures-${danceCaptures.length}.json`;
+            a.click();
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            onNotify(`Exported ${danceCaptures.length} dance & idle captures`);
+          };
+
+          const handleImportPack = async (file: File | null) => {
+            if (!file) return;
+            const text = await file.text();
+            const res = await importDanceCapturesPack(text);
+            if (res.imported > 0) {
+              onNotify(`Imported ${res.imported} captures into Dance Database`);
+            } else {
+              onNotify(res.error || 'Could not import capture pack', 'warn');
+            }
+          };
+
+          const handleLoadNetworkDrop = (e: React.FormEvent) => {
+            e.preventDefault();
+            const trimmed = networkAvatarUrl.trim();
+            if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+              onNotify('Enter a direct https:// link to a .fbx, .glb, .gltf, or .vrm avatar', 'warn');
+              return;
+            }
+            onLoadNetworkAvatarUrl?.(editTarget, trimmed);
+            onToggleAvatarStage?.(true);
+            onNotify('Loading network avatar — scanning skeleton, dance motion & fabric meshes');
+          };
+
+          return (
+            <>
+              {/* Live Universal Retargeter & Per-Song Tempo Sync */}
+              <div className="rounded-xl border border-[#22D3EE]/35 bg-[#121826] p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F3F4F6]">
+                    <Activity className="w-3.5 h-3.5 text-[#22D3EE]" />
+                    <span>Skeleton Retarget &amp; Tempo Sync</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onPinCapture?.(null);
+                      onRemixSongRoutine?.();
+                      onNotify('Blended a fresh dance set for this track');
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#E08E45]/15 border border-[#E08E45]/45 text-[10px] font-semibold text-[#E08E45] hover:bg-[#E08E45]/25"
+                    title="Blend a fresh set of dance patterns for the current song"
+                  >
+                    <Shuffle className="w-3 h-3" />
+                    <span>Remix Set</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                  <div className="rounded-lg bg-[#0A0E17] border border-white/[0.06] px-2 py-1.5">
+                    <div className="text-[#6B7280] uppercase tracking-wider text-[9px]">Active Rig</div>
+                    <div className="font-mono text-[#22D3EE] truncate mt-0.5">
+                      {motionStatus
+                        ? `${motionStatus.primarySkeletonLabel} (${motionStatus.primaryMappedBones}b)`
+                        : 'Mixamo / Unreal / VRM Ready'}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-[#0A0E17] border border-white/[0.06] px-2 py-1.5">
+                    <div className="text-[#6B7280] uppercase tracking-wider text-[9px]">Song Sync</div>
+                    <div className="font-mono text-[#F3F4F6] truncate mt-0.5">
+                      {motionStatus
+                        ? `${motionStatus.modeResolved === 'dance' ? 'Dance' : 'Casual Idle'} · ${motionStatus.songBpm} BPM`
+                        : 'Auto · Genre-Synced'}
+                    </div>
+                  </div>
+                </div>
+
+                {motionStatus && (
+                  <div className="rounded-lg bg-[#090D16] border border-white/[0.06] px-2.5 py-2 space-y-1 text-[10px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#9CA3AF]">Now Playing</span>
+                      <span className="font-semibold text-[#F3F4F6] truncate">
+                        {motionStatus.activePatternName}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#9CA3AF]">Genre / Blend</span>
+                      <span className="font-mono text-[#9CA3AF] truncate">
+                        {motionStatus.genreLabel}
+                        {motionStatus.nextPatternName ? ` → ${motionStatus.nextPatternName}` : ''}
+                      </span>
+                    </div>
+                    {motionStatus.routineNames.length > 0 && motionStatus.modeResolved === 'dance' && (
+                      <div className="pt-1 border-t border-white/[0.05] text-[9.5px] text-[#6B7280] truncate">
+                        Song Set: {motionStatus.routineNames.join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 3-Way Motion Mode Switcher */}
+                <div className="grid grid-cols-3 gap-1 bg-[#090C12] p-0.5 rounded-lg border border-white/[0.07]">
+                  {(
+                    [
+                      ['auto', 'Auto · Genre'],
+                      ['dance', 'Force Dance'],
+                      ['idle', 'Casual Idle'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        onPinCapture?.(null);
+                        onChangeMotionMode?.(id);
+                      }}
+                      className={`py-1 px-1.5 rounded text-[10px] font-semibold transition-colors ${
+                        motionMode === id && !pinnedCaptureId
+                          ? 'bg-[#22D3EE] text-[#081018]'
+                          : 'text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Network Avatar URL Drop (Mixamo / Unreal FBX / GLB / VRM) */}
+              <form
+                onSubmit={handleLoadNetworkDrop}
+                className="rounded-xl border border-white/[0.09] bg-[#101522] p-3 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F3F4F6]">
+                    <Globe className="w-3.5 h-3.5 text-[#E08E45]" />
+                    <span>Network Avatar Drop (FBX / GLB / VRM)</span>
+                  </span>
+                  <span className="text-[9.5px] font-mono text-[#9CA3AF]">Auto-Extract</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="url"
+                    value={networkAvatarUrl}
+                    onChange={(e) => setNetworkAvatarUrl(e.target.value)}
+                    placeholder="https://.../avatar_or_dance.fbx"
+                    className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-[#090C12] border border-white/[0.1] text-[10.5px] font-mono text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#22D3EE]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-2.5 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] text-[10.5px] font-semibold shrink-0"
+                  >
+                    Drop
+                  </button>
+                </div>
+                <p className="text-[10px] text-[#9CA3AF] leading-snug">
+                  Detects embedded motion in dropped Mixamo, Unreal (UE4/UE5), or GLB files, saves dance patterns to your database, and falls back to casual idle on non-dance songs.
+                </p>
+              </form>
+
+              {/* Dance Capture Database Browser */}
+              <div className="rounded-xl border border-white/[0.09] bg-[#101522] p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold text-[#F3F4F6]">
+                    Dance Capture Database ({danceCaptures.length})
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <input
+                      ref={captureImportInputRef}
+                      type="file"
+                      multiple
+                      accept=".fbx,.glb,.gltf,.vrm,.dae"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleBatchExtractFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <input
+                      ref={jsonPackInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleImportPack(e.target.files?.[0] ?? null);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={extractingCaptures}
+                      onClick={() => captureImportInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[10px] font-semibold text-[#22D3EE] hover:bg-[#22D3EE]/25 disabled:opacity-50"
+                      title="Extract dance or idle patterns from .fbx / .glb / .dae files straight into the database"
+                    >
+                      <FileUp className="w-3 h-3" />
+                      <span>{extractingCaptures ? 'Scanning…' : 'Import FBX'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportPack}
+                      className="p-1 rounded bg-[#161C2C] border border-white/10 text-[#9CA3AF] hover:text-white"
+                      title="Export Dance Capture Database as JSON pack"
+                      aria-label="Export dance capture pack"
+                    >
+                      <Download className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => jsonPackInputRef.current?.click()}
+                      className="p-1 rounded bg-[#161C2C] border border-white/10 text-[#9CA3AF] hover:text-white"
+                      title="Import JSON Dance Capture pack"
+                      aria-label="Import dance capture pack"
+                    >
+                      <Upload className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Filter Bar */}
+                <div className="grid grid-cols-4 gap-1 text-[10px]">
+                  {(
+                    [
+                      ['all', `All (${danceCaptures.length})`],
+                      ['dance', `Dance (${danceCount})`],
+                      ['idle', `Idle (${idleCount})`],
+                      ['extracted', `FBX (${extractedCount})`],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setCaptureFilter(id)}
+                      className={`py-1 px-1 rounded border text-center font-medium truncate ${
+                        captureFilter === id
+                          ? 'bg-white/12 border-white/25 text-white'
+                          : 'bg-[#090C12] border-white/[0.06] text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {pinnedCaptureId && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#E08E45]/15 border border-[#E08E45]/40 text-[10px] text-[#FDE68A]">
+                    <span>Auditioning pinned capture</span>
+                    <button
+                      type="button"
+                      onClick={() => onPinCapture?.(null)}
+                      className="underline font-semibold hover:text-white"
+                    >
+                      Return to Song Blend
+                    </button>
+                  </div>
+                )}
+
+                {/* Capture List */}
+                <div className="max-h-52 overflow-y-auto space-y-1 pr-0.5">
+                  {filteredCaptures.length === 0 ? (
+                    <div className="text-[10.5px] text-[#6B7280] text-center py-4">
+                      Drop an animated .fbx or click Import FBX to extract motion patterns here.
+                    </div>
+                  ) : (
+                    filteredCaptures.map((cap) => {
+                      const isPinned = pinnedCaptureId === cap.id;
+                      const isInCurrentSet = motionStatus?.routineNames.includes(cap.name);
+                      return (
+                        <div
+                          key={cap.id}
+                          className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border transition-colors ${
+                            isPinned
+                              ? 'bg-[#E08E45]/15 border-[#E08E45]/55 text-white'
+                              : isInCurrentSet
+                                ? 'bg-[#22D3EE]/10 border-[#22D3EE]/30 text-[#E5E7EB]'
+                                : 'bg-[#090C12] border-white/[0.06] text-[#D1D5DB]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onPinCapture?.(isPinned ? null : cap.id);
+                              onToggleAvatarStage?.(true);
+                            }}
+                            className="flex-1 min-w-0 text-left"
+                            title={cap.description}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[11px] font-semibold truncate">{cap.name}</span>
+                              {cap.source !== 'built-in' && (
+                                <span className="px-1 py-0.2 rounded bg-[#22D3EE]/15 text-[#22D3EE] text-[9px] font-mono shrink-0">
+                                  FBX
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[9.5px] font-mono text-[#9CA3AF] truncate mt-0.5">
+                              {cap.kind === 'dance' ? `${cap.nativeBpm} BPM` : 'Idle'} · {cap.style} ·{' '}
+                              {cap.originSkeleton}
+                            </div>
+                          </button>
+
+                          {cap.source !== 'built-in' && onDeleteDanceCapture && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isPinned) onPinCapture?.(null);
+                                void onDeleteDanceCapture(cap.id);
+                                onNotify(`Deleted "${cap.name}" from Dance Database`);
+                              }}
+                              className="p-1 rounded text-red-400 hover:bg-red-500/20 shrink-0"
+                              title={`Delete "${cap.name}"`}
+                              aria-label={`Delete ${cap.name}`}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Real-Time Fabric & Weight-Mesh Cloth Solver (NeDO-Inspired WebGL + Local NVIDIA NeDO Bridge) */}
+              <div className="rounded-xl border border-white/[0.09] bg-[#101522] p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F3F4F6]">
+                    <Shirt className="w-3.5 h-3.5 text-[#A78BFA]" />
+                    <span>Cloth &amp; Fabric Mesh Solver</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onToggleClothPhysics?.(!clothPhysicsEnabled)}
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                      clothPhysicsEnabled
+                        ? 'bg-[#A78BFA]/20 border-[#A78BFA]/55 text-[#E9D5FF]'
+                        : 'bg-[#090C12] border-white/10 text-[#9CA3AF]'
+                    }`}
+                  >
+                    {clothPhysicsEnabled ? 'Physics: On' : 'Physics: Off'}
+                  </button>
+                </div>
+
+                <p className="text-[10px] text-[#9CA3AF] leading-snug">
+                  Auto-detects garment meshes labeled <span className="font-mono text-[#D1D5DB]">cotton, denim, silk, leather, wool, nylon</span> (and vertex weight masks) for real-time dance drape.
+                </p>
+
+                {motionStatus && motionStatus.clothMeshes.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[9.5px] font-mono text-[#9CA3AF]">
+                      <span>Detected Garments ({motionStatus.clothMeshes.length})</span>
+                      <span>{motionStatus.clothTotalVerts.toLocaleString()} verts</span>
+                    </div>
+                    <div className="max-h-32 overflow-y-auto space-y-1 pr-0.5">
+                      {motionStatus.clothMeshes.map((cm) => {
+                        const activeFabric = clothFabricOverrides[cm.meshUuid] ?? cm.fabric;
+                        return (
+                          <div
+                            key={cm.meshUuid}
+                            className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#090C12] border border-white/[0.06]"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[10.5px] font-mono text-[#F3F4F6] truncate">
+                                {cm.meshName}
+                              </div>
+                              <div className="text-[9px] text-[#6B7280] truncate">
+                                {cm.vertexCount} verts
+                                {cm.hasVertexWeightMask ? ' · Weight Mask' : ' · Auto Hem-Pin'}
+                              </div>
+                            </div>
+                            <select
+                              value={activeFabric}
+                              onChange={(e) =>
+                                onOverrideClothFabric?.(
+                                  cm.meshUuid,
+                                  e.target.value as FabricMaterialId
+                                )
+                              }
+                              aria-label={`Fabric preset for ${cm.meshName}`}
+                              className="px-1.5 py-1 rounded bg-[#141A29] border border-white/12 text-[10px] font-semibold text-[#E5E7EB] focus:outline-none focus:border-[#A78BFA]"
+                            >
+                              {FABRIC_PRESET_LIST.map((fp) => (
+                                <option key={fp.id} value={fp.id}>
+                                  {fp.shortLabel}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-lg bg-[#090C12] border border-white/[0.06] px-2.5 py-2 text-[10px] text-[#9CA3AF]">
+                    No labeled cloth sub-meshes on current rig yet. Name garment meshes or materials with{' '}
+                    <span className="font-mono text-[#D1D5DB]">cotton / denim / silk / hoodie / dress</span>{' '}
+                    in Blender/Marvelous Designer to engage per-fabric drape.
+                  </div>
+                )}
+
+                {/* Preset Reference Legend */}
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {FABRIC_PRESET_LIST.map((fp) => (
+                    <span
+                      key={fp.id}
+                      className="px-1.5 py-0.5 rounded bg-[#090C12] border border-white/[0.07] text-[9.5px] font-mono text-[#9CA3AF]"
+                      title={`${fp.label} — Stiffness ${fp.stiffness}, Damping ${fp.damping}`}
+                    >
+                      <span
+                        className="inline-block w-1.5 h-1.5 rounded-full mr-1 align-middle"
+                        style={{ backgroundColor: FABRIC_PRESETS[fp.id].accentHex }}
+                      />
+                      {fp.shortLabel}
+                    </span>
+                  ))}
+                </div>
+
+                {/* Optional Local NVIDIA NeDO (zhojyu/nedo) CUDA Sidecar Probe */}
+                <div className="pt-2 border-t border-white/[0.07] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold text-[#D1D5DB]">
+                      NVIDIA NeDO CUDA Bridge (Optional)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={nedoDetecting}
+                      onClick={async () => {
+                        setNedoDetecting(true);
+                        try {
+                          const res = await probeLocalNedoSidecar(nedoUrl);
+                          setNedoStatus(res);
+                        } finally {
+                          setNedoDetecting(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#151C2D] border border-white/10 text-[9.5px] font-semibold text-[#22D3EE] hover:border-[#22D3EE]/50 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-2.5 h-2.5 ${nedoDetecting ? 'animate-spin' : ''}`} />
+                      <span>{nedoDetecting ? 'Checking…' : 'Detect NeDO'}</span>
+                    </button>
+                  </div>
+                  <input
+                    type="url"
+                    value={nedoUrl}
+                    onChange={(e) => setNedoUrl(e.target.value)}
+                    placeholder={DEFAULT_NEDO_SIDECAR_URL}
+                    className="w-full px-2 py-1 rounded bg-[#090C12] border border-white/[0.09] text-[10px] font-mono text-[#D1D5DB] focus:outline-none focus:border-[#22D3EE]"
+                  />
+                  {nedoStatus && (
+                    <div
+                      className={`text-[9.5px] ${
+                        nedoStatus.connected ? 'text-emerald-300' : 'text-[#9CA3AF]'
+                      }`}
+                    >
+                      {nedoStatus.connected
+                        ? `Connected to NeDO (${nedoStatus.device} · ${nedoStatus.checkpoint})`
+                        : nedoStatus.error}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          );
+        })()}
 
         {section === 'muse' && (
           <>

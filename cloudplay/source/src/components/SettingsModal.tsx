@@ -1,4 +1,4 @@
-import { Layers, Palette, SlidersHorizontal, X } from 'lucide-react';
+import { AudioWaveform, Layers, Palette, SlidersHorizontal, X } from 'lucide-react';
 import {
   BRAND_OPTIONS,
   ChameleonLayer,
@@ -12,8 +12,22 @@ interface SettingsModalProps {
   open: boolean;
   settings: SocialUserSettings;
   onChange: (patch: Partial<SocialUserSettings>) => void;
+  queueFadeEnabled: boolean;
+  queueFadeSeconds: number;
+  onQueueFadeEnabledChange: (enabled: boolean) => void;
+  onQueueFadeSecondsChange: (seconds: number) => void;
   onClose: () => void;
 }
+
+const FADE_PRESETS: Array<{ label: string; sec: number }> = [
+  { label: 'Instant (0s)', sec: 0 },
+  { label: '0.25s', sec: 0.25 },
+  { label: '0.5s (Default)', sec: 0.5 },
+  { label: '1s', sec: 1 },
+  { label: '2s', sec: 2 },
+  { label: '4s', sec: 4 },
+  { label: '6s', sec: 6 },
+];
 
 const LAYER_OPTIONS: Array<{ id: ChameleonLayer; label: string; desc: string }> = [
   {
@@ -25,7 +39,16 @@ const LAYER_OPTIONS: Array<{ id: ChameleonLayer; label: string; desc: string }> 
   { id: 'normal', label: 'Normal Layer', desc: 'Standard Z-order with glass transparency' },
 ];
 
-export function SettingsModal({ open, settings, onChange, onClose }: SettingsModalProps) {
+export function SettingsModal({
+  open,
+  settings,
+  onChange,
+  queueFadeEnabled,
+  queueFadeSeconds,
+  onQueueFadeEnabledChange,
+  onQueueFadeSecondsChange,
+  onClose,
+}: SettingsModalProps) {
   if (!open) return null;
   const inTauri = isRunningInTauri();
 
@@ -41,7 +64,7 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
         <div className="px-6 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-display font-semibold text-[#F3F4F6]">
             <SlidersHorizontal className="w-4 h-4 text-[#E08E45]" />
-            <span>Studio, Themes, Chameleon &amp; Safety Settings</span>
+            <span>Studio, Queue Fade, Themes &amp; Chameleon Settings</span>
           </div>
           <button
             type="button"
@@ -54,6 +77,92 @@ export function SettingsModal({ open, settings, onChange, onClose }: SettingsMod
         </div>
 
         <div className="p-6 space-y-6 max-h-[78vh] overflow-y-auto text-xs">
+          {/* Default Queue Fade Time & Instant Skip Settings */}
+          <div className="rounded-xl bg-[#0C0E13] border border-white/[0.09] p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-[#F3F4F6] font-semibold">
+                  <AudioWaveform className="w-3.5 h-3.5 text-[#E08E45]" />
+                  <span>Default Queue Fade Time</span>
+                </div>
+                <div className="text-[#9CA3AF] text-[11px] mt-0.5">
+                  Sets the default fade duration when advancing or clicking tracks in the queue (0.5s default). Turn Fade off anytime below the queue for instant skips.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={queueFadeEnabled}
+                onClick={() => onQueueFadeEnabledChange(!queueFadeEnabled)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+                  queueFadeEnabled
+                    ? 'bg-[#E08E45] border-[#E08E45]'
+                    : 'bg-[#1A1E28] border-white/15'
+                }`}
+                title={queueFadeEnabled ? 'Fade is ON (click to skip instantly)' : 'Fade is OFF (instant skip)'}
+              >
+                <span
+                  className={`inline-block h-4 w-4 rounded-full bg-[#0B0C0E] shadow transition-transform ${
+                    queueFadeEnabled ? 'translate-x-5.5 bg-[#0B0C0E]' : 'translate-x-1 bg-[#9CA3AF]'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#D1D5DB] font-medium">Fade Duration</span>
+                <span className="font-mono tabular-nums font-semibold text-[#E08E45]">
+                  {!queueFadeEnabled
+                    ? 'Fade Off (Instant)'
+                    : queueFadeSeconds <= 0
+                      ? 'Instant (0s)'
+                      : `${queueFadeSeconds}s`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={10}
+                step={0.25}
+                value={queueFadeSeconds}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onQueueFadeSecondsChange(val);
+                  if (val > 0 && !queueFadeEnabled) {
+                    onQueueFadeEnabledChange(true);
+                  }
+                }}
+                className="studio-slider w-full"
+                aria-label="Default queue fade time in seconds"
+              />
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {FADE_PRESETS.map((preset) => {
+                  const isActive = Math.abs(queueFadeSeconds - preset.sec) < 0.01;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        onQueueFadeSecondsChange(preset.sec);
+                        if (preset.sec > 0 && !queueFadeEnabled) {
+                          onQueueFadeEnabledChange(true);
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                        isActive
+                          ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
+                          : 'bg-[#141720] border-white/10 text-[#9CA3AF] hover:text-white hover:border-white/25'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
           {/* Conceptual Motion-Graphic Theme Picker */}
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">

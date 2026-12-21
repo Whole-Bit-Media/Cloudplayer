@@ -359,6 +359,49 @@ export class PlayQueue {
     this.passTracksRemaining = this.upNext.length;
   }
 
+  /**
+   * Jumps directly to a clicked track inside the visible Queue (`upNext` or `past`)
+   * without reshuffling or wiping out the remaining queue order.
+   */
+  jumpToQueuedTrack(track: Track, fallbackPool?: Track[]): void {
+    this.seedManualQueueIfEmpty(fallbackPool);
+    const k = getTrackDedupeKey(track);
+    if (this.current && (this.current.id === track.id || getTrackDedupeKey(this.current) === k)) {
+      return;
+    }
+
+    const idx = this.upNext.findIndex(
+      (t) => t.id === track.id || getTrackDedupeKey(t) === k
+    );
+    if (idx >= 0) {
+      if (this.current) {
+        this.past.push(this.current);
+      }
+      // Keep any tracks skipped over in past history so Back can still reach them
+      if (idx > 0) {
+        for (let i = 0; i < idx; i++) {
+          this.past.push(this.upNext[i]);
+        }
+      }
+      if (this.past.length > 100) {
+        this.past = this.past.slice(-100);
+      }
+      const chosen = this.upNext[idx];
+      this.current = chosen;
+      this.upNext = this.upNext.slice(idx + 1);
+      this.loopsCompleted = 0;
+      if (this.upNext.length === 0 && this.repeatMode === 'all') {
+        this.rebuildUpNext(fallbackPool ?? this.manualQueue, true);
+      } else {
+        this.passTracksRemaining = this.upNext.length;
+      }
+      return;
+    }
+
+    // Track came from Past (or elsewhere): bump cleanly without disturbing Up Next
+    this.bumpAndPlayNow(track, fallbackPool);
+  }
+
   private resolveSourcePool(pool: Track[]): Track[] {
     if (this.selectionLoopTracks && this.selectionLoopTracks.length > 0) {
       return deduplicateTracks(this.selectionLoopTracks);

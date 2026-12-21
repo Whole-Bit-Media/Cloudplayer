@@ -52,24 +52,56 @@ interface SoloPlayRow {
   playCount: number;
 }
 
-function resolveHistoryEntryTrack(entry: HistoryEntry, catalog: Track[]): Track {
+interface CatalogLookupIndex {
+  byId: Map<string, Track>;
+  byMatchKey: Map<string, Track>;
+  byTitleArtist: Map<string, Track>;
+}
+
+function buildCatalogLookupIndex(catalog: Track[]): CatalogLookupIndex {
+  const byId = new Map<string, Track>();
+  const byMatchKey = new Map<string, Track>();
+  const byTitleArtist = new Map<string, Track>();
+  for (let i = 0; i < catalog.length; i++) {
+    const t = catalog[i];
+    if (t.id && !byId.has(t.id)) {
+      byId.set(t.id, t);
+    }
+    if (t.matchKey && !byMatchKey.has(t.matchKey)) {
+      byMatchKey.set(t.matchKey, t);
+    }
+    const taKey = `${(t.title || '').trim().toLowerCase()}::${(t.artist || '').trim().toLowerCase()}`;
+    if (!byTitleArtist.has(taKey)) {
+      byTitleArtist.set(taKey, t);
+    }
+  }
+  return { byId, byMatchKey, byTitleArtist };
+}
+
+function resolveHistoryEntryTrackIndexed(
+  entry: HistoryEntry,
+  index: CatalogLookupIndex
+): Track {
+  const byIdHit = entry.trackId ? index.byId.get(entry.trackId) : undefined;
+  if (byIdHit) return byIdHit;
+
+  const taKey = `${(entry.title || '').trim().toLowerCase()}::${(entry.artist || '').trim().toLowerCase()}`;
+  const byTaHit = index.byTitleArtist.get(taKey);
+  if (byTaHit) return byTaHit;
+
   const mk = computeMatchKey(entry.title, entry.artist).key;
-  const matched = catalog.find(
-    (t) =>
-      t.id === entry.trackId ||
-      (mk && (t.matchKey || computeMatchKey(t.title, t.artist).key) === mk) ||
-      (t.title.toLowerCase() === entry.title.toLowerCase() &&
-        t.artist.toLowerCase() === entry.artist.toLowerCase())
-  );
-  if (matched) return matched;
+  if (mk) {
+    const byMkHit = index.byMatchKey.get(mk);
+    if (byMkHit) return byMkHit;
+  }
 
   return {
-    id: entry.trackId || `solo:${entry.playedAt}`,
+    id: entry.trackId || `history:${entry.playedAt}`,
     sourceId: entry.sourceId || 'local',
     sourceName: entry.sourceId === 'local' ? 'Local File' : entry.sourceId || 'FAZER',
     title: entry.title,
     artist: entry.artist,
-    album: entry.album || 'Solo Session',
+    album: entry.album || 'Listening History',
     durationSec: entry.durationSec,
     matchKey: mk || undefined,
     mediaKind: 'music',
@@ -92,10 +124,14 @@ export function SoloDaysView({
   const [openDateKey, setOpenDateKey] = useState<string | null>(null);
   const [deduplicatePlays, setDeduplicatePlays] = useState(false);
   const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
+  const [visibleRowLimit, setVisibleRowLimit] = useState(120);
   const lastClickedIdxRef = useRef<number | null>(null);
   const [showPlaylistInput, setShowPlaylistInput] = useState(false);
   const [playlistNameDraft, setPlaylistNameDraft] = useState('');
   const [targetPlaylistId, setTargetPlaylistId] = useState('');
+
+  // O(C) lookup maps built once per catalog change — eliminates O(H*C) freeze on large libraries!
+  const catalogIndex = useMemo(() => buildCatalogLookupIndex(catalog), [catalog]);
 
   // Merge every day FAZE was opened with every day that has playback history
   const soloDays = useMemo<SoloDaySummary[]>(() => {
@@ -151,6 +187,7 @@ export function SoloDaysView({
 
   useEffect(() => {
     setSelectedRowIds([]);
+    setVisibleRowLimit(120);
     lastClickedIdxRef.current = null;
     setShowPlaylistInput(false);
     setPlaylistNameDraft('');
@@ -162,7 +199,7 @@ export function SoloDaysView({
       return activeDay.entries.map((entry, i) => ({
         rowId: `${entry.playedAt}:${entry.trackId}:${i}`,
         entry,
-        track: resolveHistoryEntryTrack(entry, catalog),
+        track: resolveHistoryEntryTrackIndexed(entry, catalogIndex),
         playCount: 1,
       }));
     }
@@ -178,13 +215,26 @@ export function SoloDaysView({
         dedup.set(key, {
           rowId: `uniq:${key}`,
           entry,
-          track: resolveHistoryEntryTrack(entry, catalog),
+          track: resolveHistoryEntryTrackIndexed(entry, catalogIndex),
           playCount: 1,
         });
       }
     }
     return Array.from(dedup.values());
-  }, [activeDay, deduplicatePlays, catalog]);
+  }, [activeDay, deduplicatePlays, catalogIndex]);
+
+  const resolveUniqueTracksForDay = (day: SoloDaySummary): Track[] => {
+    const seen = new Set<string>();
+    const list: Track[] = [];
+    for (let i = 0; i < day.entries.length; i++) {
+      const t = resolveHistoryEntryTrackIndexed(day.entries[i], catalogIndex);
+      if (!seen.has(t.id)) {
+        seen.add(t.id);
+        list.push(t);
+      }
+    }
+    return list;
+  };
 
   // Unique deduplicated Track[] for playlist/send actions
   const actionTracks = useMemo<Track[]>(() => {
@@ -218,10 +268,11 @@ export function SoloDaysView({
     }
   };
 
-  // ─── DRILL-DOWN VIEW FOR A SINGLE SOLO DAY ───
+  // ─── DRILL-DOWN VIEW FOR A SINGLE HISTORY DAY ───
   if (activeDay) {
-    const defaultPlName = `Solo · ${activeDay.dateKey}`;
+    const defaultPlName = `History · ${activeDay.dateKey}`;
     const allSelected = dayRows.length > 0 && selectedRowIds.length === dayRows.length;
+    const displayedRows = dayRows.slice(0, visibleRowLimit);
 
     return (
       <div className="space-y-5">
@@ -233,7 +284,7 @@ export function SoloDaysView({
               className="inline-flex items-center gap-1.5 text-xs font-medium text-[#E08E45] hover:text-[#F3B070] transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Back to Solo Days</span>
+              <span>Back to History</span>
             </button>
             <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
               {formatFriendlyDateKey(activeDay.dateKey)}
@@ -440,7 +491,7 @@ export function SoloDaysView({
             </div>
           ) : (
             <div className="divide-y divide-white/[0.05]">
-              {dayRows.map((row, idx) => {
+              {displayedRows.map((row, idx) => {
                 const isSelected = selectedRowIds.includes(row.rowId);
                 return (
                   <div
@@ -537,38 +588,36 @@ export function SoloDaysView({
               })}
             </div>
           )}
+          {dayRows.length > visibleRowLimit && (
+            <div className="p-3 border-t border-white/[0.06] text-center">
+              <button
+                type="button"
+                onClick={() => setVisibleRowLimit((n) => n + 150)}
+                className="px-3.5 py-1.5 rounded-lg bg-[#181B22] border border-white/10 text-xs text-[#D1D5DB] hover:border-[#E08E45] hover:text-white transition-colors"
+              >
+                Show more ({dayRows.length - visibleRowLimit} remaining)
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
   }
 
-  // ─── TOP-LEVEL SOLO DAYS LIST ───
+  // ─── TOP-LEVEL HISTORY DAYS LIST ───
   return (
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-display font-semibold text-[#F3F4F6]">
-          Solo — Days You Opened FAZE
+          History — Listening Log by Day
         </h1>
         <p className="text-xs text-[#9CA3AF] mt-0.5">
-          Every day you opened FAZE and what was played that day, whether you made any playlists or not. Drill into any day to turn it into a playlist or send tracks to another FAZE user.
+          Every day you listened in FAZE and what was played that day, whether you made playlists or not. Open any day to turn it into a playlist or send tracks to another FAZE user.
         </p>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
         {soloDays.map((day) => {
-          const uniqueTracksForDay = (() => {
-            const seen = new Set<string>();
-            const list: Track[] = [];
-            for (const entry of day.entries) {
-              const t = resolveHistoryEntryTrack(entry, catalog);
-              if (!seen.has(t.id)) {
-                seen.add(t.id);
-                list.push(t);
-              }
-            }
-            return list;
-          })();
-
           return (
             <div
               key={day.dateKey}
@@ -608,13 +657,16 @@ export function SoloDaysView({
 
               <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
                 <div className="flex items-center gap-1.5">
-                  {uniqueTracksForDay.length > 0 && (
+                  {day.entries.length > 0 && (
                     <>
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onCreatePlaylistFromTracks(`Solo · ${day.dateKey}`, uniqueTracksForDay);
+                          onCreatePlaylistFromTracks(
+                            `History · ${day.dateKey}`,
+                            resolveUniqueTracksForDay(day)
+                          );
                         }}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[11px] text-[#D1D5DB] hover:border-[#E08E45] hover:text-white"
                         title="Create playlist from this day"
@@ -626,7 +678,7 @@ export function SoloDaysView({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSendTracksToFaze(uniqueTracksForDay);
+                          onSendTracksToFaze(resolveUniqueTracksForDay(day));
                         }}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 border border-emerald-400/35 text-[11px] text-emerald-300 hover:bg-emerald-500/25"
                         title="Send tracks from this day (respects recipient limit)"

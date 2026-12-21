@@ -1235,9 +1235,25 @@ export class CloudPlayer {
     await this.playWithFallback(track, options?.crossfade, options?.startAt);
   }
 
+  async playFromQueue(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
+    if (track.mediaKind === 'image') return;
+    if (this.isMusicCurrentlyPlaying() && this.isAnyVideoTrack(track)) {
+      await this.playVideoAlongsideMusic(track);
+      return;
+    }
+    const pool = this.getActivePool();
+    if (this.isAnyVideoTrack(track)) {
+      this.applySavedVideoLoopDefaultsForPrimary(pool);
+    }
+    this.queue.jumpToQueuedTrack(track, pool);
+    this.syncDeckLoopState();
+    this.notify();
+    await this.playWithFallback(track, options?.crossfade, options?.startAt ?? 0);
+  }
+
   /**
    * Bumps a track selected from search into the active playback slot while keeping
-   * the existing queue, mode, and loop settings completely intact, and crossfades smoothly into it.
+   * the existing queue, mode, and loop settings completely intact, honoring the Fade toggle.
    */
   async bumpAndFadeToTrack(track: Track): Promise<void> {
     if (track.mediaKind === 'image') return;
@@ -1252,7 +1268,7 @@ export class CloudPlayer {
     this.queue.bumpAndPlayNow(track, pool);
     this.syncDeckLoopState();
     this.notify();
-    await this.playWithFallback(track, true, 0);
+    await this.playWithFallback(track, this.audio.getSnapshot().crossfadeEnabled, 0);
   }
 
   /**
@@ -1479,7 +1495,8 @@ export class CloudPlayer {
     this.pendingResumePositionSec = 0;
     this.pendingResumeDurationSec = primary.durationSec ?? 0;
     const audioSnap = this.audio.getSnapshot();
-    const shouldFade = Boolean(crossfade ?? audioSnap.crossfadeEnabled);
+    const shouldFade =
+      Boolean(crossfade ?? audioSnap.crossfadeEnabled) && audioSnap.crossfadeSeconds >= 0.05;
     const fadeSec = shouldFade ? audioSnap.crossfadeSeconds : 0;
 
     // YouTube video or selected YouTube playlist track
@@ -1560,7 +1577,7 @@ export class CloudPlayer {
           this.activeDirectVideoTrack = candidate;
         }
         await this.audio.play(res.url, {
-          crossfade,
+          crossfade: shouldFade,
           startAt,
           revokeOnCleanup: res.revokeOnCleanup,
           isLiveStream: res.isLiveStream ?? candidate.isLiveStream,

@@ -273,6 +273,7 @@ export const PartiCurtain: React.FC<PartiCurtainProps> = ({
             playing={playing}
             mode={isFull ? 'parti-full' : 'parti-half'}
             fullStageVariant={fullVariant}
+            currentTrack={currentTrack}
             primaryActor={{
               id: 'user-stage',
               label: userAvatar.displayName,

@@ -1,6 +1,7 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
+  AudioWaveform,
   Bell,
   BellRing,
   Check,
@@ -293,7 +294,7 @@ import {
 import { updateProxyRoomSceneState } from './visualizers/pluginsSocial3d';
 import { VisualizerQuality } from './visualizers/types';
 
-type AppTab = 'library' | 'queue' | 'visualizer' | 'sources' | 'jams' | 'images' | 'dossier' | 'repo';
+type AppTab = 'library' | 'visualizer' | 'sources' | 'jams' | 'images' | 'dossier' | 'repo';
 
 const IS_TAURI_DESKTOP =
   typeof window !== 'undefined' &&
@@ -361,11 +362,23 @@ export default function App() {
       const initialVol = !isCalibratedV2 && Math.abs(saved.volume - 0.8) < 0.01 ? 0.68 : saved.volume;
       player.setVolume(initialVol);
     }
-    if (typeof saved.crossfadeEnabled === 'boolean') {
-      player.setCrossfadeEnabled(saved.crossfadeEnabled);
-    }
-    if (typeof saved.crossfadeSeconds === 'number') {
-      player.setCrossfadeSeconds(saved.crossfadeSeconds);
+    const isQueueFadeV2 = saved.queueFadeVersion === 2;
+    const initialFadeEnabled =
+      typeof saved.crossfadeEnabled === 'boolean' ? saved.crossfadeEnabled : true;
+    const initialFadeSeconds =
+      typeof saved.crossfadeSeconds === 'number'
+        ? !isQueueFadeV2 && saved.crossfadeSeconds === 6
+          ? 0.5
+          : saved.crossfadeSeconds
+        : 0.5;
+    player.setCrossfadeEnabled(initialFadeEnabled);
+    player.setCrossfadeSeconds(initialFadeSeconds);
+    if (!isQueueFadeV2) {
+      saveSettings({
+        crossfadeEnabled: initialFadeEnabled,
+        crossfadeSeconds: initialFadeSeconds,
+        queueFadeVersion: 2,
+      });
     }
     if (isCalibratedV2 && Array.isArray(saved.eqGains) && saved.eqGains.length === 10) {
       engine.setEqGains(saved.eqGains);
@@ -944,6 +957,30 @@ export default function App() {
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>(() => [...history.list()]);
   const [historyCount, setHistoryCount] = useState(() => history.list().length);
   const [notice, setNotice] = useState<PlayerNotice | null>(null);
+  const [queueFlash, setQueueFlash] = useState<{ label: string; count: number; id: number } | null>(null);
+  const queueFlashTimerRef = useRef<number | null>(null);
+  const queueListScrollRef = useRef<HTMLDivElement | null>(null);
+  const triggerQueueFlash = useCallback((label: string, count: number) => {
+    const id = Date.now();
+    setQueueFlash({ label, count, id });
+    if (queueListScrollRef.current) {
+      queueListScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    if (queueFlashTimerRef.current !== null) {
+      window.clearTimeout(queueFlashTimerRef.current);
+    }
+    queueFlashTimerRef.current = window.setTimeout(() => {
+      setQueueFlash((cur) => (cur?.id === id ? null : cur));
+      queueFlashTimerRef.current = null;
+    }, 2600);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (queueFlashTimerRef.current !== null) {
+        window.clearTimeout(queueFlashTimerRef.current);
+      }
+    };
+  }, []);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [draggingTrackTitle, setDraggingTrackTitle] = useState<string | null>(null);
   const dragOverlayTimerRef = useRef<number | null>(null);
@@ -4344,7 +4381,8 @@ export default function App() {
       eqCalibrationVersion: 2,
       volume: 0.68,
       crossfadeEnabled: true,
-      crossfadeSeconds: 6,
+      crossfadeSeconds: 0.5,
+      queueFadeVersion: 2,
     });
     showNotice('Extended Mixdown reset to Balanced standard');
   }, [player, showNotice]);
@@ -5195,11 +5233,20 @@ export default function App() {
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
-            className="lg:hidden inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] px-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#D1D5DB] hover:text-white active:scale-95 transition-transform shrink-0"
+            className={`relative lg:hidden inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] px-2 rounded-lg border active:scale-95 transition-all shrink-0 ${
+              queueFlash
+                ? 'bg-[#E08E45]/25 border-[#E08E45] text-white ring-2 ring-[#E08E45]/60 shadow-[0_0_16px_rgba(224,142,69,0.5)]'
+                : 'bg-[#171A21] border-white/[0.08] text-[#D1D5DB] hover:text-white'
+            }`}
             aria-label="Open Queue & Sources"
             title="Open Queue & Connected Sources"
           >
             <ListMusic className="w-4 h-4 text-[#E08E45]" />
+            {queueFlash && (
+              <span className="absolute -top-1.5 -right-1.5 px-1.5 py-0.2 rounded-full bg-emerald-400 text-[#0B0C0E] font-mono text-[9px] font-bold shadow">
+                +{queueFlash.count}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -5574,17 +5621,14 @@ export default function App() {
               className={`${
                 mobileDrawerOpen
                   ? 'fixed inset-y-0 left-0 z-50 w-[min(320px,86vw)] flex shadow-2xl pt-safe pb-safe border-r border-white/[0.08]'
-                  : activeTab === 'queue'
-                    ? 'flex-1 w-full flex px-4 py-3 gap-3'
-                    : 'hidden'
-              } lg:static lg:z-auto lg:flex ${activeTab === 'queue' && !mobileDrawerOpen ? 'min-w-0 flex-1' : 'shrink-0'} fazer-rail flex-col overflow-hidden ${
+                  : 'hidden'
+              } lg:static lg:z-auto lg:flex shrink-0 fazer-rail flex-col overflow-hidden ${
                 libraryViewLayout === 'split'
                   ? 'lg:w-52 xl:w-[236px] lg:rounded-xl lg:border lg:border-white/[0.08] px-3 py-3 gap-3'
                   : 'lg:w-60 xl:w-64 2xl:w-[292px] border-r border-white/[0.07] px-3.5 py-3.5 gap-3.5'
               }`}
             >
               {/* Mobile Drawer Close Header */}
-              {mobileDrawerOpen && (
               <div className="flex lg:hidden items-center justify-between pb-2 border-b border-white/[0.07] shrink-0">
                 <span className="text-sm font-display font-semibold text-[#F3F4F6]">
                   Queue &amp; Sources
@@ -5598,10 +5642,9 @@ export default function App() {
                   <X className="w-4 h-4" />
                 </button>
               </div>
-              )}
 
               {/* Connected Sources (Shown on Mobile/Tablet Drawer & Laptop < xl — xl+ Desktop hosts Connected Sources at top of Right Studio Rail) */}
-              <section className={`space-y-2.5 shrink-0 xl:hidden ${activeTab === 'queue' && !mobileDrawerOpen ? 'hidden lg:block' : ''}`}>
+              <section className="space-y-2.5 shrink-0 xl:hidden">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
                     Connected Sources
@@ -5791,14 +5834,25 @@ export default function App() {
               if (queueDragOver) setQueueDragOver(false);
             }}
             onDrop={handleDropTrackOnSmallQueue}
-            className={`space-y-2.5 flex-1 min-h-0 flex flex-col pt-3 border-t border-white/[0.07] lg:pt-0 lg:border-t-0 rounded-lg transition-colors ${
-              queueDragOver ? 'bg-[#E08E45]/10 ring-1 ring-[#E08E45] p-2 -mx-1' : ''
+            className={`space-y-2.5 flex-1 min-h-0 flex flex-col pt-3 border-t border-white/[0.07] lg:pt-0 lg:border-t-0 rounded-lg transition-all duration-300 ${
+              queueDragOver
+                ? 'bg-[#E08E45]/10 ring-1 ring-[#E08E45] p-2 -mx-1'
+                : queueFlash
+                  ? 'bg-[#E08E45]/[0.08] ring-2 ring-[#E08E45]/75 p-2 -mx-1 shadow-[0_0_24px_rgba(224,142,69,0.25)]'
+                  : ''
             }`}
           >
             <div className="flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <h2 className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
-                  Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
+                <h2 className="text-xs font-display font-semibold text-[#F3F4F6] truncate flex items-center gap-1.5">
+                  <span>
+                    Queue <span className="font-mono tabular-nums text-[#6B7280]">({queueSnap.upNext.length})</span>
+                  </span>
+                  {queueFlash && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-400/20 border border-emerald-400/50 text-[10px] font-mono font-semibold text-emerald-300 animate-pulse shrink-0">
+                      +{queueFlash.count}
+                    </span>
+                  )}
                 </h2>
                 {/* Single Graphic-Switching Queue Shuffle Button (2 of 2 shuffle places) */}
                 <button
@@ -5975,87 +6029,95 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1 select-none">
+              <div
+                ref={queueListScrollRef}
+                className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1 select-none"
+              >
                 {queueSnap.past.slice(-3).map((t, i) => {
                   const isQSelected = selectedQueueIdSet.has(t.id);
                   const origin = getTrackOriginLabel(t);
                   return (
                     <div
                       key={`qp-${t.id}-${i}`}
-                      draggable={!isQSelected}
-                      onDragStart={(e) => {
-                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
-                          e.preventDefault();
-                          return;
-                        }
-                        setActiveDraggedTrack(t, 'queue');
-                        const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                        e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                        e.dataTransfer.setData('text/plain', payload);
-                      }}
-                      onDragEnd={() => {
-                        clearActiveDraggedTrack();
-                        setDraggingTrackTitle(null);
-                      }}
                       onClick={(e) => {
                         if (handleQueueRowSelect(e, t, false)) return;
                         if ((e.target as HTMLElement)?.closest('button, input, a')) return;
                         queueSelectionAnchorRef.current = t.id;
-                        void player.playTrack(t);
+                        if (selectedQueueTracks.length > 0) {
+                          setSelectedQueueIds([]);
+                        }
+                        void player.playFromQueue(t);
                       }}
                       onContextMenu={(e) => handleOpenQueueContextMenu(e, t)}
-                      title="Click to play · Shift/Ctrl+Click to multi-select · Right-click for menu"
-                      className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-md transition-colors cursor-pointer ${
+                      title="Click anywhere to replay · Drag handle to move · Shift/Ctrl+Click to select · Right-click for menu"
+                      className={`group flex items-center gap-1.5 px-1.5 py-1.5 rounded-md transition-colors cursor-pointer ${
                         isQSelected
                           ? 'bg-[#E08E45]/20 ring-1 ring-[#E08E45]/60 opacity-100'
-                          : 'hover:bg-white/[0.04] opacity-70'
+                          : 'hover:bg-[#E08E45]/12 active:bg-[#E08E45]/20 opacity-75 hover:opacity-100'
                       }`}
                     >
-                      <input
-                        type="checkbox"
-                        checked={isQSelected}
+                      <span
+                        draggable={!isQSelected}
+                        onDragStart={(e) => {
+                          e.stopPropagation();
+                          setActiveDraggedTrack(t, 'queue');
+                          const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
+                          try {
+                            e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                            e.dataTransfer.setData('text/plain', payload);
+                          } catch {
+                            // activeDraggedTrack carries drag reliably
+                          }
+                        }}
+                        onDragEnd={() => {
+                          clearActiveDraggedTrack();
+                          setDraggingTrackTitle(null);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="p-0.5 text-[#4B5563] hover:text-[#9CA3AF] cursor-grab active:cursor-grabbing shrink-0"
+                        title="Drag to playlist"
+                      >
+                        <GripVertical className="w-3 h-3" />
+                      </span>
+                      <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleQueueRowSelect(e, t, true);
+                          queueSelectionAnchorRef.current = t.id;
+                          if (selectedQueueTracks.length > 0) setSelectedQueueIds([]);
+                          void player.playFromQueue(t);
                         }}
-                        onChange={() => {}}
-                        aria-label={`Select ${t.title}`}
-                        className={`accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
-                          isQSelected || selectedQueueTracks.length > 0
-                            ? 'opacity-100'
-                            : 'opacity-0 group-hover:opacity-100'
-                        }`}
-                      />
+                        className="w-5 h-5 rounded-full flex items-center justify-center text-[#9CA3AF] group-hover:text-[#0B0C0E] group-hover:bg-[#E08E45] transition-colors shrink-0"
+                        title={`Play "${t.title}"`}
+                        aria-label={`Play ${t.title}`}
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current ml-0.5" />
+                      </button>
                       <div className="flex-1 min-w-0 text-left">
                         <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
-                        <div className="text-xs text-[#9CA3AF] truncate">{t.title}</div>
-                        <div className="text-[10px] text-[#6B7280] truncate flex items-center gap-1">
-                          <button
-                            type="button"
-                            draggable={false}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setMobileDrawerOpen(false);
-                              handleVisitArtist(t.artist, null);
-                            }}
-                            className="hover:text-[#E08E45] hover:underline truncate"
-                          >
-                            {t.artist}
-                          </button>
-                          <span>·</span>
-                          <button
-                            type="button"
-                            draggable={false}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => handleGoToTrackAlbum(t, e)}
-                            className="hover:text-[#E08E45] hover:underline truncate"
-                          >
-                            {origin.primary}
-                          </button>
+                        <div className="text-xs text-[#D1D5DB] group-hover:text-white truncate">
+                          {t.title}
+                        </div>
+                        <div className="text-[10px] text-[#6B7280] group-hover:text-[#9CA3AF] truncate">
+                          {t.artist} · {origin.primary}
                         </div>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={isQSelected}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleQueueRowSelect(e, t, true);
+                          }}
+                          onChange={() => {}}
+                          aria-label={`Select ${t.title}`}
+                          className={`accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
+                            isQSelected || selectedQueueTracks.length > 0
+                              ? 'opacity-100'
+                              : 'opacity-0 group-hover:opacity-100'
+                          }`}
+                        />
                         <button
                           type="button"
                           onClick={(e) => {
@@ -6202,26 +6264,6 @@ export default function App() {
                   return (
                     <div
                       key={`q-${t.id}-${i}`}
-                      draggable={!isQSelected}
-                      onDragStart={(e) => {
-                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
-                          e.preventDefault();
-                          return;
-                        }
-                        setActiveDraggedTrack(t, 'queue');
-                        const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                        try {
-                          e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                          e.dataTransfer.setData('text/plain', payload);
-                          e.dataTransfer.effectAllowed = 'copyMove';
-                        } catch {
-                          // activeDraggedTrack carries drag reliably
-                        }
-                      }}
-                      onDragEnd={() => {
-                        clearActiveDraggedTrack();
-                        setDraggingTrackTitle(null);
-                      }}
                       onClick={(e) => {
                         if (handleQueueRowSelect(e, t, false)) return;
                         if ((e.target as HTMLElement)?.closest('button, input, a')) return;
@@ -6229,62 +6271,81 @@ export default function App() {
                         if (selectedQueueTracks.length > 0) {
                           setSelectedQueueIds([]);
                         }
-                        void player.playTrack(t);
+                        void player.playFromQueue(t);
                       }}
                       onContextMenu={(e) => handleOpenQueueContextMenu(e, t)}
-                      title="Click to play · Shift/Ctrl+Click or check to multi-select · Right-click for actions"
-                      className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-md transition-colors cursor-pointer ${
+                      title="Click anywhere to play · Drag handle to move · Shift/Ctrl+Click to multi-select · Right-click for artist/album/menu"
+                      className={`group flex items-center gap-1.5 px-1.5 py-1.5 rounded-md transition-colors cursor-pointer ${
                         isQSelected
                           ? 'bg-[#E08E45]/20 ring-1 ring-[#E08E45]/60'
-                          : 'hover:bg-white/[0.04]'
+                          : 'hover:bg-[#E08E45]/12 active:bg-[#E08E45]/20'
                       }`}
                     >
-                      <input
-                        type="checkbox"
-                        checked={isQSelected}
+                      <span
+                        draggable={!isQSelected}
+                        onDragStart={(e) => {
+                          e.stopPropagation();
+                          setActiveDraggedTrack(t, 'queue');
+                          const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
+                          try {
+                            e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+                            e.dataTransfer.setData('text/plain', payload);
+                            e.dataTransfer.effectAllowed = 'copyMove';
+                          } catch {
+                            // activeDraggedTrack carries drag reliably
+                          }
+                        }}
+                        onDragEnd={() => {
+                          clearActiveDraggedTrack();
+                          setDraggingTrackTitle(null);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="p-0.5 text-[#4B5563] hover:text-[#9CA3AF] cursor-grab active:cursor-grabbing shrink-0"
+                        title="Drag to playlist"
+                      >
+                        <GripVertical className="w-3 h-3" />
+                      </span>
+                      <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleQueueRowSelect(e, t, true);
+                          queueSelectionAnchorRef.current = t.id;
+                          if (selectedQueueTracks.length > 0) setSelectedQueueIds([]);
+                          void player.playFromQueue(t);
                         }}
-                        onChange={() => {}}
-                        aria-label={`Select ${t.title}`}
-                        className={`accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
-                          isQSelected || selectedQueueTracks.length > 0
-                            ? 'opacity-100'
-                            : 'opacity-0 group-hover:opacity-100'
-                        }`}
-                      />
+                        className="w-5 h-5 rounded-full flex items-center justify-center text-[#6B7280] group-hover:text-[#0B0C0E] group-hover:bg-[#E08E45] transition-colors shrink-0"
+                        title={`Play "${t.title}"`}
+                        aria-label={`Play ${t.title}`}
+                      >
+                        <span className="font-mono text-[10px] tabular-nums group-hover:hidden">
+                          {i + 1}
+                        </span>
+                        <Play className="w-2.5 h-2.5 fill-current ml-0.5 hidden group-hover:block" />
+                      </button>
                       <div className="flex-1 min-w-0 text-left">
-                        <div className="text-xs text-[#E5E7EB] truncate">{t.title}</div>
-                        <div className="text-[11px] text-[#6B7280] truncate flex items-center gap-1 min-w-0">
-                          <button
-                            type="button"
-                            draggable={false}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setMobileDrawerOpen(false);
-                              handleVisitArtist(t.artist, null);
-                            }}
-                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                            title={`Go to artist: ${t.artist}`}
-                          >
-                            {t.artist}
-                          </button>
-                          <span className="shrink-0" aria-hidden="true">·</span>
-                          <button
-                            type="button"
-                            draggable={false}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => handleGoToTrackAlbum(t, e)}
-                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                            title={`Open album: ${t.album || origin.primary}`}
-                          >
-                            {origin.primary}
-                          </button>
+                        <div className="text-xs text-[#E5E7EB] group-hover:text-white font-medium truncate">
+                          {t.title}
+                        </div>
+                        <div className="text-[11px] text-[#6B7280] group-hover:text-[#9CA3AF] truncate">
+                          {t.artist} · {origin.primary}
                         </div>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={isQSelected}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleQueueRowSelect(e, t, true);
+                          }}
+                          onChange={() => {}}
+                          aria-label={`Select ${t.title}`}
+                          className={`accent-[#E08E45] rounded cursor-pointer shrink-0 transition-opacity ${
+                            isQSelected || selectedQueueTracks.length > 0
+                              ? 'opacity-100'
+                              : 'opacity-0 group-hover:opacity-100'
+                          }`}
+                        />
                         <button
                           type="button"
                           onClick={(e) => {
@@ -6324,6 +6385,65 @@ export default function App() {
                 )}
               </div>
             )}
+
+            {/* Queue Fade On/Off Toggle directly below the Queue list (ON by default) */}
+            <div className="shrink-0 pt-2 border-t border-white/[0.07] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <AudioWaveform
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    audioSnap.crossfadeEnabled ? 'text-[#E08E45]' : 'text-[#6B7280]'
+                  }`}
+                />
+                <span className="text-[11px] font-medium text-[#D1D5DB] truncate">
+                  Queue Fade
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="px-1.5 py-0.5 rounded bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] font-mono text-[10px] tabular-nums text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors shrink-0"
+                  title="Change default queue fade time in Settings"
+                >
+                  {audioSnap.crossfadeEnabled
+                    ? audioSnap.crossfadeSeconds <= 0
+                      ? '0s'
+                      : `${audioSnap.crossfadeSeconds}s`
+                    : 'Instant'}
+                </button>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={audioSnap.crossfadeEnabled}
+                onClick={() => {
+                  const next = !audioSnap.crossfadeEnabled;
+                  player.setCrossfadeEnabled(next);
+                  saveSettings({ crossfadeEnabled: next, queueFadeVersion: 2 });
+                  showNotice(
+                    next
+                      ? `Queue Fade ON (${audioSnap.crossfadeSeconds}s)`
+                      : 'Queue Fade OFF — skipping cuts immediately'
+                  );
+                }}
+                className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full border transition-colors ${
+                  audioSnap.crossfadeEnabled
+                    ? 'bg-[#E08E45] border-[#E08E45]'
+                    : 'bg-[#171A21] border-white/15'
+                }`}
+                title={
+                  audioSnap.crossfadeEnabled
+                    ? `Fade ON (${audioSnap.crossfadeSeconds}s) — click to turn OFF for instant skip`
+                    : 'Fade OFF (instant skip) — click to turn Fade ON'
+                }
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full shadow transition-transform ${
+                    audioSnap.crossfadeEnabled
+                      ? 'translate-x-5 bg-[#0B0C0E]'
+                      : 'translate-x-0.5 bg-[#9CA3AF]'
+                  }`}
+                />
+              </button>
+            </div>
           </section>
 
           {/* Queue Scope: Shuffle Toggle + Multi-Genre Portal Sonic Chooser */}
@@ -6402,7 +6522,7 @@ export default function App() {
 
         {/* Primary View Stage */}
         <main
-          className={`${activeTab === 'queue' ? 'hidden lg:flex' : 'flex'} flex-1 min-w-0 flex-col overflow-hidden ${
+          className={`flex-1 min-w-0 flex flex-col overflow-hidden ${
             activeTab === 'library' || activeTab === 'images'
               ? ''
               : libraryViewLayout === 'split'
@@ -6435,12 +6555,17 @@ export default function App() {
                   return;
                 }
                 void player.bumpAndFadeToTrack(track);
-                showNotice(`Fading to "${track.title}" (bumped in queue)`);
+                showNotice(
+                  audioSnap.crossfadeEnabled && audioSnap.crossfadeSeconds >= 0.05
+                    ? `Fading to "${track.title}" (bumped in queue)`
+                    : `Playing "${track.title}" (bumped in queue)`
+                );
               }}
               onQueueSearchTrackNext={(track) => {
                 if (track.mediaKind === 'image') return;
                 player.queueUpNext(track);
                 setQueueSnap(player.getQueueSnapshot());
+                triggerQueueFlash(track.title, 1);
                 showNotice(`Queued "${track.title}" up next`);
               }}
               activePlaylist={activeTab === 'images' ? null : activePlaylist}
@@ -6476,9 +6601,24 @@ export default function App() {
                   ? player.playTrackInList(t, contextList)
                   : player.playTrack(t))
               }
-              onPlayAll={(list) => {
+              onPlayAll={(list, meta) => {
                 const audioOnly = list.filter((t) => isQueueMusicTrack(t));
-                void player.playTrackList(audioOnly.length > 0 ? audioOnly : list, 0);
+                const target = audioOnly.length > 0 ? audioOnly : list;
+                if (target.length === 0) return;
+                void player.playTrackList(target, 0);
+                const label = meta?.label || target[0]?.album || 'Selection';
+                const kindLabel =
+                  meta?.kind === 'album'
+                    ? `album "${label}"`
+                    : meta?.kind === 'artist'
+                      ? `${label}`
+                      : meta?.kind === 'playlist'
+                        ? `playlist "${label}"`
+                        : `"${label}"`;
+                triggerQueueFlash(label, target.length);
+                showNotice(
+                  `Sent ${kindLabel} to Queue (${target.length} ${target.length === 1 ? 'track' : 'tracks'}) · Playing "${target[0].title}"`
+                );
               }}
               onDeletePlaylist={(id) => {
                 playlists.delete(id);
@@ -6932,9 +7072,14 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => void player.next()}
+              onClick={(e) => void player.next(e.shiftKey ? false : undefined)}
               className="p-1.5 rounded-full text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
               aria-label="Next track"
+              title={
+                audioSnap.crossfadeEnabled
+                  ? `Next track (${audioSnap.crossfadeSeconds}s fade · Shift+Click to cut immediately)`
+                  : 'Next track (instant skip)'
+              }
             >
               <SkipForward className="w-4 h-4 fill-current" />
             </button>
@@ -7030,28 +7175,28 @@ export default function App() {
                   checked={audioSnap.crossfadeEnabled}
                   onChange={(e) => {
                     player.setCrossfadeEnabled(e.target.checked);
-                    saveSettings({ crossfadeEnabled: e.target.checked });
+                    saveSettings({ crossfadeEnabled: e.target.checked, queueFadeVersion: 2 });
                   }}
                   className="accent-[#E08E45]"
                 />
-                <span>Crossfade</span>
+                <span>Fade</span>
               </label>
               <input
                 type="range"
-                min={1}
+                min={0}
                 max={15}
-                step={0.5}
+                step={0.25}
                 value={audioSnap.crossfadeSeconds}
                 onChange={(e) => {
                   const sec = Number(e.target.value);
                   player.setCrossfadeSeconds(sec);
-                  saveSettings({ crossfadeSeconds: sec });
+                  saveSettings({ crossfadeSeconds: sec, queueFadeVersion: 2 });
                 }}
                 className="studio-slider w-14"
-                aria-label="Crossfade duration seconds"
+                aria-label="Queue fade duration seconds"
               />
-              <span className="font-mono tabular-nums text-[10px] w-6 text-[#D1D5DB]">
-                {audioSnap.crossfadeSeconds}s
+              <span className="font-mono tabular-nums text-[10px] w-8 text-[#D1D5DB]">
+                {audioSnap.crossfadeSeconds <= 0 ? '0s' : `${audioSnap.crossfadeSeconds}s`}
               </span>
             </div>
 
@@ -7415,6 +7560,7 @@ export default function App() {
           onPlayTrack={(t, list) =>
             void (list && list.length > 0 ? player.playTrackInList(t, list) : player.playTrack(t))
           }
+          onPlayFromQueue={(t) => void player.playFromQueue(t)}
           onGoToAlbum={(t) => handleGoToTrackAlbum(t)}
           onTrackContextMenu={handleOpenQueueContextMenu}
           onRemoveTrackFromQueue={(t) => handleRemoveTracksFromQueue([t])}
@@ -7464,11 +7610,11 @@ export default function App() {
           }}
           onCrossfadeToggle={(enabled) => {
             player.setCrossfadeEnabled(enabled);
-            saveSettings({ crossfadeEnabled: enabled });
+            saveSettings({ crossfadeEnabled: enabled, queueFadeVersion: 2 });
           }}
           onCrossfadeSecondsChange={(sec) => {
             player.setCrossfadeSeconds(sec);
-            saveSettings({ crossfadeSeconds: sec });
+            saveSettings({ crossfadeSeconds: sec, queueFadeVersion: 2 });
           }}
           onOpenAddToMenu={handleOpenAddToMenu}
           onUpdateFurniture={handleUpdateFurniture}
@@ -7742,6 +7888,16 @@ export default function App() {
         open={settingsOpen}
         settings={socialSettings}
         onChange={handleUpdateSocialSettings}
+        queueFadeEnabled={audioSnap.crossfadeEnabled}
+        queueFadeSeconds={audioSnap.crossfadeSeconds}
+        onQueueFadeEnabledChange={(enabled) => {
+          player.setCrossfadeEnabled(enabled);
+          saveSettings({ crossfadeEnabled: enabled, queueFadeVersion: 2 });
+        }}
+        onQueueFadeSecondsChange={(sec) => {
+          player.setCrossfadeSeconds(sec);
+          saveSettings({ crossfadeSeconds: sec, queueFadeVersion: 2 });
+        }}
         onClose={() => setSettingsOpen(false)}
       />
 
@@ -8569,9 +8725,9 @@ export default function App() {
             {(
               [
                 ['library', 'Library', Library],
-                ['queue', 'Queue', ListMusic],
                 ['visualizer', 'Visuals', Sparkles],
                 ['jams', 'Jams', Radio],
+                ['sources', 'Sources', Headphones],
               ] as const
             ).map(([id, label, Icon]) => {
               const active = activeTab === id;
@@ -8591,11 +8747,6 @@ export default function App() {
                     <Icon className="w-5 h-5" />
                     {id === 'jams' && activeJam && (
                       <span className="w-2 h-2 rounded-full bg-emerald-400 absolute -top-0.5 -right-1" />
-                    )}
-                    {id === 'queue' && (queueSnap.manualQueue.length + queueSnap.upNext.length) > 0 && (
-                      <span className="px-1 min-w-[16px] h-4 rounded-full bg-[#E08E45] text-[#0B0C0E] text-[9px] font-bold leading-4 text-center absolute -top-1.5 -right-2.5">
-                        {(queueSnap.manualQueue.length + queueSnap.upNext.length)}
-                      </span>
                     )}
                   </span>
                   <span className="text-[10px] font-medium tracking-tight">{label}</span>
@@ -8677,17 +8828,13 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setActiveTab('sources');
                   setMobileMoreOpen(false);
+                  setMobileDrawerOpen(true);
                 }}
-                className={`min-h-[48px] px-3.5 rounded-xl border flex items-center gap-2.5 font-medium ${
-                  activeTab === 'sources'
-                    ? 'bg-[#E08E45]/15 border-[#E08E45]/50 text-[#E08E45]'
-                    : 'bg-[#171B24] border-white/[0.08] text-[#E5E7EB]'
-                }`}
+                className="min-h-[48px] px-3.5 rounded-xl bg-[#171B24] border border-white/[0.08] text-[#E5E7EB] flex items-center gap-2.5 font-medium"
               >
-                <Headphones className="w-4 h-4 text-[#E08E45] shrink-0" />
-                <span>Sources</span>
+                <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <span>Queue &amp; Play Mode</span>
               </button>
               <button
                 type="button"
@@ -8936,11 +9083,11 @@ export default function App() {
         }}
         onCrossfadeToggle={(enabled) => {
           player.setCrossfadeEnabled(enabled);
-          saveSettings({ crossfadeEnabled: enabled });
+          saveSettings({ crossfadeEnabled: enabled, queueFadeVersion: 2 });
         }}
         onCrossfadeSecondsChange={(sec) => {
           player.setCrossfadeSeconds(sec);
-          saveSettings({ crossfadeSeconds: sec });
+          saveSettings({ crossfadeSeconds: sec, queueFadeVersion: 2 });
         }}
         onSpeedChange={(spd) => player.setPlaybackSpeed(spd)}
         onToneShiftChange={(tone) => player.setToneShift(tone)}
@@ -9228,19 +9375,33 @@ export default function App() {
         />
       )}
 
-      {/* Subtle Toast Notification */}
+      {/* Toast Notification */}
       {notice && (
         <div
           role="status"
-          className={`fixed bottom-24 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-2rem)] text-center rounded-lg px-4 py-2.5 text-xs font-medium shadow-xl border ${
+          className={`fixed bottom-24 left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] rounded-xl px-4 py-2.5 text-xs font-medium shadow-2xl border flex items-center gap-2.5 ${
             notice.tone === 'error'
-              ? 'bg-[#241214] border-red-500/30 text-red-200'
+              ? 'bg-[#241214] border-red-500/40 text-red-200'
               : notice.tone === 'warning'
-                ? 'bg-[#241C12] border-amber-500/30 text-amber-200'
-                : 'bg-[#171A21] border-white/15 text-[#F3F4F6]'
+                ? 'bg-[#241C12] border-amber-500/40 text-amber-200'
+                : queueFlash
+                  ? 'bg-[#171A21] border-[#E08E45]/70 text-[#F3F4F6] shadow-[0_10px_30px_rgba(224,142,69,0.28)]'
+                  : 'bg-[#171A21] border-white/15 text-[#F3F4F6]'
           }`}
         >
-          {notice.message}
+          {queueFlash && notice.tone === 'info' && (
+            <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
+          )}
+          <span className="truncate">{notice.message}</span>
+          {queueFlash && (
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(true)}
+              className="lg:hidden px-2 py-0.5 rounded-md bg-[#E08E45] text-[#0B0C0E] font-semibold text-[11px] shrink-0"
+            >
+              View Queue
+            </button>
+          )}
         </div>
       )}
     </div>

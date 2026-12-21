@@ -463,15 +463,16 @@ export function ExtendedMixPopover({
             </button>
             <input
               type="range"
-              min={1}
+              min={0}
               max={15}
+              step={0.25}
               value={snapshot.crossfadeSeconds}
               onChange={(e) => onCrossfadeSecondsChange(Number(e.target.value))}
               className="studio-slider w-20"
               aria-label="Crossfade seconds"
             />
-            <span className="font-mono tabular-nums text-[#9CA3AF] w-6 text-right">
-              {snapshot.crossfadeSeconds}s
+            <span className="font-mono tabular-nums text-[#9CA3AF] w-10 text-right">
+              {snapshot.crossfadeSeconds <= 0 ? '0s' : `${snapshot.crossfadeSeconds}s`}
             </span>
           </div>
         </div>
