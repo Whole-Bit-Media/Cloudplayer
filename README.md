@@ -1,68 +1,80 @@
-# FAZER / CloudPlay v0.7.0 — Social Multi-Source Music & 3D Proxy Room Studio
+<h1>
+  <img src="assets/cloudplay-logo.png" alt="CloudPlay Logo" width="72" align="absmiddle" />
+  &nbsp;CloudPlay
+</h1>
 
-Built with **Tauri 2.0 (Rust)** + **TypeScript / React / Web Audio / Three.js**.
+> *The social music 3D app.*
 
-## Option 1: Try Immediately (No Rust Required)
+🌐 **Main Presentation & Guides:** [Wholebitmedia — CloudPlay](https://sites.google.com/view/wholebitmedia/cloudplay)
+
+---
+
+## Promo Video
+
+[![Watch the CloudPlay Promo Video on Google Drive](assets/cloudplay-promo-thumb.jpg)](https://drive.google.com/file/d/1YqGFv_yuWwAExjCrYu62DeVh_SGsK2Zc/view?usp=drivesdk)
+
+▶️ **[Watch CloudPlay Promo Final.mov on Google Drive](https://drive.google.com/file/d/1YqGFv_yuWwAExjCrYu62DeVh_SGsK2Zc/view?usp=drivesdk)**
+
+---
+
+## Key Features
+
+- **Unified Multi-Source Streaming:** Stream and queue tracks across local libraries, self-hosted servers (Subsonic, Navidrome, Jellyfin, Plex), cloud storage (Google Drive, Dropbox), and web sources (SoundCloud, Bandcamp, YouTube, podcasts) in one player.
+- **Chameleon Glass Mode & 3D Party Room:** Switch into translucent **Glass Mode** while you work, or launch the **3D Party Stage** supporting `.VRM`, `.GLB`, `.GLTF`, `.FBX`, `.OBJ`, `.DAE`, `.STL`, and `.PLY` avatars plus beat-synced FBX dance patterns.
+- **Live Group Playlists & Real-Time Mixes:** Sign in to listen to group playlists live with friends, send community jam invites, and co-create mixes in real time.
+- **Public Jams on The Vine:** Discover and tune into public jams and personal stations within a radius you set.
+- **Random Queue & Mobile Streaming:** Import your local music library, toggle smooth random queueing, and stream straight to your phone.
+- **Movies, Video & Photo Playlists:** Watch videos, collect images, and organize both into playlists alongside your audio.
+- **YouTube PiP & Commercial Fade:** Queue YouTube videos/playlists or Takeout history with automatic commercial detection and crossfading.
+- **Voice Commands & Multi-Language UI:** Control playback hands-free with built-in voice commands and live multi-language interface translation.
+- **Local OS Keychain Security:** Credentials and tokens are stored locally using your operating system's native keychain (`keyring`).
+
+---
+
+## Downloads
+
+| Platform | Download | Notes |
+|---|---|---|
+| **Mac (Universal)** | [CloudPlay-macOS-Universal.zip](https://drive.google.com/file/d/1xaT0EPtlZLwLuW-fk028FefqDJj-HE9H/view?usp=drivesdk) | Apple Silicon & Intel `.dmg` / `.app` |
+| **Android** | [CloudPlay-Android-APK.zip](https://drive.google.com/file/d/1CQhw0cR762_OUPAFqa5aK-Bjr4Jg9GW5/view?usp=drivesdk) | Unsigned Android `.apk` |
+| **iOS** | [CloudPlay-iOS.zip](https://drive.google.com/file/d/1JArma7WD731iYcWDV5QrdM5bPDOTogBN/view?usp=drivesdk) | Unsigned `.xcarchive` |
+| **PC (Windows)** | [CloudPlay-Windows-Installers.zip](https://drive.google.com/file/d/18s3Ve6LcScP80iKVRdFPPF7hCy6LkIW2/view?usp=drivesdk) | Windows `.msi` & `.exe` (NSIS) |
+| **GitHub Releases** | [All Releases](https://github.com/Whole-Bit-Media/Cloudplayer/releases) | Desktop release artifacts & source tags |
+
+---
+
+## Requirements
+
+### Running CloudPlay
+- **Windows:** Windows 10 or Windows 11 (64-bit) with Microsoft Edge WebView2 Runtime (pre-installed on Windows 11).
+- **macOS:** macOS 12+ (Apple Silicon or Intel Universal binary).
+- **Android:** Android 8.0+ (enable *Install unknown apps* when sideloading the APK).
+- **iOS:** iOS 15+ (requires signing/sideloading the unsigned `.xcarchive` via Xcode or a signing tool).
+- **Optional:** GPU with WebGL2/WebGPU support for 3D Party / Chameleon Glass visualizers, microphone permission for Voice Commands, and local media/server access (Subsonic/Jellyfin/Plex/Google Drive).
+
+### Building from Source
+- **Node.js 24+** (`npm`)
+- **Rust (`cargo` / `rustc`)**
+- **Windows:** Visual Studio 2022 Build Tools with *Desktop development with C++* (`VCTools`)
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`) and `aarch64-apple-darwin` + `x86_64-apple-darwin` Rust targets
+
 ```bash
+# Quick web preview (no Rust required)
 cd cloudplay/source
 npm install
 npm run dev
-# Open http://localhost:1420
 ```
-
-## Option 2: Run / Build Native Windows Desktop App (Tauri 2.0)
-Tauri compiles the Rust loopback streaming proxy & OS keychain backend, so **Rust (`cargo`)** and **Visual Studio C++ Build Tools** must be installed once on Windows:
 
 ```powershell
-# 1. Install Rust (adds cargo & rustc to PATH)
-winget install Rustlang.Rustup
-
-# 2. Install Visual Studio C++ Build Tools (required by Rust on Windows)
-winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-```
-
-**Close and reopen your terminal** so `cargo` is on your `PATH`, verify with `cargo --version`, then run:
-
-```powershell
-cd cloudplay/source
-npm.cmd install
-npm.cmd run tauri dev      # Launch native Windows desktop app
-npm.cmd run tauri build    # Build Windows .msi / .exe installer
-```
-
-> **Windows Tip:** If PowerShell blocks `npm`, use `npm.cmd`. If `rustc.exe` hits `STATUS_HEAP_CORRUPTION` (`0xc0000374`) under heavy parallel compilation, limit build threads: `$env:CARGO_BUILD_JOBS="2"; npm.cmd run tauri dev`.
-
-## Option 2B: Run / Build Native macOS Desktop App (Apple Silicon & Intel)
-Install Xcode Command Line Tools and Rust once on macOS:
-
-```bash
-xcode-select --install
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
+# Native Tauri desktop build
 cd cloudplay/source
 npm install
-npm run tauri dev                                      # Launch native macOS desktop app
-npm run tauri build -- --target universal-apple-darwin # Build Universal .dmg (Apple Silicon + Intel)
+npm run tauri build
 ```
 
-## YouTube Videos, Playlists & Commercial Fade
-- Paste YouTube video URLs (`watch?v=...`, `youtu.be/...`) or playlist links (`playlist?list=...`) into **+ YouTube Video / Playlist** to queue them as upcoming tracks or play immediately.
-- Import your YouTube Takeout `watch-history.json` / `watch-history.html` or replay any item directly from **Listening History**.
-- Built-in commercial detection automatically crossfades into the next upcoming track (or ducks audio during ads) via the floating YouTube PiP dock.
+---
 
-## Option 3: Build Windows (.msi/.exe) & macOS Universal (.dmg) Automatically on GitHub
-Push this folder to a private GitHub repository and push a version tag:
-```bash
-git init && git add . && git commit -m "FAZER / CloudPlay v0.8.0"
-gh repo create cloudplay-desktop --private --source=. --push
-git tag v0.8.0 && git push origin v0.8.0
-```
-GitHub Actions (`.github/workflows/release-desktop.yml`) will automatically compile the Rust backend for **Windows (.msi/.exe)** and **macOS Universal (.dmg for Apple Silicon + Intel)** and publish both installers directly to your GitHub Release.
+## Roadmap
 
-See `DOSSIER_AND_ROADMAP.md` in the repository root for the full investor & community feature dossier and phased roadmap.
+<!-- Blank roadmap section for upcoming milestones -->
 
-## Verification Commands
-```bash
-cd cloudplay/source && npm run typecheck
-cd cloudplay-import && cargo test
-```
