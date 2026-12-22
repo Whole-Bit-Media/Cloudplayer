@@ -1,5 +1,5 @@
 import { PlaylistVibeNote } from '../social/playlistAi';
-import { deduplicateTracks, getTrackDedupeKey, tracksMatch } from '../sources/match';
+import { deduplicateTracks, getTrackDedupeKey } from '../sources/match';
 import { NativeLikeSyncStatus, Track } from '../sources/types';
 
 /* -------------------------------------------------------------------------- */
@@ -93,7 +93,21 @@ export class PlaylistStore {
     try {
       localStorage.setItem(PLAYLISTS_KEY, JSON.stringify(this.playlists));
     } catch {
-      // Ignore storage quota errors
+      // Fallback if oversized inline data-URI artwork exceeds localStorage quota:
+      // strip large data: URLs only for persistence so the playlist tracks ALWAYS save.
+      try {
+        const compact = this.playlists.map((pl) => ({
+          ...pl,
+          tracks: pl.tracks.map((t) =>
+            t.artworkUrl && t.artworkUrl.startsWith('data:') && t.artworkUrl.length > 24_000
+              ? { ...t, artworkUrl: undefined }
+              : t
+          ),
+        }));
+        localStorage.setItem(PLAYLISTS_KEY, JSON.stringify(compact));
+      } catch {
+        // Ignore storage quota errors
+      }
     }
   }
 
@@ -117,11 +131,17 @@ export class PlaylistStore {
   ): SavedPlaylist {
     const customCount = this.playlists.filter((p) => !p.builtIn).length;
     const trimmed = name.trim() || `Playlist ${customCount + 1}`;
+    const uniqueInitial: Track[] = [];
+    for (const track of initialTracks) {
+      if (!track || !track.id) continue;
+      if (uniqueInitial.some((existing) => this.isSamePlaylistTrack(existing, track))) continue;
+      uniqueInitial.push({ ...track });
+    }
     const pl: SavedPlaylist = {
       id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: trimmed,
       visibility,
-      tracks: deduplicateTracks(initialTracks),
+      tracks: uniqueInitial,
       updatedAt: new Date().toISOString(),
     };
     this.playlists.push(pl);
@@ -166,29 +186,55 @@ export class PlaylistStore {
     return false;
   }
 
+  private isSamePlaylistTrack(existing: Track, incoming: Track): boolean {
+    if (existing.id === incoming.id) return true;
+    if (existing.youtubeVideoId && incoming.youtubeVideoId) {
+      return existing.youtubeVideoId === incoming.youtubeVideoId;
+    }
+    // Only consider tracks with different IDs duplicates when they have real, matching artist + title
+    const aArtist = (existing.artist || '').trim().toLowerCase();
+    const bArtist = (incoming.artist || '').trim().toLowerCase();
+    const hasRealArtists =
+      aArtist.length > 0 &&
+      bArtist.length > 0 &&
+      aArtist !== 'unknown artist' &&
+      bArtist !== 'unknown artist' &&
+      aArtist !== 'various artists' &&
+      bArtist !== 'various artists';
+    if (hasRealArtists && getTrackDedupeKey(existing) === getTrackDedupeKey(incoming)) {
+      return true;
+    }
+    return false;
+  }
+
   addTrack(playlistId: string, track: Track): boolean {
     const pl = this.playlists.find((p) => p.id === playlistId);
-    if (!pl) return false;
-    const incomingKey = getTrackDedupeKey(track);
-    const alreadyExists = pl.tracks.some(
-      (t) =>
-        t.id === track.id ||
-        getTrackDedupeKey(t) === incomingKey ||
-        tracksMatch(t, track)
-    );
+    if (!pl || !track || !track.id) return false;
+    const alreadyExists = pl.tracks.some((t) => this.isSamePlaylistTrack(t, track));
     if (alreadyExists) {
-      // If the incoming copy is cleaner (e.g. unnumbered title vs numbered copy), upgrade the existing slot in place
-      const merged = deduplicateTracks([...pl.tracks, { ...track }]);
-      if (merged.length === pl.tracks.length) {
-        pl.tracks = merged;
-        this.save();
-      }
       return false;
     }
     pl.tracks.push({ ...track });
     pl.updatedAt = new Date().toISOString();
     this.save();
     return true;
+  }
+
+  addTracks(playlistId: string, tracks: Track[]): number {
+    const pl = this.playlists.find((p) => p.id === playlistId);
+    if (!pl || tracks.length === 0) return 0;
+    let addedCount = 0;
+    for (const track of tracks) {
+      if (!track || !track.id) continue;
+      if (pl.tracks.some((t) => this.isSamePlaylistTrack(t, track))) continue;
+      pl.tracks.push({ ...track });
+      addedCount += 1;
+    }
+    if (addedCount > 0) {
+      pl.updatedAt = new Date().toISOString();
+      this.save();
+    }
+    return addedCount;
   }
 
   removeTrack(playlistId: string, trackId: string): boolean {
@@ -204,18 +250,24 @@ export class PlaylistStore {
     return false;
   }
 
-  containsTrack(playlistId: string, trackId: string): boolean {
+  containsTrack(playlistId: string, trackOrId: string | Track): boolean {
     const pl = this.get(playlistId);
-    return Boolean(pl?.tracks.some((t) => t.id === trackId));
+    if (!pl) return false;
+    if (typeof trackOrId === 'string') {
+      return pl.tracks.some((t) => t.id === trackOrId);
+    }
+    return pl.tracks.some((t) => this.isSamePlaylistTrack(t, trackOrId));
   }
 
   toggleTrack(playlistId: string, track: Track): boolean {
-    if (this.containsTrack(playlistId, track.id)) {
-      this.removeTrack(playlistId, track.id);
+    const pl = this.playlists.find((p) => p.id === playlistId);
+    if (!pl || !track || !track.id) return false;
+    const existing = pl.tracks.find((t) => this.isSamePlaylistTrack(t, track));
+    if (existing) {
+      this.removeTrack(playlistId, existing.id);
       return false;
     }
-    this.addTrack(playlistId, track);
-    return true;
+    return this.addTrack(playlistId, track);
   }
 
   isFavorite(trackId: string): boolean {

@@ -14,6 +14,7 @@ import {
   EyeOff,
   FilePlus,
   FileText,
+  FolderOpen,
   FolderPlus,
   GripHorizontal,
   GripVertical,
@@ -86,6 +87,7 @@ import { LocalSessionMessage } from './components/JamKratesWorkspace';
 import { JamsAndSocialView } from './components/JamsAndSocialView';
 import { getTrackOriginLabel, LibraryView, UiSizeMode } from './components/LibraryView';
 import { ListeningPleasurePopup } from './components/ListeningPleasurePopup';
+import { LocateFileModal } from './components/LocateFileModal';
 import { MediaViewerDock } from './components/MediaViewerDock';
 import { NoteEditorModal, NoteEditorTarget } from './components/NoteEditorModal';
 import { ActiveTransferState, NotificationsDrawer } from './components/NotificationsDrawer';
@@ -135,7 +137,11 @@ import {
   WindowStreamStudio,
 } from './components/WindowStreamStudio';
 import { YouTubeDock } from './components/YouTubeDock';
-import { WindowSnapEdge } from './utils/tauriWindow';
+import {
+  getFileManagerInfo,
+  revealLocalPathInFileManager,
+  WindowSnapEdge,
+} from './utils/tauriWindow';
 import { parseAndMatchPlaylist } from './importer/playlistParser';
 import { CloudPlayer, PlayerNotice } from './player';
 import { PlayMode, RepeatMode } from './queue/queue';
@@ -183,6 +189,8 @@ import {
   subjectiveRandomizeTracks,
 } from './social/tasteProfile';
 import {
+  ActiveDraggedTracks,
+  attachTrackDragGhost,
   clearActiveDraggedTrack,
   DraggedTrackPayload,
   getActiveDraggedTrack,
@@ -193,6 +201,7 @@ import {
   requestSimilarTracksFromAi,
   serializeDraggedTrack,
   setActiveDraggedTrack,
+  setActiveDraggedTracks,
   subscribeDraggedTrack,
   TRACK_DRAG_MIME,
 } from './social/playlistAi';
@@ -254,6 +263,7 @@ import {
   InternetArchiveProvider,
   InternetRadioProvider,
   JellyfinProvider,
+  LocalFileLocationInfo,
   LocalFileProvider,
   PodcastRssProvider,
   ReadOnlyDirectoryHandle,
@@ -985,11 +995,27 @@ export default function App() {
   const [draggingTrackTitle, setDraggingTrackTitle] = useState<string | null>(null);
   const dragOverlayTimerRef = useRef<number | null>(null);
   const [extendedMixOpen, setExtendedMixOpen] = useState(false);
-  const [activeDragged, setActiveDragged] = useState<{
-    track: Track;
-    source: DraggedTrackPayload['source'];
-  } | null>(null);
+  const [activeDragged, setActiveDragged] = useState<ActiveDraggedTracks | null>(null);
   const [dockHoverTarget, setDockHoverTarget] = useState<string | null>(null);
+  const [recentlyUpdatedPlaylistId, setRecentlyUpdatedPlaylistId] = useState<string | null>(null);
+  const playlistFlashTimerRef = useRef<number | null>(null);
+  const triggerPlaylistUpdateFlash = useCallback((playlistId: string) => {
+    setRecentlyUpdatedPlaylistId(playlistId);
+    if (playlistFlashTimerRef.current !== null) {
+      window.clearTimeout(playlistFlashTimerRef.current);
+    }
+    playlistFlashTimerRef.current = window.setTimeout(() => {
+      setRecentlyUpdatedPlaylistId(null);
+      playlistFlashTimerRef.current = null;
+    }, 1800);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (playlistFlashTimerRef.current !== null) {
+        window.clearTimeout(playlistFlashTimerRef.current);
+      }
+    };
+  }, []);
 
   // Subscribe to global track drags so a clear Floating Playlist Drop Dock appears whenever dragging from Queue, Play Bar, or Library
   useEffect(() => {
@@ -1020,6 +1046,16 @@ export default function App() {
   const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
   const [queueShowAll, setQueueShowAll] = useState(false);
   const queueSelectionAnchorRef = useRef<string | null>(null);
+  const [queueMarqueeRect, setQueueMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const queueMarqueeActiveRef = useRef(false);
+  const queueLastMarqueeEndAtRef = useRef(0);
+  const queueMarqueeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const queueMarqueeBaseIdsRef = useRef<Set<string>>(new Set());
   const [queueContextMenu, setQueueContextMenu] = useState<{
     x: number;
     y: number;
@@ -1054,6 +1090,13 @@ export default function App() {
   } | null>(null);
   const [menuNewListName, setMenuNewListName] = useState('');
 
+  // Locate local file on drive (Show in Explorer / Reveal in Finder) modal
+  const [locateFileModal, setLocateFileModal] = useState<{
+    track: Track;
+    location: LocalFileLocationInfo;
+  } | null>(null);
+  const fileManagerInfo = useMemo(() => getFileManagerInfo(), []);
+
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const addFolderInputRef = useRef<HTMLInputElement | null>(null);
   const ytHistoryInputRef = useRef<HTMLInputElement | null>(null);
@@ -1063,6 +1106,44 @@ export default function App() {
       player.emitNotice(message, tone);
     },
     [player]
+  );
+
+  const handleLocateTrackOnDrive = useCallback(
+    async (track: Track) => {
+      if (track.sourceId !== 'local') {
+        showNotice('Locate on drive is available for local library files.', 'info');
+        return;
+      }
+      const location = await localProvider.getLocalFileLocation(track);
+      if (isRunningInTauri() && location.absolutePath) {
+        const res = await revealLocalPathInFileManager(location.absolutePath);
+        if (res.revealed) {
+          showNotice(`Opened "${location.fileName}" in ${fileManagerInfo.shortName}`, 'info');
+          return;
+        }
+      }
+      setLocateFileModal({ track, location });
+    },
+    [localProvider, fileManagerInfo.shortName, showNotice]
+  );
+
+  const handleDownloadLocalTrackCopy = useCallback(
+    async (track: Track) => {
+      const file = await localProvider.resolveRawFile(track.id);
+      if (!file) {
+        throw new Error('The local file handle is unavailable. Use Browse / Re-Locate on Drive first.');
+      }
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = file.name || `${track.title}.${(track.format || 'dat').toLowerCase()}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showNotice(`Saved copy of "${file.name}"`, 'info');
+    },
+    [localProvider, showNotice]
   );
 
   const wasChameleonAppliedRef = useRef(false);
@@ -3239,18 +3320,22 @@ export default function App() {
     };
   }, []);
 
-  // Close floating Add-to menu on outside click / Escape
+  // Close floating Add-to menu on outside mousedown / Escape
   useEffect(() => {
     if (!addToMenu) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setAddToMenu(null);
     };
-    const onClick = () => setAddToMenu(null);
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-add-to-menu="true"]')) return;
+      setAddToMenu(null);
+    };
     window.addEventListener('keydown', onKey);
-    window.addEventListener('click', onClick);
+    window.addEventListener('mousedown', onDocDown);
     return () => {
       window.removeEventListener('keydown', onKey);
-      window.removeEventListener('click', onClick);
+      window.removeEventListener('mousedown', onDocDown);
     };
   }, [addToMenu]);
 
@@ -3756,32 +3841,10 @@ export default function App() {
     clearDragOverlays();
 
     if (isTrackDragEvent(e.dataTransfer)) {
-      const parsed = parseDraggedTrack(e.dataTransfer);
-      const active = getActiveDraggedTrack();
+      // Explicit drop targets (Playlists, Floating Playlist Drop Dock, Queue panel) call stopPropagation().
+      // Dropping onto unrelated empty background cancels the drag cleanly without hijacking playback.
       clearActiveDraggedTrack();
       setDockHoverTarget(null);
-      const dragSource = parsed?.source ?? active?.source;
-      // When dragging from Queue or Now Playing, only explicit playlist/queue drop zones should accept the drop
-      // so dragging toward a playlist never gets confused with random background UI elements
-      if (dragSource === 'queue' || dragSource === 'now-playing') {
-        return;
-      }
-      const targetId = parsed?.trackId ?? active?.track.id;
-      if (targetId) {
-        const snap = player.getQueueSnapshot();
-        const found =
-          active?.track ??
-          catalog.find((t) => t.id === targetId) ??
-          [snap.current, ...snap.upNext, ...snap.past].find((t) => t?.id === targetId) ??
-          savedPlaylists.flatMap((p) => p.tracks).find((t) => t.id === targetId);
-        if (found && found.mediaKind !== 'image') {
-          // Keep the user's active queue & loop mode intact — never hijack or shrink it to a single-track list
-          player.queueUpNext(found);
-          setQueueSnap(player.getQueueSnapshot());
-          showNotice(`Added "${found.title}" up next — AI finding similar tracks…`);
-          void triggerAiSimilarQueueMix(found);
-        }
-      }
       return;
     }
 
@@ -3859,13 +3922,14 @@ export default function App() {
   };
 
   const handleOpenAddToMenu = (track: Track, rect: DOMRect) => {
-    const menuWidth = 248;
-    const menuHeight = 380;
-    const left = Math.min(window.innerWidth - menuWidth - 16, Math.max(12, rect.right - menuWidth));
+    const menuWidth = 268;
+    const menuHeight = Math.min(500, window.innerHeight - 24);
+    const left = Math.min(window.innerWidth - menuWidth - 12, Math.max(8, rect.right - menuWidth));
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
     const top =
-      rect.bottom + menuHeight > window.innerHeight
-        ? Math.max(12, rect.top - menuHeight)
-        : rect.bottom + 6;
+      spaceBelow >= Math.min(300, menuHeight)
+        ? Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - menuHeight - 8))
+        : Math.max(8, Math.min(rect.top - menuHeight - 6, window.innerHeight - menuHeight - 8));
     setMenuNewListName('');
     setAddToMenu({ track, top, left });
   };
@@ -4187,6 +4251,9 @@ export default function App() {
       setSavedPlaylists(updatedList);
       const updatedPl = updatedList.find((p) => p.id === playlistId);
       if (updatedPl) {
+        if (added) {
+          triggerPlaylistUpdateFlash(updatedPl.id);
+        }
         syncPublicPlaylistToVine(updatedPl);
         // Keep the active queue & loop mode intact: add the track into the queue without
         // replacing the entire queue with a 1-track list or switching to Favorites!
@@ -4198,16 +4265,18 @@ export default function App() {
           showNotice(
             added
               ? `Added "${track.title}" to ${updatedPl.name} & queued up next — AI finding similar tracks…`
-              : `Queued "${track.title}" up next — AI finding similar tracks…`
+              : `"${track.title}" is already in ${updatedPl.name} — queued up next`
           );
           void triggerAiSimilarQueueMix(track);
         } else {
-          if (activeQueuePlaylistId === updatedPl.id && track.mediaKind !== 'image') {
+          if (added && activeQueuePlaylistId === updatedPl.id && track.mediaKind !== 'image') {
             player.queueToEnd(track);
             setQueueSnap(player.getQueueSnapshot());
           }
           if (added) {
-            showNotice(`Added "${track.title}" to ${updatedPl.name}`);
+            showNotice(`Added "${track.title}" to "${updatedPl.name}" (${updatedPl.tracks.length} tracks)`);
+          } else {
+            showNotice(`"${track.title}" is already in "${updatedPl.name}"`, 'info');
           }
         }
         if (
@@ -4226,6 +4295,7 @@ export default function App() {
       showNotice,
       triggerAiSimilarQueueMix,
       refreshPlaylistVibeNote,
+      triggerPlaylistUpdateFlash,
     ]
   );
 
@@ -4248,24 +4318,27 @@ export default function App() {
   const handleAddTracksToPlaylist = useCallback(
     (playlistId: string, tracks: Track[]) => {
       if (tracks.length === 0) return;
-      let addedCount = 0;
-      for (const track of tracks) {
-        if (playlists.addTrack(playlistId, track)) {
-          addedCount += 1;
-          if (activeQueuePlaylistId === playlistId && track.mediaKind !== 'image') {
-            player.queueToEnd(track);
-          }
-        }
-      }
+      const beforeIds = new Set(playlists.get(playlistId)?.tracks.map((t) => t.id) ?? []);
+      const addedCount = playlists.addTracks(playlistId, tracks);
       const updatedList = playlists.list();
       setSavedPlaylists(updatedList);
-      setQueueSnap(player.getQueueSnapshot());
       const updatedPl = updatedList.find((p) => p.id === playlistId);
       if (updatedPl) {
+        if (addedCount > 0) {
+          triggerPlaylistUpdateFlash(updatedPl.id);
+          if (activeQueuePlaylistId === playlistId) {
+            for (const track of updatedPl.tracks) {
+              if (!beforeIds.has(track.id) && track.mediaKind !== 'image') {
+                player.queueToEnd(track);
+              }
+            }
+            setQueueSnap(player.getQueueSnapshot());
+          }
+        }
         syncPublicPlaylistToVine(updatedPl);
         showNotice(
           addedCount > 0
-            ? `Added ${addedCount} ${addedCount === 1 ? 'track' : 'tracks'} to "${updatedPl.name}"`
+            ? `Added ${addedCount} ${addedCount === 1 ? 'track' : 'tracks'} to "${updatedPl.name}" (${updatedPl.tracks.length} total)`
             : `All selected tracks are already in "${updatedPl.name}"`
         );
         if (
@@ -4276,13 +4349,22 @@ export default function App() {
         }
       }
     },
-    [playlists, activeQueuePlaylistId, player, syncPublicPlaylistToVine, showNotice, refreshPlaylistVibeNote]
+    [
+      playlists,
+      activeQueuePlaylistId,
+      player,
+      syncPublicPlaylistToVine,
+      showNotice,
+      refreshPlaylistVibeNote,
+      triggerPlaylistUpdateFlash,
+    ]
   );
 
   const handleCreatePlaylistFromTracks = useCallback(
     (name: string, tracks: Track[]) => {
       const created = playlists.create(name, tracks);
       setSavedPlaylists(playlists.list());
+      triggerPlaylistUpdateFlash(created.id);
       showNotice(
         `Created playlist "${created.name}" (${created.tracks.length} ${created.tracks.length === 1 ? 'track' : 'tracks'})`
       );
@@ -4290,7 +4372,7 @@ export default function App() {
         void refreshPlaylistVibeNote(created.id);
       }
     },
-    [playlists, showNotice, refreshPlaylistVibeNote]
+    [playlists, showNotice, refreshPlaylistVibeNote, triggerPlaylistUpdateFlash]
   );
 
   const handleSaveQueueAsPlaylist = useCallback(() => {
@@ -4355,21 +4437,38 @@ export default function App() {
       const parsed = parseDraggedTrack(e.dataTransfer);
       const active = getActiveDraggedTrack();
       clearActiveDraggedTrack();
-      const targetId = parsed?.trackId ?? active?.track.id;
-      if (!targetId) return;
       const snap = player.getQueueSnapshot();
-      const found =
-        active?.track ??
-        catalog.find((t) => t.id === targetId) ??
-        [snap.current, ...snap.upNext, ...snap.past].find((t) => t?.id === targetId) ??
-        savedPlaylists.flatMap((p) => p.tracks).find((t) => t.id === targetId);
-      if (!found || found.mediaKind === 'image') return;
+      const resolvedTracks: Track[] = [];
+      if (active && active.tracks.length > 0) {
+        resolvedTracks.push(...active.tracks.filter((t) => t.mediaKind !== 'image'));
+      } else {
+        const ids =
+          parsed?.trackIds && parsed.trackIds.length > 0
+            ? parsed.trackIds
+            : parsed?.trackId
+              ? [parsed.trackId]
+              : [];
+        for (const id of ids) {
+          const found =
+            catalog.find((t) => t.id === id) ??
+            [snap.current, ...snap.upNext, ...snap.past].find((t) => t?.id === id) ??
+            savedPlaylists.flatMap((p) => p.tracks).find((t) => t.id === id);
+          if (found && found.mediaKind !== 'image') resolvedTracks.push(found);
+        }
+      }
+      if (resolvedTracks.length === 0) return;
 
-      // Always keep the current queue & loop mode intact when dragging a track into the queue
-      player.queueUpNext(found);
+      // Always keep the current queue & loop mode intact when dragging tracks into the queue
+      for (let i = resolvedTracks.length - 1; i >= 0; i--) {
+        player.queueUpNext(resolvedTracks[i]);
+      }
       setQueueSnap(player.getQueueSnapshot());
-      showNotice(`Added "${found.title}" up next — AI finding similar tracks…`);
-      void triggerAiSimilarQueueMix(found);
+      if (resolvedTracks.length === 1) {
+        showNotice(`Added "${resolvedTracks[0].title}" up next — AI finding similar tracks…`);
+        void triggerAiSimilarQueueMix(resolvedTracks[0]);
+      } else {
+        showNotice(`Added ${resolvedTracks.length} tracks up next in Queue`);
+      }
     },
     [player, catalog, savedPlaylists, showNotice, triggerAiSimilarQueueMix]
   );
@@ -4402,17 +4501,34 @@ export default function App() {
     showNotice(`Advanced FAZE to playlist "${nextPl.name}"`);
   }, [savedPlaylists, activeQueuePlaylistId, activePlaylistId, handleUsePlaylistAsQueue, player, showNotice]);
 
+  const handleDropTracksToNewPlaylist = useCallback(
+    (tracks: Track[]) => {
+      if (tracks.length === 0) return;
+      const primary = tracks[0];
+      const baseName =
+        primary.artist && primary.artist !== 'Unknown Artist'
+          ? `${primary.artist} Mix`
+          : `${primary.title.slice(0, 22)} Mix`;
+      const created = playlists.create(baseName, tracks);
+      setSavedPlaylists(playlists.list());
+      triggerPlaylistUpdateFlash(created.id);
+      showNotice(
+        tracks.length === 1
+          ? `Created "${created.name}" with "${primary.title}"`
+          : `Created "${created.name}" (${created.tracks.length} tracks)`
+      );
+      if (created.tracks.length >= 2) {
+        void refreshPlaylistVibeNote(created.id);
+      }
+    },
+    [playlists, showNotice, triggerPlaylistUpdateFlash, refreshPlaylistVibeNote]
+  );
+
   const handleDropTrackToNewPlaylist = useCallback(
     (track: Track) => {
-      const baseName =
-        track.artist && track.artist !== 'Unknown Artist'
-          ? `${track.artist} Mix`
-          : `${track.title.slice(0, 22)} Mix`;
-      const created = playlists.create(baseName, [track]);
-      setSavedPlaylists(playlists.list());
-      showNotice(`Created "${created.name}" with "${track.title}"`);
+      handleDropTracksToNewPlaylist([track]);
     },
-    [playlists, showNotice]
+    [handleDropTracksToNewPlaylist]
   );
 
   const handleExportHistory = (format: 'jsonl' | 'json') => {
@@ -4480,7 +4596,7 @@ export default function App() {
       return catalog.filter((t) => t.mediaKind === 'image');
     }
     if (activePlaylist) {
-      return deduplicateTracks(activePlaylist.tracks);
+      return activePlaylist.tracks;
     }
     return sourceFilterId ? player.getTracksForSource(sourceFilterId) : catalog;
   }, [activeTab, activePlaylist, sourceFilterId, catalog, player]);
@@ -4868,7 +4984,6 @@ export default function App() {
 
   const handleQueueRowSelect = useCallback(
     (e: React.MouseEvent, track: Track, forceToggle = false) => {
-      const isRange = e.shiftKey && Boolean(queueSelectionAnchorRef.current);
       const isToggle = forceToggle || e.ctrlKey || e.metaKey || e.shiftKey;
       if (!isToggle) return false;
 
@@ -4876,31 +4991,54 @@ export default function App() {
       e.stopPropagation();
       setQueueContextMenu(null);
 
-      if (isRange && queueSelectionAnchorRef.current) {
-        const anchorIdx = queueOrderedTracks.findIndex(
-          (t) => t.id === queueSelectionAnchorRef.current
-        );
-        const curIdx = queueOrderedTracks.findIndex((t) => t.id === track.id);
-        if (anchorIdx >= 0 && curIdx >= 0) {
-          const lo = Math.min(anchorIdx, curIdx);
-          const hi = Math.max(anchorIdx, curIdx);
-          const rangeIds = queueOrderedTracks.slice(lo, hi + 1).map((t) => t.id);
-          setSelectedQueueIds((prev) =>
-            e.ctrlKey || e.metaKey
-              ? Array.from(new Set([...prev, ...rangeIds]))
-              : Array.from(new Set(rangeIds))
-          );
+      // Shift + Click: range selection ONLY from an active selected anchor (prevents stale range explosions)
+      if (e.shiftKey && !forceToggle) {
+        if (selectedQueueIds.length === 1 && selectedQueueIds[0] === track.id) {
+          queueSelectionAnchorRef.current = null;
+          setSelectedQueueIds([]);
           return true;
         }
+        const activeAnchor =
+          queueSelectionAnchorRef.current && selectedQueueIdSet.has(queueSelectionAnchorRef.current)
+            ? queueSelectionAnchorRef.current
+            : selectedQueueIds.length > 0
+              ? selectedQueueIds[0]
+              : null;
+
+        if (activeAnchor) {
+          const anchorIdx = queueOrderedTracks.findIndex((t) => t.id === activeAnchor);
+          const curIdx = queueOrderedTracks.findIndex((t) => t.id === track.id);
+          if (anchorIdx >= 0 && curIdx >= 0) {
+            const lo = Math.min(anchorIdx, curIdx);
+            const hi = Math.max(anchorIdx, curIdx);
+            const rangeIds = queueOrderedTracks.slice(lo, hi + 1).map((t) => t.id);
+            queueSelectionAnchorRef.current = activeAnchor;
+            setSelectedQueueIds(Array.from(new Set(rangeIds)));
+            return true;
+          }
+        }
+        queueSelectionAnchorRef.current = track.id;
+        setSelectedQueueIds([track.id]);
+        return true;
       }
 
-      queueSelectionAnchorRef.current = track.id;
-      setSelectedQueueIds((prev) =>
-        prev.includes(track.id) ? prev.filter((id) => id !== track.id) : [...prev, track.id]
-      );
+      // Ctrl/Cmd + Click or Checkbox toggle
+      setSelectedQueueIds((prev) => {
+        if (prev.includes(track.id)) {
+          const next = prev.filter((id) => id !== track.id);
+          if (next.length === 0) {
+            queueSelectionAnchorRef.current = null;
+          } else if (queueSelectionAnchorRef.current === track.id) {
+            queueSelectionAnchorRef.current = next[next.length - 1];
+          }
+          return next;
+        }
+        queueSelectionAnchorRef.current = track.id;
+        return [...prev, track.id];
+      });
       return true;
     },
-    [queueOrderedTracks]
+    [queueOrderedTracks, selectedQueueIds, selectedQueueIdSet]
   );
 
   const handleRemoveTracksFromQueue = useCallback(
@@ -4949,17 +5087,173 @@ export default function App() {
       if (!useGroup) {
         queueSelectionAnchorRef.current = track.id;
       }
-      setQueueMenuShowPlaylists(false);
+      setQueueMenuShowPlaylists(true);
       setQueueMenuCreatingList(false);
       setQueueMenuNewListName('');
+      const menuH = Math.min(540, window.innerHeight - 24);
       setQueueContextMenu({
-        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 268)),
-        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)),
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 276)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
         primaryTrack: track,
         tracks: targetTracks,
       });
     },
     [selectedQueueIdSet, selectedQueueTracks]
+  );
+
+  const handleQueueDragStart = useCallback(
+    (e: React.DragEvent, track: Track, source: 'queue' | 'now-playing') => {
+      if (e.shiftKey) {
+        e.preventDefault();
+        return;
+      }
+      e.stopPropagation();
+      const dragTracks =
+        selectedQueueIdSet.has(track.id) && selectedQueueTracks.length > 1
+          ? selectedQueueTracks
+          : [track];
+      setActiveDraggedTracks(dragTracks, source);
+      attachTrackDragGhost(e.dataTransfer, dragTracks);
+      const payload = serializeDraggedTrack({
+        trackId: dragTracks[0].id,
+        trackIds: dragTracks.map((t) => t.id),
+        source,
+      });
+      try {
+        e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
+        e.dataTransfer.setData('text/plain', payload);
+        e.dataTransfer.effectAllowed = 'copyMove';
+      } catch {
+        // activeDraggedTrack carries drag reliably
+      }
+    },
+    [selectedQueueIdSet, selectedQueueTracks]
+  );
+
+  // Shift+drag marquee highlighting inside the Queue list (Shift-only so normal clicks never misfire as drags)
+  const handleQueueStageMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || !e.shiftKey) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (!targetEl) return;
+      if (
+        targetEl.closest(
+          'input, textarea, select, [data-queue-drag-handle="true"], [data-queue-context-menu="true"], [data-add-to-menu="true"]'
+        )
+      ) {
+        return;
+      }
+      const container = queueListScrollRef.current;
+      if (!container) return;
+      const startRowEl = targetEl.closest<HTMLElement>('[data-queue-track-id]');
+      const startTrackId = startRowEl?.dataset.queueTrackId;
+
+      const initialRect = container.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startContentY = startY - initialRect.top + container.scrollTop;
+      const orderedIds = queueOrderedTracks.map((t) => t.id);
+      const idToOrderIdx = new Map<string, number>();
+      orderedIds.forEach((id, i) => idToOrderIdx.set(id, i));
+      let anchorIdx: number | null =
+        startTrackId && idToOrderIdx.has(startTrackId)
+          ? (idToOrderIdx.get(startTrackId) ?? null)
+          : null;
+
+      queueMarqueeStartRef.current = { x: startX, y: startY };
+      queueMarqueeActiveRef.current = false;
+      queueMarqueeBaseIdsRef.current = new Set(e.ctrlKey || e.metaKey ? selectedQueueIds : []);
+
+      let lastClientX = startX;
+      let lastClientY = startY;
+
+      const updateSelection = () => {
+        if (!queueMarqueeStartRef.current || !queueMarqueeActiveRef.current) return;
+        const cRect = container.getBoundingClientRect();
+        const curContentY = lastClientY - cRect.top + container.scrollTop;
+        const minContentY = Math.min(startContentY, curContentY);
+        const maxContentY = Math.max(startContentY, curContentY);
+
+        const anchorViewportY = cRect.top + (startContentY - container.scrollTop);
+        const clampedStartY = Math.max(cRect.top, Math.min(cRect.bottom, anchorViewportY));
+        const clampedCurY = Math.max(cRect.top, Math.min(cRect.bottom, lastClientY));
+        setQueueMarqueeRect({
+          left: Math.min(startX, lastClientX),
+          top: Math.min(clampedStartY, clampedCurY),
+          width: Math.max(12, Math.abs(lastClientX - startX)),
+          height: Math.max(8, Math.abs(clampedCurY - clampedStartY)),
+        });
+
+        const liveRows = container.querySelectorAll<HTMLElement>('[data-queue-track-id]');
+        const nextIds = new Set<string>(queueMarqueeBaseIdsRef.current);
+        let liveMinIdx = Infinity;
+        let liveMaxIdx = -1;
+
+        liveRows.forEach((row) => {
+          const tid = row.dataset.queueTrackId;
+          if (!tid) return;
+          const r = row.getBoundingClientRect();
+          const rowTop = r.top - cRect.top + container.scrollTop;
+          const rowBottom = r.bottom - cRect.top + container.scrollTop;
+          if (anchorIdx === null && startContentY >= rowTop && startContentY <= rowBottom) {
+            const idx = idToOrderIdx.get(tid);
+            if (idx !== undefined) anchorIdx = idx;
+          }
+          if (!(rowBottom < minContentY || rowTop > maxContentY)) {
+            nextIds.add(tid);
+            const idx = idToOrderIdx.get(tid);
+            if (idx !== undefined) {
+              if (idx < liveMinIdx) liveMinIdx = idx;
+              if (idx > liveMaxIdx) liveMaxIdx = idx;
+            }
+          }
+        });
+
+        if (anchorIdx !== null && liveMaxIdx >= 0) {
+          const lo = Math.min(anchorIdx, liveMinIdx);
+          const hi = Math.max(anchorIdx, liveMaxIdx);
+          for (let i = lo; i <= hi; i++) {
+            const id = orderedIds[i];
+            if (id) nextIds.add(id);
+          }
+        }
+        const arr = Array.from(nextIds);
+        if (arr.length > 0) {
+          queueSelectionAnchorRef.current = arr[0];
+        }
+        setSelectedQueueIds(arr);
+      };
+
+      const onMouseMove = (ev: MouseEvent) => {
+        if (!queueMarqueeStartRef.current) return;
+        lastClientX = ev.clientX;
+        lastClientY = ev.clientY;
+        const dx = ev.clientX - queueMarqueeStartRef.current.x;
+        const dy = ev.clientY - queueMarqueeStartRef.current.y;
+        if (!queueMarqueeActiveRef.current && Math.hypot(dx, dy) < 6) return;
+        if (!queueMarqueeActiveRef.current) {
+          queueMarqueeActiveRef.current = true;
+          setQueueContextMenu(null);
+        }
+        ev.preventDefault();
+        updateSelection();
+      };
+
+      const onMouseUp = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+        queueMarqueeStartRef.current = null;
+        if (queueMarqueeActiveRef.current) {
+          queueLastMarqueeEndAtRef.current = performance.now();
+          queueMarqueeActiveRef.current = false;
+        }
+        setQueueMarqueeRect(null);
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [queueOrderedTracks, selectedQueueIds]
   );
 
   // Shared multi-genre Sonic Chooser pool, counts, and handlers (used by Sidebar, Full Chameleon & Dual Glass HUD)
@@ -5050,7 +5344,10 @@ export default function App() {
       );
       if (e.key === 'Escape') {
         if (queueContextMenu) setQueueContextMenu(null);
-        else if (selectedQueueIds.length > 0) setSelectedQueueIds([]);
+        else if (selectedQueueIds.length > 0) {
+          queueSelectionAnchorRef.current = null;
+          setSelectedQueueIds([]);
+        }
       } else if (
         (e.key === 'Delete' || e.key === 'Backspace') &&
         !inInput &&
@@ -5210,8 +5507,8 @@ export default function App() {
         )
       )}
 
-      {/* Window-Wide Internal Track Drag Cue (non-blocking — drop anywhere in window) */}
-      {draggingTrackTitle && (
+      {/* Window-Wide Internal Track Drag Cue (hidden when Floating Playlist Drop Dock is visible) */}
+      {draggingTrackTitle && !activeDragged && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none">
           <div className="rounded-xl bg-[#131720]/95 backdrop-blur-md border border-[#E08E45] shadow-2xl px-4 py-2 flex items-center gap-2.5 text-xs">
             <Sparkles className="w-4 h-4 text-[#E08E45] shrink-0" />
@@ -5936,7 +6233,10 @@ export default function App() {
                     )}
                     <button
                       type="button"
-                      onClick={() => setSelectedQueueIds([])}
+                      onClick={() => {
+                        queueSelectionAnchorRef.current = null;
+                        setSelectedQueueIds([]);
+                      }}
                       className="text-[#6B7280] hover:text-white transition-colors"
                     >
                       Clear
@@ -5957,11 +6257,12 @@ export default function App() {
                     type="button"
                     onClick={(e) => {
                       const rect = e.currentTarget.getBoundingClientRect();
+                      const menuH = Math.min(540, window.innerHeight - 24);
                       setQueueMenuShowPlaylists(true);
                       setQueueMenuCreatingList(false);
                       setQueueContextMenu({
-                        x: Math.min(rect.left, window.innerWidth - 252),
-                        y: Math.min(rect.bottom + 6, window.innerHeight - 320),
+                        x: Math.max(8, Math.min(rect.left, window.innerWidth - 276)),
+                        y: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - menuH - 8)),
                         primaryTrack: selectedQueueTracks[0],
                         tracks: selectedQueueTracks,
                       });
@@ -6031,51 +6332,88 @@ export default function App() {
             ) : (
               <div
                 ref={queueListScrollRef}
+                onMouseDown={handleQueueStageMouseDown}
+                onClick={(e) => {
+                  if (queueMarqueeActiveRef.current || performance.now() - queueLastMarqueeEndAtRef.current < 260) return;
+                  if (selectedQueueIds.length === 0) return;
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('[data-queue-track-id], button, input, a, [data-queue-context-menu="true"]')) {
+                    return;
+                  }
+                  queueSelectionAnchorRef.current = null;
+                  setSelectedQueueIds([]);
+                }}
+                onContextMenu={(e) => {
+                  if (selectedQueueTracks.length > 0) {
+                    handleOpenQueueContextMenu(e, selectedQueueTracks[0]);
+                  }
+                }}
                 className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1 select-none"
               >
+                {queueMarqueeRect && (
+                  <div
+                    className="fixed z-50 pointer-events-none rounded border-2 border-[#E08E45] bg-[#E08E45]/15 shadow-[0_0_16px_rgba(224,142,69,0.28)]"
+                    style={{
+                      left: `${queueMarqueeRect.left}px`,
+                      top: `${queueMarqueeRect.top}px`,
+                      width: `${queueMarqueeRect.width}px`,
+                      height: `${queueMarqueeRect.height}px`,
+                    }}
+                  />
+                )}
                 {queueSnap.past.slice(-3).map((t, i) => {
                   const isQSelected = selectedQueueIdSet.has(t.id);
                   const origin = getTrackOriginLabel(t);
                   return (
                     <div
                       key={`qp-${t.id}-${i}`}
+                      data-queue-track-id={t.id}
+                      draggable
+                      onDragStart={(e) => {
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                          e.preventDefault();
+                          return;
+                        }
+                        handleQueueDragStart(e, t, 'queue');
+                      }}
+                      onDragEnd={() => {
+                        clearActiveDraggedTrack();
+                        setDraggingTrackTitle(null);
+                      }}
                       onClick={(e) => {
+                        if (queueMarqueeActiveRef.current || performance.now() - queueLastMarqueeEndAtRef.current < 260) return;
                         if (handleQueueRowSelect(e, t, false)) return;
                         if ((e.target as HTMLElement)?.closest('button, input, a')) return;
-                        queueSelectionAnchorRef.current = t.id;
+                        if (isQSelected) {
+                          queueSelectionAnchorRef.current = null;
+                          setSelectedQueueIds([]);
+                          return;
+                        }
                         if (selectedQueueTracks.length > 0) {
+                          queueSelectionAnchorRef.current = null;
                           setSelectedQueueIds([]);
                         }
                         void player.playFromQueue(t);
                       }}
                       onContextMenu={(e) => handleOpenQueueContextMenu(e, t)}
-                      title="Click anywhere to replay · Drag handle to move · Shift/Ctrl+Click to select · Right-click for menu"
-                      className={`group flex items-center gap-1.5 px-1.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                      title="Click to replay · Drag to any playlist · Shift+Click/Drag or Ctrl+Click to highlight · Click selected again to unselect"
+                      className={`group flex items-center gap-1.5 px-1.5 py-1.5 rounded-md transition-colors cursor-grab active:cursor-grabbing ${
                         isQSelected
                           ? 'bg-[#E08E45]/20 ring-1 ring-[#E08E45]/60 opacity-100'
                           : 'hover:bg-[#E08E45]/12 active:bg-[#E08E45]/20 opacity-75 hover:opacity-100'
                       }`}
                     >
                       <span
-                        draggable={!isQSelected}
-                        onDragStart={(e) => {
-                          e.stopPropagation();
-                          setActiveDraggedTrack(t, 'queue');
-                          const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                          try {
-                            e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                            e.dataTransfer.setData('text/plain', payload);
-                          } catch {
-                            // activeDraggedTrack carries drag reliably
-                          }
-                        }}
+                        data-queue-drag-handle="true"
+                        draggable
+                        onDragStart={(e) => handleQueueDragStart(e, t, 'queue')}
                         onDragEnd={() => {
                           clearActiveDraggedTrack();
                           setDraggingTrackTitle(null);
                         }}
                         onClick={(e) => e.stopPropagation()}
                         className="p-0.5 text-[#4B5563] hover:text-[#9CA3AF] cursor-grab active:cursor-grabbing shrink-0"
-                        title="Drag to playlist"
+                        title="Drag to playlist (drags all highlighted queue songs)"
                       >
                         <GripVertical className="w-3 h-3" />
                       </span>
@@ -6122,10 +6460,10 @@ export default function App() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleQuickAddTrackToActiveMix(t);
+                            handleOpenAddToMenu(t, e.currentTarget.getBoundingClientRect());
                           }}
                           className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
-                          title="Add to playlist"
+                          title="Add to playlist…"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
@@ -6152,38 +6490,51 @@ export default function App() {
                   const curOrigin = getTrackOriginLabel(cur);
                   return (
                     <div
-                      draggable={!isQSelected}
+                      data-queue-track-id={cur.id}
+                      draggable
                       onDragStart={(e) => {
                         if ((e.target as HTMLElement)?.closest('button, input, a')) {
                           e.preventDefault();
                           return;
                         }
-                        setActiveDraggedTrack(cur, 'now-playing');
-                        const payload = serializeDraggedTrack({
-                          trackId: cur.id,
-                          source: 'now-playing',
-                        });
-                        try {
-                          e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                          e.dataTransfer.setData('text/plain', payload);
-                          e.dataTransfer.effectAllowed = 'copyMove';
-                        } catch {
-                          // activeDraggedTrack carries drag reliably
-                        }
+                        handleQueueDragStart(e, cur, 'now-playing');
                       }}
                       onDragEnd={() => {
                         clearActiveDraggedTrack();
                         setDraggingTrackTitle(null);
                       }}
                       onClick={(e) => {
+                        if (queueMarqueeActiveRef.current || performance.now() - queueLastMarqueeEndAtRef.current < 260) return;
                         if (handleQueueRowSelect(e, cur, false)) return;
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) return;
+                        if (isQSelected || selectedQueueTracks.length > 0) {
+                          queueSelectionAnchorRef.current = null;
+                          setSelectedQueueIds([]);
+                        } else {
+                          queueSelectionAnchorRef.current = cur.id;
+                          setSelectedQueueIds([cur.id]);
+                        }
                       }}
                       onContextMenu={(e) => handleOpenQueueContextMenu(e, cur)}
-                      className={`group px-2.5 py-2.5 rounded-lg fazer-playing-row flex items-start gap-2 cursor-grab shadow-md ${
+                      className={`group px-2.5 py-2.5 rounded-lg fazer-playing-row flex items-start gap-2 shadow-md cursor-grab active:cursor-grabbing ${
                         isQSelected ? 'ring-2 ring-[#E08E45]' : ''
                       }`}
-                      title="Currently Playing · Shift/Ctrl+Click to select · Right-click for actions"
+                      title="Currently Playing · Drag to any playlist · Click to select/unselect · Shift+Click/Drag for multiple"
                     >
+                      <span
+                        data-queue-drag-handle="true"
+                        draggable
+                        onDragStart={(e) => handleQueueDragStart(e, cur, 'now-playing')}
+                        onDragEnd={() => {
+                          clearActiveDraggedTrack();
+                          setDraggingTrackTitle(null);
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-0.5 p-0.5 text-[#E08E45]/70 hover:text-[#E08E45] cursor-grab active:cursor-grabbing shrink-0"
+                        title="Drag playing track (or selected queue tracks) to playlist"
+                      >
+                        <GripVertical className="w-3 h-3" />
+                      </span>
                       <input
                         type="checkbox"
                         checked={isQSelected}
@@ -6208,7 +6559,7 @@ export default function App() {
                               <span className="w-[2px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
                             </span>
                           ) : (
-                            <GripVertical className="w-2.5 h-2.5 opacity-75" />
+                            <Play className="w-2.5 h-2.5 opacity-75" />
                           )}
                           <span>{effectivePlaying ? 'Now Playing' : 'Loaded'}</span>
                         </div>
@@ -6219,8 +6570,15 @@ export default function App() {
                           <button
                             type="button"
                             draggable={false}
-                            onMouseDown={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => {
+                              if (!e.shiftKey) e.stopPropagation();
+                            }}
                             onClick={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                e.stopPropagation();
+                                handleQueueRowSelect(e, cur, false);
+                                return;
+                              }
                               e.stopPropagation();
                               setMobileDrawerOpen(false);
                               handleVisitArtist(cur.artist, null);
@@ -6234,8 +6592,17 @@ export default function App() {
                           <button
                             type="button"
                             draggable={false}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onClick={(e) => handleGoToTrackAlbum(cur, e)}
+                            onMouseDown={(e) => {
+                              if (!e.shiftKey) e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                e.stopPropagation();
+                                handleQueueRowSelect(e, cur, false);
+                                return;
+                              }
+                              handleGoToTrackAlbum(cur, e);
+                            }}
                             className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
                             title={`Open album: ${cur.album || curOrigin.primary}`}
                           >
@@ -6247,10 +6614,10 @@ export default function App() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleQuickAddTrackToActiveMix(cur);
+                          handleOpenAddToMenu(cur, e.currentTarget.getBoundingClientRect());
                         }}
                         className="p-1 rounded text-[#E08E45] hover:bg-[#E08E45]/20 shrink-0"
-                        title="Add playing track to playlist"
+                        title="Add playing track to playlist…"
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
@@ -6264,44 +6631,53 @@ export default function App() {
                   return (
                     <div
                       key={`q-${t.id}-${i}`}
+                      data-queue-track-id={t.id}
+                      draggable
+                      onDragStart={(e) => {
+                        if ((e.target as HTMLElement)?.closest('button, input, a')) {
+                          e.preventDefault();
+                          return;
+                        }
+                        handleQueueDragStart(e, t, 'queue');
+                      }}
+                      onDragEnd={() => {
+                        clearActiveDraggedTrack();
+                        setDraggingTrackTitle(null);
+                      }}
                       onClick={(e) => {
+                        if (queueMarqueeActiveRef.current || performance.now() - queueLastMarqueeEndAtRef.current < 260) return;
                         if (handleQueueRowSelect(e, t, false)) return;
                         if ((e.target as HTMLElement)?.closest('button, input, a')) return;
-                        queueSelectionAnchorRef.current = t.id;
+                        if (isQSelected) {
+                          queueSelectionAnchorRef.current = null;
+                          setSelectedQueueIds([]);
+                          return;
+                        }
                         if (selectedQueueTracks.length > 0) {
+                          queueSelectionAnchorRef.current = null;
                           setSelectedQueueIds([]);
                         }
                         void player.playFromQueue(t);
                       }}
                       onContextMenu={(e) => handleOpenQueueContextMenu(e, t)}
-                      title="Click anywhere to play · Drag handle to move · Shift/Ctrl+Click to multi-select · Right-click for artist/album/menu"
-                      className={`group flex items-center gap-1.5 px-1.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                      title="Click to play · Drag to any playlist · Shift+Click/Drag or Ctrl+Click to highlight · Click selected again to unselect"
+                      className={`group flex items-center gap-1.5 px-1.5 py-1.5 rounded-md transition-colors cursor-grab active:cursor-grabbing ${
                         isQSelected
                           ? 'bg-[#E08E45]/20 ring-1 ring-[#E08E45]/60'
                           : 'hover:bg-[#E08E45]/12 active:bg-[#E08E45]/20'
                       }`}
                     >
                       <span
-                        draggable={!isQSelected}
-                        onDragStart={(e) => {
-                          e.stopPropagation();
-                          setActiveDraggedTrack(t, 'queue');
-                          const payload = serializeDraggedTrack({ trackId: t.id, source: 'queue' });
-                          try {
-                            e.dataTransfer.setData(TRACK_DRAG_MIME, payload);
-                            e.dataTransfer.setData('text/plain', payload);
-                            e.dataTransfer.effectAllowed = 'copyMove';
-                          } catch {
-                            // activeDraggedTrack carries drag reliably
-                          }
-                        }}
+                        data-queue-drag-handle="true"
+                        draggable
+                        onDragStart={(e) => handleQueueDragStart(e, t, 'queue')}
                         onDragEnd={() => {
                           clearActiveDraggedTrack();
                           setDraggingTrackTitle(null);
                         }}
                         onClick={(e) => e.stopPropagation()}
                         className="p-0.5 text-[#4B5563] hover:text-[#9CA3AF] cursor-grab active:cursor-grabbing shrink-0"
-                        title="Drag to playlist"
+                        title="Drag to playlist (drags all highlighted queue songs)"
                       >
                         <GripVertical className="w-3 h-3" />
                       </span>
@@ -6350,10 +6726,10 @@ export default function App() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleQuickAddTrackToActiveMix(t);
+                            handleOpenAddToMenu(t, e.currentTarget.getBoundingClientRect());
                           }}
                           className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#9CA3AF] hover:text-[#E08E45]"
-                          title="Add to playlist"
+                          title="Add to playlist…"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
@@ -6592,6 +6968,7 @@ export default function App() {
                 setActivePlaylistId(playlistId);
               }}
               onVisitArtist={handleVisitArtist}
+              onLocateTrackOnDrive={(t) => void handleLocateTrackOnDrive(t)}
               onClearArtistSelection={() => {
                 setSelectedArtist(null);
                 setSelectedAlbum(null);
@@ -6656,6 +7033,7 @@ export default function App() {
               onEnqueueMoreLikeThis={(tracks) => void handleEnqueueMoreLikeThis(tracks)}
               onAddTracksToPlaylist={handleAddTracksToPlaylist}
               onCreatePlaylistFromTracks={handleCreatePlaylistFromTracks}
+              recentlyUpdatedPlaylistId={recentlyUpdatedPlaylistId}
               onAuditionTrack={handleAuditionTrack}
               auditionSeconds={socialSettings.auditionSeconds}
               publicProfiles={publicProfiles}
@@ -6843,6 +7221,7 @@ export default function App() {
               return;
             }
             setActiveDraggedTrack(currentTrack, 'now-playing');
+            attachTrackDragGhost(e.dataTransfer, [currentTrack]);
             const payload = serializeDraggedTrack({
               trackId: currentTrack.id,
               source: 'now-playing',
@@ -6968,9 +7347,12 @@ export default function App() {
             <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
-                onClick={() => handleQuickAddTrackToActiveMix(currentTrack)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleOpenAddToMenu(currentTrack, e.currentTarget.getBoundingClientRect());
+                }}
                 className="p-1 rounded text-[#6B7280] hover:text-[#E08E45] hover:bg-white/10 transition-colors"
-                title="Add playing song to your active playlist mix"
+                title="Add playing song to a playlist…"
               >
                 <ListPlus className="w-3.5 h-3.5" />
               </button>
@@ -8057,7 +8439,8 @@ export default function App() {
           data-queue-context-menu="true"
           data-glass-interactive="true"
           style={{ left: queueContextMenu.x, top: queueContextMenu.y }}
-          className="fixed z-[150] w-64 rounded-xl bg-[#10131B]/98 backdrop-blur-2xl border border-white/[0.16] shadow-[0_24px_60px_rgba(0,0,0,0.75)] py-1.5 text-xs text-[#E5E7EB]"
+          className="fixed z-[160] w-68 max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl bg-[#10131B]/98 backdrop-blur-2xl border border-white/[0.16] shadow-[0_24px_60px_rgba(0,0,0,0.75)] py-1.5 text-xs text-[#E5E7EB]"
+          onMouseDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
           onDoubleClick={(e) => e.stopPropagation()}
         >
@@ -8078,6 +8461,111 @@ export default function App() {
               >
                 Clear
               </button>
+            )}
+          </div>
+
+          {/* Add to Playlist — placed right at the top so it is NEVER clipped off-screen */}
+          <div className="border-b border-white/[0.07] pb-1">
+            <button
+              type="button"
+              onClick={() => {
+                setQueueMenuShowPlaylists((v) => !v);
+                setQueueMenuCreatingList(false);
+              }}
+              className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-[#E08E45]/12 transition-colors"
+            >
+              <span className="inline-flex items-center gap-2 font-semibold text-[#F5CFA0]">
+                <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span>
+                  {queueContextMenu.tracks.length === 1
+                    ? 'Add to Playlist'
+                    : `Add ${queueContextMenu.tracks.length} songs to Playlist`}
+                </span>
+              </span>
+              <span className="text-[10px] text-[#9CA3AF]">{queueMenuShowPlaylists ? '▾' : '▸'}</span>
+            </button>
+
+            {queueMenuShowPlaylists && (
+              <div className="bg-[#0D1017] border-t border-white/[0.06] py-1 max-h-40 overflow-y-auto">
+                {savedPlaylists.length === 0 ? (
+                  <div className="px-4 py-1.5 text-[11px] text-[#9CA3AF]">
+                    No playlists yet — create one below
+                  </div>
+                ) : (
+                  savedPlaylists.map((pl) => (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleAddTracksToPlaylist(pl.id, queueContextMenu.tracks);
+                        setQueueContextMenu(null);
+                      }}
+                      className="w-full px-4 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-[#E08E45]/20 text-[#E5E7EB] hover:text-white text-[11px] transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <Plus className="w-3 h-3 text-[#E08E45] shrink-0" />
+                        <span className="truncate font-medium">{pl.name}</span>
+                      </span>
+                      <span className="font-mono tabular-nums text-[10px] text-[#9CA3AF] shrink-0">
+                        {pl.tracks.length}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {!queueMenuCreatingList ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setQueueMenuCreatingList(true);
+                }}
+                className="w-full px-3 py-1.5 text-left flex items-center gap-1.5 text-[11px] font-medium text-[#E08E45] hover:bg-white/[0.06]"
+              >
+                <Plus className="w-3 h-3" />
+                <span>New Playlist from Selection…</span>
+              </button>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleCreatePlaylistFromTracks(
+                    queueMenuNewListName.trim(),
+                    queueContextMenu.tracks
+                  );
+                  setQueueMenuNewListName('');
+                  setQueueMenuCreatingList(false);
+                  setQueueContextMenu(null);
+                }}
+                className="px-3 py-1.5 space-y-1.5 bg-[#0D1017] border-t border-white/[0.06]"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={queueMenuNewListName}
+                  onChange={(e) => setQueueMenuNewListName(e.target.value)}
+                  placeholder="Playlist name…"
+                  className="w-full rounded bg-[#141822] border border-white/15 px-2 py-1 text-[11px] text-white placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setQueueMenuCreatingList(false)}
+                    className="px-2 py-0.5 text-[10px] text-[#9CA3AF] hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-2 py-0.5 rounded bg-[#E08E45] text-[#0B0C0E] text-[10px] font-semibold"
+                  >
+                    Create ({queueContextMenu.tracks.length})
+                  </button>
+                </div>
+              </form>
             )}
           </div>
 
@@ -8150,6 +8638,28 @@ export default function App() {
             </span>
           </button>
 
+          {queueContextMenu.primaryTrack.sourceId === 'local' && (
+            <button
+              type="button"
+              onClick={() => {
+                const t = queueContextMenu.primaryTrack;
+                setQueueContextMenu(null);
+                void handleLocateTrackOnDrive(t);
+              }}
+              className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-[#E08E45]/15 hover:text-[#F5CFA0] transition-colors"
+            >
+              <span className="inline-flex items-center gap-2.5 min-w-0">
+                <FolderOpen className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span className="truncate font-medium">{fileManagerInfo.actionLabel}</span>
+              </span>
+              {queueContextMenu.primaryTrack.format && (
+                <span className="text-[10px] font-mono text-[#9CA3AF] uppercase shrink-0">
+                  {queueContextMenu.primaryTrack.format}
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -8180,97 +8690,6 @@ export default function App() {
               Loop {queueContextMenu.tracks.length === 1 ? 'Track' : `${queueContextMenu.tracks.length} Tracks`} (∞)
             </span>
           </button>
-
-          <div className="my-1 border-t border-white/[0.07]" />
-
-          {/* Add to Playlist submenu */}
-          <button
-            type="button"
-            onClick={() => {
-              setQueueMenuShowPlaylists((v) => !v);
-              setQueueMenuCreatingList(false);
-            }}
-            className="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-white/[0.06] transition-colors"
-          >
-            <span className="inline-flex items-center gap-2.5">
-              <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
-              <span>Add to Playlist…</span>
-            </span>
-            <span className="text-[10px] text-[#6B7280]">{queueMenuShowPlaylists ? '▾' : '▸'}</span>
-          </button>
-
-          {queueMenuShowPlaylists && (
-            <div className="bg-[#0D1017] border-y border-white/[0.06] py-1 max-h-40 overflow-y-auto">
-              {savedPlaylists.length === 0 ? (
-                <div className="px-4 py-1.5 text-[11px] text-[#6B7280]">No playlists yet</div>
-              ) : (
-                savedPlaylists.map((pl) => (
-                  <button
-                    key={pl.id}
-                    type="button"
-                    onClick={() => {
-                      handleAddTracksToPlaylist(pl.id, queueContextMenu.tracks);
-                      setQueueContextMenu(null);
-                    }}
-                    className="w-full px-4 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-white/[0.06] text-[11px]"
-                  >
-                    <span className="truncate">{pl.name}</span>
-                    <span className="font-mono tabular-nums text-[10px] text-[#6B7280]">
-                      {pl.tracks.length}
-                    </span>
-                  </button>
-                ))
-              )}
-              {!queueMenuCreatingList ? (
-                <button
-                  type="button"
-                  onClick={() => setQueueMenuCreatingList(true)}
-                  className="w-full px-4 py-1.5 text-left flex items-center gap-1.5 text-[11px] text-[#E08E45] hover:bg-white/[0.06]"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>New Playlist from Selection…</span>
-                </button>
-              ) : (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    handleCreatePlaylistFromTracks(
-                      queueMenuNewListName.trim(),
-                      queueContextMenu.tracks
-                    );
-                    setQueueMenuNewListName('');
-                    setQueueMenuCreatingList(false);
-                    setQueueContextMenu(null);
-                  }}
-                  className="px-3 py-1.5 space-y-1.5"
-                >
-                  <input
-                    type="text"
-                    autoFocus
-                    value={queueMenuNewListName}
-                    onChange={(e) => setQueueMenuNewListName(e.target.value)}
-                    placeholder="Playlist name…"
-                    className="w-full rounded bg-[#141822] border border-white/15 px-2 py-1 text-[11px] text-white placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
-                  />
-                  <div className="flex justify-end gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setQueueMenuCreatingList(false)}
-                      className="px-2 py-0.5 text-[10px] text-[#9CA3AF] hover:text-white"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-2 py-0.5 rounded bg-[#E08E45] text-[#0B0C0E] text-[10px] font-semibold"
-                    >
-                      Create
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
-          )}
 
           <div className="my-1 border-t border-white/[0.07]" />
 
@@ -8876,18 +9295,144 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating "Add to…" Context Menu */}
+      {/* Floating "Add to…" Context Menu (z-[160] so it always renders above Search dropdown & drawers) */}
       {addToMenu && (
         <div
+          data-add-to-menu="true"
+          data-glass-interactive="true"
+          onMouseDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           style={{ top: addToMenu.top, left: addToMenu.left }}
-          className="fixed z-50 w-62 rounded-xl bg-[#151820] border border-white/15 shadow-2xl py-1.5 text-xs"
+          className="fixed z-[160] w-[268px] max-h-[calc(100vh-16px)] overflow-y-auto rounded-xl bg-[#151820]/98 backdrop-blur-xl border border-white/15 shadow-[0_24px_60px_rgba(0,0,0,0.8)] py-1.5 text-xs"
         >
           <div className="px-3 py-1.5 border-b border-white/[0.07]">
             <div className="text-[#F3F4F6] font-medium truncate">{addToMenu.track.title}</div>
             <div className="text-[11px] text-[#9CA3AF] truncate">
               {getTrackOriginLabel(addToMenu.track).primary} · {addToMenu.track.sourceName}
             </div>
+          </div>
+
+          {/* Playlists — placed right at the top so adding songs is immediate and never clipped */}
+          <div className="border-b border-white/[0.07] py-1">
+            <div className="px-3 py-1 text-[11px] font-semibold text-[#F5CFA0] flex items-center gap-1.5">
+              <ListPlus className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+              <span>Add to Playlist</span>
+            </div>
+            <div className="max-h-40 overflow-y-auto bg-[#0E1118]/80 border-y border-white/[0.05]">
+              {savedPlaylists.length === 0 ? (
+                <div className="px-3 py-1.5 text-[11px] text-[#9CA3AF]">
+                  No playlists yet — create one below
+                </div>
+              ) : (
+                savedPlaylists.map((pl) => {
+                  const inList = playlists.containsTrack(pl.id, addToMenu.track);
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const added = playlists.toggleTrack(pl.id, addToMenu.track);
+                        const nextList = playlists.list();
+                        setSavedPlaylists(nextList);
+                        const updatedPl = nextList.find((item) => item.id === pl.id);
+                        if (added && updatedPl) {
+                          triggerPlaylistUpdateFlash(updatedPl.id);
+                          syncPublicPlaylistToVine(updatedPl);
+                          if (activeQueuePlaylistId === updatedPl.id && addToMenu.track.mediaKind !== 'image') {
+                            player.queueToEnd(addToMenu.track);
+                            setQueueSnap(player.getQueueSnapshot());
+                          }
+                          if (updatedPl.tracks.length >= 2) {
+                            void refreshPlaylistVibeNote(updatedPl.id);
+                          }
+                        } else if (!added && updatedPl) {
+                          syncPublicPlaylistToVine(updatedPl);
+                        }
+                        showNotice(
+                          added
+                            ? `Added "${addToMenu.track.title}" to "${pl.name}" (${updatedPl?.tracks.length ?? pl.tracks.length} tracks)`
+                            : `Removed "${addToMenu.track.title}" from "${pl.name}"`
+                        );
+                      }}
+                      className="w-full text-left px-3 py-1.5 hover:bg-[#E08E45]/20 text-[#E5E7EB] hover:text-white flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <span className="truncate font-medium">{pl.name}</span>
+                      <span className="inline-flex items-center gap-1.5 shrink-0">
+                        <span className="font-mono text-[10px] tabular-nums text-[#9CA3AF]">{pl.tracks.length}</span>
+                        {inList ? (
+                          <Check className="w-3.5 h-3.5 text-[#E08E45]" />
+                        ) : (
+                          <Plus className="w-3 h-3 text-[#6B7280]" />
+                        )}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="pt-2 px-2.5 pb-1 flex items-center gap-1.5">
+              <input
+                type="text"
+                value={menuNewListName}
+                onChange={(e) => setMenuNewListName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && menuNewListName.trim()) {
+                    const created = playlists.create(menuNewListName.trim(), [addToMenu.track]);
+                    setSavedPlaylists(playlists.list());
+                    triggerPlaylistUpdateFlash(created.id);
+                    showNotice(`Created "${created.name}" with "${addToMenu.track.title}"`);
+                    setAddToMenu(null);
+                  }
+                }}
+                placeholder="New playlist…"
+                className="flex-1 min-w-0 rounded bg-[#0B0C0E] border border-white/10 px-2 py-1 text-xs text-[#F3F4F6] focus:outline-none focus:border-[#E08E45]"
+              />
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!menuNewListName.trim()) return;
+                  const created = playlists.create(menuNewListName.trim(), [addToMenu.track]);
+                  setSavedPlaylists(playlists.list());
+                  triggerPlaylistUpdateFlash(created.id);
+                  showNotice(`Created "${created.name}" with "${addToMenu.track.title}"`);
+                  setAddToMenu(null);
+                }}
+                className="px-2 py-1 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold hover:bg-[#EB9F59]"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+
+          <div className="border-b border-white/[0.07] py-1">
+            <button
+              type="button"
+              onClick={() => {
+                player.queueUpNext(addToMenu.track);
+                setQueueSnap(player.getQueueSnapshot());
+                showNotice(`Queued "${addToMenu.track.title}" up next`);
+                setAddToMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#F3F4F6]"
+            >
+              Play Next (Up Next)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                player.queueToEnd(addToMenu.track);
+                setQueueSnap(player.getQueueSnapshot());
+                showNotice(`Added "${addToMenu.track.title}" to Queue`);
+                setAddToMenu(null);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#F3F4F6]"
+            >
+              Add to End of Queue
+            </button>
           </div>
 
           <button
@@ -8950,6 +9495,28 @@ export default function App() {
             Open Album ({addToMenu.track.album || 'Singles & Loose Tracks'})
           </button>
 
+          {addToMenu.track.sourceId === 'local' && (
+            <button
+              type="button"
+              onClick={() => {
+                const t = addToMenu.track;
+                setAddToMenu(null);
+                void handleLocateTrackOnDrive(t);
+              }}
+              className="w-full text-left px-3 py-2 hover:bg-[#E08E45]/15 text-[#F5CFA0] flex items-center justify-between gap-2 transition-colors"
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <FolderOpen className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                <span className="truncate font-medium">{fileManagerInfo.actionLabel}</span>
+              </span>
+              {addToMenu.track.format && (
+                <span className="text-[10px] font-mono text-[#9CA3AF] uppercase shrink-0">
+                  {addToMenu.track.format}
+                </span>
+              )}
+            </button>
+          )}
+
           {addToMenu.track.sourceUrl && (
             <a
               href={addToMenu.track.sourceUrl}
@@ -8962,107 +9529,36 @@ export default function App() {
               <ExternalLink className="w-3 h-3 shrink-0" />
             </a>
           )}
-
-          <div className="border-t border-white/[0.07] mt-1 pt-1">
-            <button
-              type="button"
-              onClick={() => {
-                player.queueUpNext(addToMenu.track);
-                showNotice(`Queued "${addToMenu.track.title}" up next`);
-                setAddToMenu(null);
-              }}
-              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#F3F4F6]"
-            >
-              Play Next (Up Next)
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                player.queueToEnd(addToMenu.track);
-                setQueueSnap(player.getQueueSnapshot());
-                showNotice(`Added "${addToMenu.track.title}" to Queue`);
-                setAddToMenu(null);
-              }}
-              className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#F3F4F6]"
-            >
-              Add to End of Queue
-            </button>
-          </div>
-
-          {savedPlaylists.length > 0 && (
-            <div className="border-t border-white/[0.07] mt-1 pt-1 max-h-36 overflow-y-auto">
-              <div className="px-3 py-1 text-[11px] text-[#6B7280]">
-                Playlists (any source)
-              </div>
-              {savedPlaylists.map((pl) => {
-                  const inList = playlists.containsTrack(pl.id, addToMenu.track.id);
-                  return (
-                    <button
-                      key={pl.id}
-                      type="button"
-                      onClick={() => {
-                        const added = playlists.toggleTrack(pl.id, addToMenu.track);
-                        const nextList = playlists.list();
-                        setSavedPlaylists(nextList);
-                        const updatedPl = nextList.find((item) => item.id === pl.id);
-                        if (added && updatedPl) {
-                          if (activeQueuePlaylistId === updatedPl.id && addToMenu.track.mediaKind !== 'image') {
-                            player.queueToEnd(addToMenu.track);
-                            setQueueSnap(player.getQueueSnapshot());
-                          }
-                          if (updatedPl.tracks.length >= 2) {
-                            void refreshPlaylistVibeNote(updatedPl.id);
-                          }
-                        }
-                        showNotice(
-                          added
-                            ? `Added "${addToMenu.track.title}" to "${pl.name}"`
-                            : `Removed "${addToMenu.track.title}" from "${pl.name}"`
-                        );
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-white/[0.06] text-[#D1D5DB] flex items-center justify-between gap-2"
-                    >
-                      <span className="truncate">{pl.name}</span>
-                      {inList && <Check className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />}
-                    </button>
-                  );
-                })}
-            </div>
-          )}
-
-          <div className="border-t border-white/[0.07] mt-1 pt-2 px-2.5 pb-1.5 flex items-center gap-1.5">
-            <input
-              type="text"
-              value={menuNewListName}
-              onChange={(e) => setMenuNewListName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && menuNewListName.trim()) {
-                  const created = playlists.create(menuNewListName.trim(), [addToMenu.track]);
-                  setSavedPlaylists(playlists.list());
-                  showNotice(`Created "${created.name}" with track`);
-                  setAddToMenu(null);
-                }
-              }}
-              placeholder="New playlist…"
-              className="flex-1 min-w-0 rounded bg-[#0B0C0E] border border-white/10 px-2 py-1 text-xs text-[#F3F4F6] focus:outline-none focus:border-[#E08E45]"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                if (!menuNewListName.trim()) return;
-                const created = playlists.create(menuNewListName.trim(), [addToMenu.track]);
-                setSavedPlaylists(playlists.list());
-                showNotice(`Created "${created.name}" with track`);
-                setAddToMenu(null);
-              }}
-              className="px-2 py-1 rounded bg-[#E08E45] text-[#0B0C0E] font-semibold"
-            >
-              Save
-            </button>
-          </div>
         </div>
       )}
+
+      {/* Locate Local File on Drive Modal (Show in Explorer / Reveal in Finder) */}
+      <LocateFileModal
+        open={Boolean(locateFileModal)}
+        track={locateFileModal?.track ?? null}
+        location={locateFileModal?.location ?? null}
+        onClose={() => setLocateFileModal(null)}
+        onSaveAbsolutePath={(trackId, absPath) => {
+          const updated = localProvider.saveTrackAbsolutePath(trackId, absPath);
+          if (updated && locateFileModal && locateFileModal.track.id === trackId) {
+            void localProvider.getLocalFileLocation(updated).then((nextLoc) => {
+              setLocateFileModal({ track: updated, location: nextLoc });
+            });
+          }
+          void player.refreshCatalog().then((all) => setCatalog(all));
+        }}
+        onRelinkFile={async (trackId, file, handle) => {
+          const updated = localProvider.relinkLocalFile(trackId, file, handle);
+          if (updated) {
+            const nextLoc = await localProvider.getLocalFileLocation(updated);
+            setLocateFileModal({ track: updated, location: nextLoc });
+          }
+          const all = await player.refreshCatalog();
+          setCatalog(all);
+        }}
+        onDownloadCopy={handleDownloadLocalTrackCopy}
+        onNotify={(msg, tone) => showNotice(msg, tone)}
+      />
 
       {/* Floating Extended Mixdown Window (10-Band EQ, Speed, Tone/Key Lock, Auto Beat Match, Reset) */}
       <ExtendedMixPopover
@@ -9097,10 +9593,10 @@ export default function App() {
         onResetMixdown={handleResetMixdown}
       />
 
-      {/* Global Floating Playlist Drop Dock — appears whenever dragging a track from Play Bar, Queue, or Library */}
+      {/* Global Floating Playlist Drop Dock — appears whenever dragging track(s) from Play Bar, Queue, or Library */}
       {activeDragged && (
         <div
-          aria-label="Drop song onto playlist"
+          aria-label="Drop songs onto playlist"
           onDragOver={(e) => {
             if (isTrackDragEvent(e.dataTransfer)) {
               e.preventDefault();
@@ -9119,7 +9615,9 @@ export default function App() {
             <span className="inline-flex items-center gap-1.5 font-display font-semibold text-[#F3F4F6] min-w-0 truncate">
               <ListMusic className="w-4 h-4 text-[#E08E45] shrink-0" />
               <span className="truncate">
-                Drop &ldquo;{activeDragged.track.title}&rdquo; onto any playlist:
+                {activeDragged.tracks.length > 1
+                  ? `Drop ${activeDragged.tracks.length} highlighted tracks onto any playlist:`
+                  : <>Drop &ldquo;{activeDragged.track.title}&rdquo; onto any playlist:</>}
               </span>
             </span>
             <span className="text-[10px] font-mono uppercase text-[#9CA3AF] shrink-0">
@@ -9127,7 +9625,9 @@ export default function App() {
                 ? 'From Queue'
                 : activeDragged.source === 'now-playing'
                   ? 'From Play Bar'
-                  : 'Track Drag'}
+                  : activeDragged.tracks.length > 1
+                    ? `${activeDragged.tracks.length} Tracks`
+                    : 'Track Drag'}
             </span>
           </div>
 
@@ -9148,10 +9648,20 @@ export default function App() {
                   onDrop={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    const dragged = activeDragged.track;
+                    const draggedTracks =
+                      activeDragged.tracks.length > 0 ? activeDragged.tracks : [activeDragged.track];
+                    const wasFromQueue = activeDragged.source === 'queue';
                     clearActiveDraggedTrack();
                     setDockHoverTarget(null);
-                    handleAddTrackToPlaylist(pl.id, dragged, { triggerAi: true });
+                    if (draggedTracks.length > 1) {
+                      handleAddTracksToPlaylist(pl.id, draggedTracks);
+                    } else {
+                      handleAddTrackToPlaylist(pl.id, draggedTracks[0], { triggerAi: true });
+                    }
+                    if (wasFromQueue && selectedQueueIds.length > 0) {
+                      queueSelectionAnchorRef.current = null;
+                      setSelectedQueueIds([]);
+                    }
                   }}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border transition-colors ${
                     isOver
@@ -9180,10 +9690,16 @@ export default function App() {
               onDrop={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                const dragged = activeDragged.track;
+                const draggedTracks =
+                  activeDragged.tracks.length > 0 ? activeDragged.tracks : [activeDragged.track];
+                const wasFromQueue = activeDragged.source === 'queue';
                 clearActiveDraggedTrack();
                 setDockHoverTarget(null);
-                handleDropTrackToNewPlaylist(dragged);
+                handleDropTracksToNewPlaylist(draggedTracks);
+                if (wasFromQueue && selectedQueueIds.length > 0) {
+                  queueSelectionAnchorRef.current = null;
+                  setSelectedQueueIds([]);
+                }
               }}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-dashed transition-colors ${
                 dockHoverTarget === '__new__'
@@ -9208,13 +9724,21 @@ export default function App() {
                 onDrop={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  const dragged = activeDragged.track;
+                  const draggedTracks = (
+                    activeDragged.tracks.length > 0 ? activeDragged.tracks : [activeDragged.track]
+                  ).filter((t) => t.mediaKind !== 'image');
                   clearActiveDraggedTrack();
                   setDockHoverTarget(null);
-                  if (dragged.mediaKind !== 'image') {
-                    player.queueUpNext(dragged);
+                  if (draggedTracks.length > 0) {
+                    for (let i = draggedTracks.length - 1; i >= 0; i--) {
+                      player.queueUpNext(draggedTracks[i]);
+                    }
                     setQueueSnap(player.getQueueSnapshot());
-                    showNotice(`Added "${dragged.title}" up next`);
+                    showNotice(
+                      draggedTracks.length === 1
+                        ? `Added "${draggedTracks[0].title}" up next`
+                        : `Added ${draggedTracks.length} tracks up next`
+                    );
                   }
                 }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border transition-colors ${

@@ -28,6 +28,24 @@ import {
 
 export type { ReadOnlyDirectoryHandle, ReadOnlyFileHandle };
 
+export interface LocalFileLocationInfo {
+  trackId: string;
+  fileName: string;
+  extension: string;
+  formatLabel: string;
+  mediaKind: 'music' | 'video' | 'image';
+  mimeType?: string;
+  fileSize?: number;
+  lastModified?: number;
+  absolutePath?: string;
+  relativePath?: string;
+  folderPath?: string;
+  rootFolderName?: string;
+  hasActiveHandle: boolean;
+  hasActiveFile: boolean;
+  storageKind: 'native-path' | 'directory-handle' | 'file-handle' | 'file-upload' | 'metadata-only';
+}
+
 /* -------------------------------------------------------------------------- */
 /* 1. Local Files & Folders Provider (Persisted via IndexedDB)                */
 /* -------------------------------------------------------------------------- */
@@ -438,6 +456,10 @@ export class LocalFileProvider implements MusicSourceProvider {
       if (!isMedia) continue;
 
       const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      const nativePath =
+        typeof (file as File & { path?: string }).path === 'string'
+          ? (file as File & { path?: string }).path?.trim() || undefined
+          : undefined;
       const id = `local:${relPath}:${file.size}:${file.lastModified}`;
       const fp = this.makeFingerprint(file.name, file.size, file.lastModified);
 
@@ -472,6 +494,12 @@ export class LocalFileProvider implements MusicSourceProvider {
         fileModifiedAt: file.lastModified || now,
         isUntitledOrNumbered: meta.isUntitledOrNumbered,
         isVariousArtists: meta.isVariousArtists,
+        localFilePath: nativePath,
+        localRelativePath: relPath,
+        localFileName: file.name,
+        localFileSize: file.size || undefined,
+        localMimeType: file.type || undefined,
+        sourceOrigin: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : undefined,
       };
       this.tracks.push(track);
       added.push(track);
@@ -556,6 +584,11 @@ export class LocalFileProvider implements MusicSourceProvider {
         artworkUrl = this.cacheImageObjectUrl(id, URL.createObjectURL(fileObj));
       }
 
+      const nativePath =
+        fileObj && typeof (fileObj as File & { path?: string }).path === 'string'
+          ? (fileObj as File & { path?: string }).path?.trim() || undefined
+          : undefined;
+
       const track: Track = {
         id,
         sourceId: this.descriptor.id,
@@ -572,6 +605,11 @@ export class LocalFileProvider implements MusicSourceProvider {
         fileModifiedAt: lastModified || now,
         isUntitledOrNumbered: resolvedUntitled,
         isVariousArtists: meta.isVariousArtists,
+        localFilePath: nativePath,
+        localRelativePath: handle.name,
+        localFileName: handle.name,
+        localFileSize: size || undefined,
+        localMimeType: fileObj?.type || undefined,
       };
       this.tracks.push(track);
       added.push(track);
@@ -642,6 +680,9 @@ export class LocalFileProvider implements MusicSourceProvider {
             addedAt: now,
             isUntitledOrNumbered: meta.isUntitledOrNumbered,
             isVariousArtists: meta.isVariousArtists,
+            localRelativePath: relPath,
+            localFileName: entry.name,
+            sourceOrigin: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : rootDir.name,
           };
           this.tracks.push(track);
           added.push(track);
@@ -722,6 +763,177 @@ export class LocalFileProvider implements MusicSourceProvider {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Resolves rich on-disk location details for any local track (audio, video, or image),
+   * including tracks imported via folders, file handles, direct uploads, or native desktop paths.
+   */
+  async getLocalFileLocation(track: Track): Promise<LocalFileLocationInfo> {
+    const storedTrack = this.tracks.find((t) => t.id === track.id) ?? track;
+    const directFile = this.files.get(track.id);
+    const handle = this.handles.get(track.id);
+    const folderKey = this.trackFolderKeys.get(track.id);
+    const folderHandle = folderKey ? this.folderHandles.get(folderKey) : undefined;
+
+    let liveFile: File | null = directFile ?? null;
+    if (!liveFile && handle) {
+      try {
+        if (!handle.queryPermission || (await handle.queryPermission({ mode: 'read' })) === 'granted') {
+          liveFile = await handle.getFile();
+        }
+      } catch {
+        // Keep metadata fallback without forcing a permission popup
+      }
+    }
+
+    const parsedFromId = extractLocalRelPathFromTrackId(track.id) ?? undefined;
+    const relativePath =
+      storedTrack.localRelativePath ||
+      (directFile as (File & { webkitRelativePath?: string }) | undefined)?.webkitRelativePath ||
+      parsedFromId ||
+      storedTrack.localFileName ||
+      handle?.name ||
+      directFile?.name ||
+      `${storedTrack.title}${storedTrack.format ? `.${storedTrack.format.toLowerCase()}` : ''}`;
+
+    const normalizedRel = relativePath.replace(/\\/g, '/');
+    const slashIdx = normalizedRel.lastIndexOf('/');
+    const fileName =
+      storedTrack.localFileName ||
+      handle?.name ||
+      liveFile?.name ||
+      (slashIdx >= 0 ? normalizedRel.slice(slashIdx + 1) : normalizedRel);
+
+    const folderPath =
+      slashIdx >= 0
+        ? normalizedRel.slice(0, slashIdx)
+        : folderHandle?.name ||
+          (folderKey ? folderKey.replace(/^folder:/, '') : undefined) ||
+          storedTrack.sourceOrigin ||
+          undefined;
+
+    const liveNativePath =
+      liveFile && typeof (liveFile as File & { path?: string }).path === 'string'
+        ? (liveFile as File & { path?: string }).path?.trim() || undefined
+        : undefined;
+    const absolutePath = storedTrack.localFilePath || liveNativePath || undefined;
+
+    const extMatch = fileName.match(/\.([^.]+)$/);
+    const extension = (extMatch?.[1] || storedTrack.format || 'FILE').toUpperCase();
+    const mediaKind: 'music' | 'video' | 'image' =
+      storedTrack.mediaKind ??
+      (LOCAL_IMAGE_EXTS.test(fileName)
+        ? 'image'
+        : LOCAL_VIDEO_EXTS.test(fileName)
+          ? 'video'
+          : 'music');
+
+    const storageKind: LocalFileLocationInfo['storageKind'] = absolutePath
+      ? 'native-path'
+      : folderHandle || track.id.startsWith('local-handle:')
+        ? 'directory-handle'
+        : handle
+          ? 'file-handle'
+          : directFile
+            ? 'file-upload'
+            : 'metadata-only';
+
+    return {
+      trackId: track.id,
+      fileName,
+      extension,
+      formatLabel: storedTrack.format || extension,
+      mediaKind,
+      mimeType: liveFile?.type || storedTrack.localMimeType || undefined,
+      fileSize: liveFile?.size || storedTrack.localFileSize || undefined,
+      lastModified: liveFile?.lastModified || storedTrack.fileModifiedAt || undefined,
+      absolutePath,
+      relativePath: normalizedRel,
+      folderPath,
+      rootFolderName: folderHandle?.name || (folderKey ? folderKey.replace(/^folder:/, '') : undefined),
+      hasActiveHandle: Boolean(handle),
+      hasActiveFile: Boolean(liveFile),
+      storageKind,
+    };
+  }
+
+  /**
+   * Saves a verified native disk path on a local track so Explorer/Finder can
+   * open directly to it on subsequent clicks.
+   */
+  saveTrackAbsolutePath(trackId: string, absolutePath: string): Track | null {
+    const cleaned = absolutePath.trim();
+    const target = this.tracks.find((t) => t.id === trackId);
+    if (!target) return null;
+    target.localFilePath = cleaned || undefined;
+    const handle = this.handles.get(trackId);
+    const file = this.files.get(trackId);
+    const folderKey = this.trackFolderKeys.get(trackId);
+    void savePersistedTracks([
+      {
+        id: trackId,
+        track: { ...target, artworkUrl: undefined },
+        handle,
+        file,
+        folderKey,
+      },
+    ]);
+    this.onMetadataUpdatedCb?.();
+    return { ...target };
+  }
+
+  /**
+   * Re-links a local track (audio, video, or image) to a newly located File or
+   * FileSystemFileHandle on drive without changing its track ID or playlist entries.
+   */
+  relinkLocalFile(
+    trackId: string,
+    file: File,
+    handle?: ReadOnlyFileHandle,
+    explicitAbsolutePath?: string
+  ): Track | null {
+    const target = this.tracks.find((t) => t.id === trackId);
+    if (!target) return null;
+
+    if (handle) {
+      this.handles.set(trackId, handle);
+    }
+    this.files.set(trackId, file);
+
+    const nativePath =
+      explicitAbsolutePath?.trim() ||
+      (typeof (file as File & { path?: string }).path === 'string'
+        ? (file as File & { path?: string }).path?.trim()
+        : undefined) ||
+      target.localFilePath;
+
+    const relPath =
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+      target.localRelativePath ||
+      file.name;
+    const ext = file.name.match(/\.([^.]+)$/)?.[1]?.toUpperCase();
+
+    target.localFileName = file.name;
+    target.localRelativePath = relPath;
+    target.localFileSize = file.size || target.localFileSize;
+    target.localMimeType = file.type || target.localMimeType;
+    target.fileModifiedAt = file.lastModified || target.fileModifiedAt;
+    if (ext) target.format = ext;
+    if (nativePath) target.localFilePath = nativePath;
+
+    const folderKey = this.trackFolderKeys.get(trackId);
+    void savePersistedTracks([
+      {
+        id: trackId,
+        track: { ...target, artworkUrl: undefined },
+        handle: handle ?? this.handles.get(trackId),
+        file,
+        folderKey,
+      },
+    ]);
+    this.onMetadataUpdatedCb?.();
+    return { ...target };
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {

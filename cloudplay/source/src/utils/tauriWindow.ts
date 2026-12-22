@@ -41,6 +41,118 @@ export async function openExternalUrl(url: string): Promise<boolean> {
   }
 }
 
+export type DesktopPlatform = 'mac' | 'windows' | 'linux';
+
+export function detectDesktopPlatform(): DesktopPlatform {
+  if (typeof navigator === 'undefined') return 'windows';
+  const navWithUaData = navigator as Navigator & {
+    userAgentData?: { platform?: string };
+  };
+  const rawPlatform = (
+    navWithUaData.userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    ''
+  ).toLowerCase();
+  if (/mac|darwin|iphone|ipad|ipod/.test(rawPlatform)) return 'mac';
+  if (/win/.test(rawPlatform)) return 'windows';
+  return 'linux';
+}
+
+export function getFileManagerInfo(): {
+  platform: DesktopPlatform;
+  actionLabel: string;
+  shortName: string;
+  folderActionLabel: string;
+} {
+  const platform = detectDesktopPlatform();
+  if (platform === 'mac') {
+    return {
+      platform,
+      actionLabel: 'Reveal in Finder',
+      shortName: 'Finder',
+      folderActionLabel: 'Open Folder in Finder',
+    };
+  }
+  if (platform === 'linux') {
+    return {
+      platform,
+      actionLabel: 'Show in Files',
+      shortName: 'Files',
+      folderActionLabel: 'Open Folder in Files',
+    };
+  }
+  return {
+    platform: 'windows',
+    actionLabel: 'Show in Explorer',
+    shortName: 'Explorer',
+    folderActionLabel: 'Open Folder in Explorer',
+  };
+}
+
+/**
+ * Reveals a local file or folder in Windows File Explorer, macOS Finder, or
+ * Linux Files when running inside the native Tauri desktop app.
+ */
+export async function revealLocalPathInFileManager(
+  targetPath: string
+): Promise<{ revealed: boolean; unsupportedRuntime?: boolean; error?: string }> {
+  const cleaned = targetPath.trim();
+  if (!cleaned) {
+    return { revealed: false, error: 'No filesystem path is available for this item.' };
+  }
+  if (/[\0\r\n]/.test(cleaned)) {
+    return { revealed: false, error: 'Invalid filesystem path.' };
+  }
+  if (typeof window === 'undefined') {
+    return { revealed: false, unsupportedRuntime: true };
+  }
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') {
+    return { revealed: false, unsupportedRuntime: true };
+  }
+  try {
+    await internals.invoke('reveal_in_file_manager', { path: cleaned });
+    return { revealed: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { revealed: false, error: message };
+  }
+}
+
+/**
+ * Safely opens a mailto: draft in the user's default mail client without
+ * relying on window.open or shell interpolation.
+ */
+export async function openMailtoUrl(mailtoUrl: string): Promise<boolean> {
+  if (!/^mailto:/i.test(mailtoUrl) || /[\0\r\n]/.test(mailtoUrl)) return false;
+  if (typeof window === 'undefined') return false;
+
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === 'function') {
+    try {
+      await internals.invoke('open_external_url', { url: mailtoUrl });
+      return true;
+    } catch {
+      // Fall back to safe anchor click if running an older desktop binary
+    }
+  }
+
+  try {
+    const a = document.createElement('a');
+    a.href = mailtoUrl;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Applies real OS-level Chameleon transparent window behavior when running inside
  * the Tauri 2.0 desktop build:

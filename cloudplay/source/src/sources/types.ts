@@ -36,6 +36,16 @@ export interface Track {
   sourceOrigin?: string;
   /** Native web URL for opening the track directly in YouTube, SoundCloud, Audius, Archive.org, etc. */
   sourceUrl?: string;
+  /** Absolute OS filesystem path when available (e.g. desktop runtime or user-linked native path) */
+  localFilePath?: string;
+  /** Relative folder/file path on disk (e.g. from folder import or webkitRelativePath) */
+  localRelativePath?: string;
+  /** Original local filename with extension (e.g. "01 - Track.flac", "clip.mp4", "cover.png") */
+  localFileName?: string;
+  /** Byte size of the local file when known */
+  localFileSize?: number;
+  /** MIME type of the local file when known */
+  localMimeType?: string;
 }
 
 export type NativeLikeSyncStatus = 'synced' | 'queued-auth' | 'local-only' | 'error';

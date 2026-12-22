@@ -18,13 +18,18 @@ export const TRACK_DRAG_MIME = 'application/x-fazer-track';
 
 export interface DraggedTrackPayload {
   trackId: string;
+  trackIds?: string[];
   source: 'library' | 'queue' | 'playlist' | 'now-playing';
 }
 
-let activeDraggedTrack: { track: Track; source: DraggedTrackPayload['source'] } | null = null;
-const dragListeners = new Set<
-  (active: { track: Track; source: DraggedTrackPayload['source'] } | null) => void
->();
+export interface ActiveDraggedTracks {
+  track: Track;
+  tracks: Track[];
+  source: DraggedTrackPayload['source'];
+}
+
+let activeDraggedTrack: ActiveDraggedTracks | null = null;
+const dragListeners = new Set<(active: ActiveDraggedTracks | null) => void>();
 
 function emitDragChange(): void {
   for (const listener of dragListeners) {
@@ -33,7 +38,7 @@ function emitDragChange(): void {
 }
 
 export function subscribeDraggedTrack(
-  listener: (active: { track: Track; source: DraggedTrackPayload['source'] } | null) => void
+  listener: (active: ActiveDraggedTracks | null) => void
 ): () => void {
   dragListeners.add(listener);
   return () => {
@@ -41,18 +46,31 @@ export function subscribeDraggedTrack(
   };
 }
 
+export function setActiveDraggedTracks(
+  tracks: Track[],
+  source: DraggedTrackPayload['source']
+): void {
+  if (!tracks || tracks.length === 0) return;
+  const deduped: Track[] = [];
+  const seen = new Set<string>();
+  for (const t of tracks) {
+    if (!t || seen.has(t.id)) continue;
+    seen.add(t.id);
+    deduped.push(t);
+  }
+  if (deduped.length === 0) return;
+  activeDraggedTrack = { track: deduped[0], tracks: deduped, source };
+  emitDragChange();
+}
+
 export function setActiveDraggedTrack(
   track: Track,
   source: DraggedTrackPayload['source']
 ): void {
-  activeDraggedTrack = { track, source };
-  emitDragChange();
+  setActiveDraggedTracks([track], source);
 }
 
-export function getActiveDraggedTrack(): {
-  track: Track;
-  source: DraggedTrackPayload['source'];
-} | null {
+export function getActiveDraggedTrack(): ActiveDraggedTracks | null {
   return activeDraggedTrack;
 }
 
@@ -81,9 +99,19 @@ export function parseDraggedTrack(dt: DataTransfer): DraggedTrackPayload | null 
     const raw = dt.getData(TRACK_DRAG_MIME) || dt.getData('text/plain');
     if (raw && raw.startsWith('{')) {
       const parsed = JSON.parse(raw) as Partial<DraggedTrackPayload>;
-      if (typeof parsed.trackId === 'string' && parsed.trackId) {
+      const ids = Array.isArray(parsed.trackIds)
+        ? parsed.trackIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : undefined;
+      const primaryId =
+        typeof parsed.trackId === 'string' && parsed.trackId
+          ? parsed.trackId
+          : ids && ids.length > 0
+            ? ids[0]
+            : '';
+      if (primaryId) {
         return {
-          trackId: parsed.trackId,
+          trackId: primaryId,
+          trackIds: ids && ids.length > 0 ? ids : [primaryId],
           source: parsed.source ?? 'library',
         };
       }
@@ -94,10 +122,47 @@ export function parseDraggedTrack(dt: DataTransfer): DraggedTrackPayload | null 
   if (activeDraggedTrack) {
     return {
       trackId: activeDraggedTrack.track.id,
+      trackIds: activeDraggedTrack.tracks.map((t) => t.id),
       source: activeDraggedTrack.source,
     };
   }
   return null;
+}
+
+/**
+ * Attaches a compact, crisp drag ghost badge ("♪ Title" or "♪ N tracks")
+ * to an HTML5 drag DataTransfer and cleans up the temporary node on the next frame.
+ */
+export function attachTrackDragGhost(dt: DataTransfer | null | undefined, tracks: Track[]): void {
+  if (!dt || typeof dt.setDragImage !== 'function' || tracks.length === 0) return;
+  try {
+    const ghost = document.createElement('div');
+    ghost.textContent =
+      tracks.length === 1
+        ? `♪ ${tracks[0].title.slice(0, 34)}`
+        : `♪ ${tracks.length} tracks`;
+    ghost.style.position = 'fixed';
+    ghost.style.top = '-999px';
+    ghost.style.left = '-999px';
+    ghost.style.padding = '5px 11px';
+    ghost.style.borderRadius = '8px';
+    ghost.style.background = '#151923';
+    ghost.style.color = '#F5CFA0';
+    ghost.style.border = '1px solid rgba(224, 142, 69, 0.75)';
+    ghost.style.fontSize = '12px';
+    ghost.style.fontWeight = '600';
+    ghost.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+    ghost.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.55)';
+    ghost.style.pointerEvents = 'none';
+    ghost.style.whiteSpace = 'nowrap';
+    document.body.appendChild(ghost);
+    dt.setDragImage(ghost, 14, 14);
+    requestAnimationFrame(() => {
+      if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+    });
+  } catch {
+    // Fallback to browser default drag image
+  }
 }
 
 function tokenize(text: string | undefined): Set<string> {

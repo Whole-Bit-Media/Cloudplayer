@@ -1,4 +1,4 @@
-﻿mod auth;
+mod auth;
 mod history;
 mod loopback;
 mod taskbar;
@@ -337,29 +337,90 @@ fn set_cursor_pass_through(window: tauri::WebviewWindow, ignore: bool) -> Result
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs are allowed".to_string());
+    if url.contains('\0') || url.contains('\r') || url.contains('\n') {
+        return Err("Invalid URL characters".to_string());
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) {
+        return Err("Only http://, https://, and mailto: URLs are allowed".to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
+        std::process::Command::new("explorer.exe")
+            .arg(&url)
             .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
+            .map_err(|e| format!("Failed to open external link: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
             .arg(&url)
             .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
+            .map_err(|e| format!("Failed to open external link: {e}"))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
             .arg(&url)
             .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
+            .map_err(|e| format!("Failed to open external link: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_in_file_manager(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("Invalid local path".to_string());
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    if !target.exists() {
+        return Err(format!("Local file or folder was not found on disk: {}", trimmed));
+    }
+    let canonical = target.canonicalize().unwrap_or(target);
+
+    #[cfg(target_os = "windows")]
+    {
+        let cleaned = canonical.to_string_lossy().to_string();
+        let win_path = cleaned.strip_prefix(r"\\?\").unwrap_or(&cleaned);
+        if canonical.is_dir() {
+            std::process::Command::new("explorer.exe")
+                .arg(win_path)
+                .spawn()
+                .map_err(|e| format!("Failed to open File Explorer: {e}"))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", win_path))
+                .spawn()
+                .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if canonical.is_dir() {
+            std::process::Command::new("open")
+                .arg(&canonical)
+                .spawn()
+                .map_err(|e| format!("Failed to open folder in Finder: {e}"))?;
+        } else {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(&canonical)
+                .spawn()
+                .map_err(|e| format!("Failed to reveal file in Finder: {e}"))?;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if canonical.is_dir() {
+            canonical.as_path()
+        } else {
+            canonical.parent().unwrap_or(canonical.as_path())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
     }
     Ok(())
 }
@@ -925,6 +986,7 @@ pub fn run() {
             set_glass_interactive_rects,
             set_cursor_pass_through,
             open_external_url,
+            reveal_in_file_manager,
             close_app_window,
             snap_window_edge,
             list_system_windows,

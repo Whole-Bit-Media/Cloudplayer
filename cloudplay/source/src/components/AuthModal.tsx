@@ -32,6 +32,7 @@ import {
   TASTE_MOOD_OPTIONS,
 } from '../social/tasteProfile';
 import { openExternalUrl } from '../utils/tauriWindow';
+import { EmailInviterSection } from './EmailInviterSection';
 
 interface AuthModalProps {
   open: boolean;
@@ -1004,6 +1005,18 @@ export function AuthModal({
                   </div>
                 )}
               </div>
+
+              {/* Section 4: Email Inviter (below Sign-In — standard letter, GitHub location, up to 10 invites) */}
+              <EmailInviterSection
+                senderLabel={
+                  myFazeHandle
+                    ? `@${myFazeHandle}`
+                    : activeAccount?.fazeHandle
+                      ? `@${activeAccount.fazeHandle}`
+                      : user?.displayName || null
+                }
+                senderEmail={user?.email || null}
+              />
             </>
           )}
         </div>
