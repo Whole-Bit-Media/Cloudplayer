@@ -31,6 +31,25 @@
 
 ---
 
+## Connecting Services & Streaming From Your Own Server
+
+### Adding Streaming & Cloud Services
+Open **Sources & Importer** in CloudPlay to link all of your music and media catalogs into one queue:
+- **Self-Hosted Media Servers:** Connect **Subsonic**, **Navidrome**, **Jellyfin**, or **Plex** with your server URL and login—credentials stay encrypted locally in your OS keychain.
+- **Cloud Storage:** Link **Google Drive** or **Dropbox** to stream audio, video, and image libraries directly from your cloud folders.
+- **Web & Social Sources:** Add **SoundCloud**, **Bandcamp**, **YouTube** (tracks, playlists, or Takeout `watch-history.json`), and **Podcasts** / RSS feeds.
+- **Local Files & Mobile Sync:** Import local folders on desktop and stream your library and random queues straight to your phone.
+
+### Creating a Music Server to Stream From
+1. **Pick a lightweight server:** Install **Navidrome** (Subsonic API), **Jellyfin**, or **Plex** on your PC, Mac, NAS, or home server and point it to your music library folder.
+2. **Make it reachable:** Access it on your local network or expose it securely over HTTPS (e.g., via Tailscale, Cloudflare Tunnel, or a reverse proxy) so mobile devices can connect away from home.
+3. **Connect in CloudPlay:** In **Sources & Importer**, choose your server type, enter the server URL and credentials, and test the connection.
+4. **Broadcast & Jam:** Play from your personal station, invite friends to listen to live group playlists, or open a public jam in **The Vine**.
+
+For step-by-step mobile setup, see the **Mobile Sources & Servers** guide on [Wholebitmedia — CloudPlay](https://sites.google.com/view/wholebitmedia/cloudplay).
+
+---
+
 ## Downloads
 
 | Platform | Download | Notes |
