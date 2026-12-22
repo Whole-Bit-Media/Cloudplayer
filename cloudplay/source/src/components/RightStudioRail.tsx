@@ -26,7 +26,10 @@ import {
   normalizeFazeHandle,
   PublicProfileDoc,
 } from '../social/types';
+import { getSourceVisualMeta } from '../sources/sourceBadges';
 import { MusicSourceProvider, Track } from '../sources/types';
+import { translateUi, type UiLanguageCode } from '../i18n/translations';
+import { LanguageTranslateControl } from './LanguageTranslateControl';
 
 interface RightStudioRailProps {
   // Section 1: Connected Sources
@@ -72,6 +75,11 @@ interface RightStudioRailProps {
   isUserOnline: boolean;
   onSignInRequest: () => void;
   onOpenProxyRoom: (profile?: PublicProfileDoc) => void;
+  // Front-page Language Selector & Message Translation Radio Toggle
+  uiLanguage: UiLanguageCode;
+  translateMessagesEnabled: boolean;
+  onLanguageChange: (lang: UiLanguageCode) => void;
+  onTranslateMessagesChange: (enabled: boolean) => void;
 }
 
 export const RightStudioRail: React.FC<RightStudioRailProps> = ({
@@ -113,6 +121,10 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
   isUserOnline,
   onSignInRequest,
   onOpenProxyRoom,
+  uiLanguage,
+  translateMessagesEnabled,
+  onLanguageChange,
+  onTranslateMessagesChange,
 }) => {
   const directVideoHostRef = useRef<HTMLDivElement | null>(null);
   const [userFilter, setUserFilter] = useState<'all' | 'here' | 'bots'>('all');
@@ -145,10 +157,7 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
     };
   }, [engine, showDirectBgInline, bgDirectVideoTrack?.id]);
 
-  const connectedProviders = useMemo(
-    () => providers.filter((p) => p.authState() === 'connected'),
-    [providers]
-  );
+  const connectedProviders = providers.filter((p) => p.authState() === 'connected');
 
   const onlineRoster = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -188,33 +197,42 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
       {/* SECTION 1 (TOP): Connected Sources */}
       <section className="px-3.5 py-3 border-b border-white/[0.08] space-y-2.5 shrink-0">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-display font-semibold text-[#D1D5DB]">
-            Connected Sources
+          <h2 className="text-xs font-display font-semibold text-[#D1D5DB] flex items-center gap-1.5">
+            <span>{translateUi(uiLanguage, 'rail.connectedSources')}</span>
+            <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+              ({connectedProviders.length})
+            </span>
           </h2>
           <button
             type="button"
             onClick={onOpenSourcesManager}
             className="text-[11px] font-medium text-[#E08E45] hover:text-[#EB9F59] transition-colors"
           >
-            Manage
+            {translateUi(uiLanguage, 'rail.manage')}
           </button>
         </div>
 
-        <ul className="space-y-0.5 max-h-32 overflow-y-auto pr-0.5">
+        <ul className="space-y-0.5 max-h-52 overflow-y-auto pr-0.5">
           {connectedProviders.map((p) => {
             const id = p.descriptor.id;
             const count = getSourceTrackCount(id);
             const enabled = isSourceEnabled(id);
             const isFiltered = sourceFilterId === id;
+            const visual = getSourceVisualMeta(id, p.descriptor.name, p.descriptor.category);
+            const accountLabel = p.getConnectionLabel?.();
+            const originSubtitle = accountLabel
+              ? `${visual.originTag} · ${accountLabel}`
+              : visual.originTag;
 
             return (
               <li
                 key={id}
-                className={`flex items-center justify-between gap-2 px-2 py-1 rounded-md text-xs transition-colors ${
+                className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-xs transition-colors ${
                   isFiltered
-                    ? 'bg-[#1C2029] text-[#F3F4F6]'
+                    ? 'bg-[#1C2029] text-[#F3F4F6] ring-1 ring-[#E08E45]/35'
                     : 'text-[#D1D5DB] hover:bg-white/[0.04]'
                 }`}
+                title={`${p.descriptor.name} — ${originSubtitle} (${count} tracks)`}
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <input
@@ -224,12 +242,20 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                     aria-label={`Include ${p.descriptor.name} in playback sources`}
                     className="accent-[#E08E45] rounded cursor-pointer shrink-0"
                   />
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: visual.dotColor }}
+                    aria-hidden="true"
+                  />
                   <button
                     type="button"
                     onClick={() => onSelectSourceFilter(isFiltered ? null : id)}
-                    className="truncate text-left hover:text-white"
+                    className="min-w-0 text-left hover:text-white flex flex-col"
                   >
-                    {p.descriptor.name}
+                    <span className="truncate leading-tight">{p.descriptor.name}</span>
+                    <span className="text-[10px] text-[#6B7280] truncate leading-tight">
+                      {originSubtitle}
+                    </span>
                   </button>
                 </div>
                 <span className="font-mono text-[11px] tabular-nums text-[#6B7280] shrink-0">
@@ -247,7 +273,7 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
             className="inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-[11px] font-medium bg-[#181B22] border border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap"
           >
             <FilePlus className="w-3.5 h-3.5 text-[#E08E45]" />
-            <span>Import Media</span>
+            <span>{translateUi(uiLanguage, 'header.importMedia')}</span>
           </button>
           <button
             type="button"
@@ -255,7 +281,7 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
             className="inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-[11px] font-medium bg-[#181B22] border border-white/[0.08] text-[#D1D5DB] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap"
           >
             <FolderPlus className="w-3.5 h-3.5 text-[#E08E45]" />
-            <span>Import Folder</span>
+            <span>{translateUi(uiLanguage, 'rail.folder')}</span>
           </button>
         </div>
 
@@ -498,7 +524,9 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                 adPlaying ? 'text-[#F5CFA0]' : 'text-[#9CA3AF]'
               }`}
             >
-              {adPlaying ? 'Ad Playing' : 'Your Ad Here'}
+              {adPlaying
+                ? translateUi(uiLanguage, 'rail.adPlaying')
+                : translateUi(uiLanguage, 'rail.yourAdHere')}
             </span>
             <p className="text-[11px] text-[#6B7280] leading-relaxed max-w-[215px]">
               {adPlaying
@@ -514,26 +542,26 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
         aria-label="Online users list and controls"
         className="flex-1 min-h-0 flex flex-col overflow-hidden"
       >
-        {/* Header & Filter Controls */}
+        {/* Header, Language Switcher + Translate Messages Radio, & Filter Controls */}
         <div className="px-3.5 pt-3 pb-2 space-y-2 border-b border-white/[0.06] shrink-0">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <Users className="w-3.5 h-3.5 text-emerald-400" />
-              <h2 className="text-xs font-display font-semibold text-[#F3F4F6]">
-                Online Users
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <h2 className="text-xs font-display font-semibold text-[#F3F4F6] truncate">
+                {translateUi(uiLanguage, 'rail.onlineUsers')}
               </h2>
-              <span className="font-mono text-[11px] tabular-nums text-emerald-400">
+              <span className="font-mono text-[11px] tabular-nums text-emerald-400 shrink-0">
                 {totalOnlineCount}
               </span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 shrink-0">
               {!isUserOnline ? (
                 <button
                   type="button"
                   onClick={onSignInRequest}
                   className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[#E08E45]/18 border border-[#E08E45]/50 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors"
                 >
-                  Sign In
+                  {translateUi(uiLanguage, 'header.signIn')}
                 </button>
               ) : (
                 <button
@@ -541,11 +569,19 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                   onClick={() => onOpenProxyRoom(undefined)}
                   className="text-[11px] text-[#E08E45] hover:text-[#EB9F59] font-medium transition-colors"
                 >
-                  Proxy Room
+                  {translateUi(uiLanguage, 'rail.proxyRoom')}
                 </button>
               )}
             </div>
           </div>
+
+          {/* Front-page Language Selector & Translate Other Users' Messages Radio Button */}
+          <LanguageTranslateControl
+            language={uiLanguage}
+            translateEnabled={translateMessagesEnabled}
+            onLanguageChange={onLanguageChange}
+            onTranslateEnabledChange={onTranslateMessagesChange}
+          />
 
           <div className="flex items-center gap-1.5">
             <div className="flex-1 relative">
@@ -554,23 +590,29 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                 type="text"
                 value={userSearch}
                 onChange={(e) => setUserSearch(e.target.value)}
-                placeholder="Filter online users…"
+                placeholder={translateUi(uiLanguage, 'rail.filterOnlineUsers')}
                 className="w-full rounded-md bg-[#0B0C0E] border border-white/10 pl-6 pr-2 py-1 text-[11px] text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
               />
             </div>
             <div className="flex items-center rounded-md bg-[#0B0C0E] border border-white/10 p-0.5 text-[10px]">
-              {(['all', 'here', 'bots'] as const).map((f) => (
+              {(
+                [
+                  ['all', 'rail.filterAll'],
+                  ['here', 'rail.filterHere'],
+                  ['bots', 'rail.filterBots'],
+                ] as const
+              ).map(([f, labelKey]) => (
                 <button
                   key={f}
                   type="button"
                   onClick={() => setUserFilter(f)}
-                  className={`px-1.5 py-0.5 rounded capitalize transition-colors ${
+                  className={`px-1.5 py-0.5 rounded transition-colors ${
                     userFilter === f
                       ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
                       : 'text-[#9CA3AF] hover:text-white'
                   }`}
                 >
-                  {f}
+                  {translateUi(uiLanguage, labelKey)}
                 </button>
               ))}
             </div>
@@ -584,10 +626,10 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
               <Users className="w-5 h-5 text-[#4B5563]" />
               <p className="text-[11px] text-[#6B7280] leading-relaxed">
                 {!isUserOnline
-                  ? 'Sign in to appear online and connect with live listeners.'
+                  ? translateUi(uiLanguage, 'rail.signInToAppear')
                   : userSearch.trim()
-                    ? 'No matching online users.'
-                    : 'No other listeners online right now.'}
+                    ? translateUi(uiLanguage, 'rail.noMatchingUsers')
+                    : translateUi(uiLanguage, 'rail.noOtherListeners')}
               </p>
               {!isUserOnline && (
                 <button
@@ -595,7 +637,7 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                   onClick={onSignInRequest}
                   className="px-3 py-1 rounded-md text-xs font-semibold bg-[#181C26] border border-[#E08E45]/45 text-[#E08E45] hover:bg-[#E08E45] hover:text-[#0B0C0E] transition-colors"
                 >
-                  Sign In &amp; Go Online
+                  {translateUi(uiLanguage, 'rail.signInGoOnline')}
                 </button>
               )}
             </div>

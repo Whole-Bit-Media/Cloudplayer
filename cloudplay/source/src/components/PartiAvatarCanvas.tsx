@@ -90,6 +90,8 @@ export interface PartiAvatarCanvasProps {
   transparentStage?: boolean;
   primaryActor: PartiActorSpec;
   museActor?: PartiActorSpec | null;
+  /** Optional 3rd Parti room avatar (strictly capped at 3 total actors: primary + muse + guest) */
+  guestActor?: PartiActorSpec | null;
   currentTrack?: Track | null;
   detectedBpm?: number | null;
   motionMode?: PartiMotionMode;
@@ -1185,6 +1187,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
   transparentStage = false,
   primaryActor,
   museActor = null,
+  guestActor = null,
   currentTrack = null,
   detectedBpm = null,
   motionMode = 'auto',
@@ -1202,6 +1205,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
   const playingRef = useRef(playing);
   const primaryRef = useRef(primaryActor);
   const museRef = useRef(museActor);
+  const guestRef = useRef(guestActor);
   const variantRef = useRef(fullStageVariant);
   const trackRef = useRef(currentTrack);
   const bpmRef = useRef(detectedBpm);
@@ -1220,6 +1224,7 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
   playingRef.current = playing;
   primaryRef.current = primaryActor;
   museRef.current = museActor;
+  guestRef.current = guestActor;
   variantRef.current = fullStageVariant;
   trackRef.current = currentTrack;
   bpmRef.current = detectedBpm;
@@ -1241,6 +1246,8 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
     primaryModel: primaryActor.customModelUrl ?? null,
     muse: museActor ? museActor.appearance : null,
     museModel: museActor?.customModelUrl ?? null,
+    guest: guestActor ? guestActor.appearance : null,
+    guestModel: guestActor?.customModelUrl ?? null,
   });
 
   useEffect(() => {
@@ -1399,19 +1406,26 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
       scene.add(disc);
     }
 
-    // Build Primary Actor (User)
+    // Build Primary Actor (User) — supports up to 3 total Parti avatars (primary + muse + guest)
+    const activeExtraCount = (museActor ? 1 : 0) + (guestActor ? 1 : 0);
+    const isTrio = activeExtraCount === 2;
+    const isDuo = activeExtraCount === 1;
+
     const primaryHandles: RigHandles =
       primaryActor.appearance.formFactor === 'vehicle'
         ? buildBeatVehicleActor(primaryActor.appearance)
         : buildStylizedHouseAvatar(primaryActor.appearance, maxAnisotropy);
 
-    const primaryX = museActor ? -0.96 : 0;
-    primaryHandles.root.position.set(primaryX, 0, 0);
-    if (museActor) {
+    const primaryX = isTrio ? -1.24 : isDuo ? -0.96 : 0;
+    const primaryZ = isTrio ? 0.14 : 0;
+    primaryHandles.root.position.set(primaryX, 0, primaryZ);
+    if (isTrio) {
+      primaryHandles.root.rotation.y = 0.26;
+    } else if (isDuo) {
       primaryHandles.root.rotation.y = 0.22;
     }
     scene.add(primaryHandles.root);
-    addContactShadow(primaryX, 0, primaryActor.appearance.formFactor === 'vehicle' ? 1.15 : 0.58);
+    addContactShadow(primaryX, primaryZ, primaryActor.appearance.formFactor === 'vehicle' ? 1.15 : 0.58);
 
     // Build Single Muse Actor (when Parti-ers are active)
     let museHandles: RigHandles | null = null;
@@ -1420,10 +1434,27 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
         museActor.appearance.formFactor === 'vehicle'
           ? buildBeatVehicleActor(museActor.appearance)
           : buildStylizedHouseAvatar(museActor.appearance, maxAnisotropy);
-      museHandles.root.position.set(0.96, 0, 0);
-      museHandles.root.rotation.y = -0.22;
+      const museX = isTrio ? 1.24 : 0.96;
+      const museZ = isTrio ? 0.14 : 0;
+      museHandles.root.position.set(museX, 0, museZ);
+      museHandles.root.rotation.y = isTrio ? -0.26 : -0.22;
       scene.add(museHandles.root);
-      addContactShadow(0.96, 0, museActor.appearance.formFactor === 'vehicle' ? 1.15 : 0.58);
+      addContactShadow(museX, museZ, museActor.appearance.formFactor === 'vehicle' ? 1.15 : 0.58);
+    }
+
+    // Build 3rd Parti Guest Actor (strict 3-avatar Parti cap)
+    let guestHandles: RigHandles | null = null;
+    if (guestActor) {
+      guestHandles =
+        guestActor.appearance.formFactor === 'vehicle'
+          ? buildBeatVehicleActor(guestActor.appearance)
+          : buildStylizedHouseAvatar(guestActor.appearance, maxAnisotropy);
+      const guestX = isTrio ? 0 : 0.96;
+      const guestZ = isTrio ? -0.34 : 0;
+      guestHandles.root.position.set(guestX, 0, guestZ);
+      guestHandles.root.rotation.y = isTrio ? 0 : -0.22;
+      scene.add(guestHandles.root);
+      addContactShadow(guestX, guestZ, guestActor.appearance.formFactor === 'vehicle' ? 1.15 : 0.58);
     }
 
     // Native @pixiv/three-vrm VRM 0.x & 1.0 Loader + GLB / FBX / OBJ / DAE / STL / PLY / 2.5D Sheet Support
@@ -1833,6 +1864,13 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
         museHandles,
         museActor.customModelUrl,
         museActor.appearance.customModelName
+      );
+    }
+    if (guestHandles && guestActor?.customModelUrl) {
+      attachCustomModel(
+        guestHandles,
+        guestActor.customModelUrl,
+        guestActor.appearance.customModelName
       );
     }
 
@@ -2430,6 +2468,22 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
         );
       }
 
+      if (guestHandles && guestRef.current) {
+        const guestChoreo = resolveActiveChoreography(dt, 1.0);
+        animateActor(
+          guestHandles,
+          guestRef.current.rig,
+          elapsed,
+          dt,
+          smoothBass,
+          smoothMid,
+          smoothTreble,
+          0.72,
+          guestRef.current.mood ?? 'absorbed',
+          guestChoreo.pose
+        );
+      }
+
       prevClothEnabled = clothEnabledRef.current;
 
       const isFull = mode === 'parti-full';
@@ -2473,7 +2527,8 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
         lastMotionStatusTime = nowMs;
         const primaryCloth = primaryHandles.clothRig?.summaries ?? [];
         const museCloth = museHandles?.clothRig?.summaries ?? [];
-        const combinedCloth = [...primaryCloth, ...museCloth];
+        const guestCloth = guestHandles?.clothRig?.summaries ?? [];
+        const combinedCloth = [...primaryCloth, ...museCloth, ...guestCloth];
         onMotionStatusRef.current({
           primarySkeletonFamily: primaryHandles.rigMap?.family ?? (primaryHandles.isCustomModel ? 'unrigged' : 'house-pack'),
           primarySkeletonLabel: primaryHandles.rigMap?.familyLabel ?? (primaryHandles.isCustomModel ? 'Custom Mesh' : 'Stylized House Rig'),
@@ -2496,7 +2551,8 @@ export const PartiAvatarCanvas: React.FC<PartiAvatarCanvasProps> = ({
           clothMeshes: combinedCloth,
           clothTotalVerts:
             (primaryHandles.clothRig?.totalSimulatedVerts ?? 0) +
-            (museHandles?.clothRig?.totalSimulatedVerts ?? 0),
+            (museHandles?.clothRig?.totalSimulatedVerts ?? 0) +
+            (guestHandles?.clothRig?.totalSimulatedVerts ?? 0),
         });
       }
 

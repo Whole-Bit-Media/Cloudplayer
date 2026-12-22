@@ -5,6 +5,19 @@ import {
   isRunningInTauri,
 } from '../utils/tauriWindow';
 
+export {
+  AVATAR_FORMAT_SIZE_SPECS,
+  PARTI_MAX_AVATARS,
+  checkPartiAvatarLimit,
+  formatAvatarBytes,
+  getAvatarFormatSizeSpec,
+  getFormatBudgetBadge,
+  validateAvatarModelFile,
+  type AvatarFileValidationResult,
+  type AvatarFormatSizeSpec,
+  type PartiAvatarLimitResult,
+} from './avatarValidation';
+
 export type MbtiType =
   | 'INTJ'
   | 'INTP'

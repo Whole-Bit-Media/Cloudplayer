@@ -1,12 +1,30 @@
-import { AudioWaveform, Layers, Palette, SlidersHorizontal, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  AudioWaveform,
+  FolderOpen,
+  Image as ImageIcon,
+  Layers,
+  Palette,
+  RefreshCw,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   BRAND_OPTIONS,
   ChameleonLayer,
   LooseBrandName,
   SocialUserSettings,
 } from '../social/types';
+import {
+  clearCloudPlayArtworkCache,
+  CloudPlayCacheStats,
+  getCloudPlayCacheStats,
+  linkVisibleCloudPlayFolder,
+  subscribeArtworkCache,
+} from '../storage/cloudplayArtworkCache';
 import { STUDIO_THEMES, THEME_CONCEPT_GROUPS } from '../themes/styleAtlasThemes';
-import { isRunningInTauri } from '../utils/tauriWindow';
+import { isRunningInTauri, revealLocalPathInFileManager } from '../utils/tauriWindow';
 
 interface SettingsModalProps {
   open: boolean;
@@ -16,6 +34,9 @@ interface SettingsModalProps {
   queueFadeSeconds: number;
   onQueueFadeEnabledChange: (enabled: boolean) => void;
   onQueueFadeSecondsChange: (seconds: number) => void;
+  onCrawlLocalArtwork?: () => Promise<{ scanned: number; cached: number; alreadyCached: number }>;
+  onClearLocalArtworkCache?: () => void;
+  onNotify?: (message: string) => void;
   onClose: () => void;
 }
 
@@ -47,10 +68,90 @@ export function SettingsModal({
   queueFadeSeconds,
   onQueueFadeEnabledChange,
   onQueueFadeSecondsChange,
+  onCrawlLocalArtwork,
+  onClearLocalArtworkCache,
+  onNotify,
   onClose,
 }: SettingsModalProps) {
+  const [cacheStats, setCacheStats] = useState<CloudPlayCacheStats | null>(null);
+  const [crawlingArt, setCrawlingArt] = useState(false);
+  const [artActionNote, setArtActionNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    const refresh = () => {
+      void getCloudPlayCacheStats().then((stats) => {
+        if (active) setCacheStats(stats);
+      });
+    };
+    refresh();
+    const unsub = subscribeArtworkCache(refresh);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [open]);
+
   if (!open) return null;
   const inTauri = isRunningInTauri();
+
+  const handleCrawlNow = async () => {
+    if (!onCrawlLocalArtwork || crawlingArt) return;
+    setCrawlingArt(true);
+    setArtActionNote(null);
+    try {
+      const res = await onCrawlLocalArtwork();
+      const stats = await getCloudPlayCacheStats();
+      setCacheStats(stats);
+      const summary =
+        res.cached > 0
+          ? `Cached ${res.cached} new cover${res.cached === 1 ? '' : 's'} into CloudPlay folder (${stats.cachedCount} total).`
+          : res.alreadyCached > 0
+            ? `All ${res.alreadyCached} album cover${res.alreadyCached === 1 ? '' : 's'} already cached in CloudPlay folder.`
+            : 'No new embedded or folder cover art found in currently imported local files.';
+      setArtActionNote(summary);
+      onNotify?.(summary);
+    } finally {
+      setCrawlingArt(false);
+    }
+  };
+
+  const handleOpenOrMirrorFolder = async () => {
+    if (inTauri && cacheStats?.folderPathLabel) {
+      const res = await revealLocalPathInFileManager(cacheStats.folderPathLabel);
+      if (!res.revealed && res.error) {
+        setArtActionNote(res.error);
+      }
+      return;
+    }
+    try {
+      const linked = await linkVisibleCloudPlayFolder();
+      if (!linked) {
+        setArtActionNote(
+          'Your browser uses CloudPlay’s private OPFS cache folder automatically (no visible folder picker supported in this browser).'
+        );
+        return;
+      }
+      const stats = await getCloudPlayCacheStats();
+      setCacheStats(stats);
+      const msg = `Mirrored ${linked.exportedCount} cached cover${linked.exportedCount === 1 ? '' : 's'} into ${linked.folderName}.`;
+      setArtActionNote(msg);
+      onNotify?.(msg);
+    } catch {
+      // User dismissed picker
+    }
+  };
+
+  const handleClearArtCache = async () => {
+    await clearCloudPlayArtworkCache();
+    onClearLocalArtworkCache?.();
+    const stats = await getCloudPlayCacheStats();
+    setCacheStats(stats);
+    const msg = 'Cleared CloudPlay artwork cache.';
+    setArtActionNote(msg);
+    onNotify?.(msg);
+  };
 
   return (
     <div
@@ -271,7 +372,13 @@ export function SettingsModal({
               <input
                 type="checkbox"
                 checked={settings.chameleonEnabled}
-                onChange={(e) => onChange({ chameleonEnabled: e.target.checked })}
+                onChange={(e) =>
+                  onChange(
+                    e.target.checked
+                      ? { chameleonEnabled: true, chameleonClickThrough: true }
+                      : { chameleonEnabled: false }
+                  )
+                }
                 className="accent-[#E08E45] w-4 h-4 shrink-0 cursor-pointer"
               />
             </div>
@@ -287,6 +394,7 @@ export function SettingsModal({
                       onChange({
                         chameleonLayer: opt.id,
                         chameleonEnabled: true,
+                        ...(settings.chameleonEnabled ? {} : { chameleonClickThrough: true }),
                       })
                     }
                     className={`p-2.5 rounded-lg border text-left transition-colors ${
@@ -530,6 +638,79 @@ export function SettingsModal({
                 className="accent-[#E08E45] w-4 h-4"
               />
             </label>
+          </div>
+
+          {/* Dedicated CloudPlay Local Artwork Crawler & Cache Folder */}
+          <div className="rounded-xl bg-[#0B0C0E] border border-white/[0.08] p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <ImageIcon className="w-4 h-4 text-[#E08E45] shrink-0" />
+                <div>
+                  <div className="text-[#F3F4F6] font-semibold">
+                    Local Artwork Crawler &amp; CloudPlay Folder
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF]">
+                    Silently extracts embedded MP3/FLAC/M4A art and folder covers from imported local files without extra prompts, saving fast thumbnails to a dedicated CloudPlay folder.
+                  </div>
+                </div>
+              </div>
+              <span className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded bg-white/[0.05] border border-white/10 text-[#F3F4F6] tabular-nums">
+                {cacheStats ? `${cacheStats.cachedCount} cached` : '…'}
+              </span>
+            </div>
+
+            <div className="rounded-lg bg-[#111318] border border-white/[0.06] px-3 py-2 text-[11px] space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#9CA3AF]">Dedicated Cache Folder</span>
+                <span className="font-mono text-[#E08E45] truncate max-w-[340px]" title={cacheStats?.folderPathLabel}>
+                  {cacheStats?.folderPathLabel ?? 'CloudPlay/artwork'}
+                </span>
+              </div>
+              {cacheStats?.visibleMirrorName && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#9CA3AF]">Mirrored Disk Folder</span>
+                  <span className="font-mono text-emerald-400 truncate">
+                    {cacheStats.visibleMirrorName}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {onCrawlLocalArtwork && (
+                <button
+                  type="button"
+                  onClick={() => void handleCrawlNow()}
+                  disabled={crawlingArt}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-[#E08E45]/18 text-[#F3C08C] border border-[#E08E45]/40 hover:bg-[#E08E45]/28 disabled:opacity-50 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${crawlingArt ? 'animate-spin' : ''}`} />
+                  <span>{crawlingArt ? 'Crawling Local Art…' : 'Crawl Local Art Now'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleOpenOrMirrorFolder()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-medium bg-white/[0.04] text-[#D1D5DB] border border-white/10 hover:text-white hover:bg-white/[0.08] transition-colors"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>{inTauri ? 'Open CloudPlay Folder' : 'Mirror to Disk Folder…'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleClearArtCache()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white/[0.03] text-[#9CA3AF] border border-white/10 hover:text-rose-300 hover:border-rose-400/30 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear Cache</span>
+              </button>
+            </div>
+
+            {artActionNote && (
+              <div className="text-[11px] text-[#9CA3AF] leading-relaxed">{artActionNote}</div>
+            )}
           </div>
         </div>
 

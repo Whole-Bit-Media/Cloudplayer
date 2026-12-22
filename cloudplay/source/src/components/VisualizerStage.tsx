@@ -25,6 +25,8 @@ import { Track } from '../sources/types';
 import { AVATAR_UPLOAD_FORMATS } from '../muse/museEngine';
 import { detectSoftwareWebGL } from '../visualizers/plugins3d';
 import { createVisualizerById, VISUALIZER_PLUGINS } from '../visualizers/registry';
+import { useTranslatedOtherMessages } from '../i18n/messageTranslator';
+import type { UiLanguageCode } from '../i18n/translations';
 import {
   AvatarStyle,
   DEFAULT_ROOM_FURNITURE,
@@ -68,6 +70,9 @@ interface VisualizerStageProps {
   onUpdateAvatar?: (patch: { avatarStyle?: AvatarStyle; avatarColor?: string }) => void;
   onExitPeek?: () => void;
   onPlayVisitorSong?: (profile: PublicProfileDoc) => void;
+  uiLanguage?: UiLanguageCode;
+  translateMessagesEnabled?: boolean;
+  myUid?: string | null;
 }
 
 type DockMode = 'visuals' | 'room';
@@ -121,6 +126,9 @@ export function VisualizerStage({
   onUpdateAvatar,
   onExitPeek,
   onPlayVisitorSong,
+  uiLanguage = 'en',
+  translateMessagesEnabled = false,
+  myUid = null,
 }: VisualizerStageProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const processorRef = useRef<AudioFrameProcessor | null>(null);
@@ -460,6 +468,11 @@ export function VisualizerStage({
   };
 
   const recentHudMessages = jamMessages.slice(-8);
+  const { translatedById: hudTranslations } = useTranslatedOtherMessages(recentHudMessages, {
+    enabled: Boolean(translateMessagesEnabled),
+    targetLang: uiLanguage,
+    myUid,
+  });
 
   return (
     <div className="relative flex-1 min-h-0 w-full bg-[#0B0C0E] overflow-hidden select-none">
@@ -546,19 +559,25 @@ export function VisualizerStage({
                 &gt; Join a Jam in the Jams tab to stream song-attached messages &amp; Sub Talks here.
               </div>
             ) : (
-              recentHudMessages.map((msg) => (
-                <div key={msg.id} className="text-[#E5E7EB] break-words">
-                  <span className="text-[#E08E45] font-semibold">{msg.authorName}</span>
-                  {msg.parentMessageId && (
-                    <span className="text-[#22D3EE] ml-1">[sub]</span>
-                  )}
-                  {msg.reasonTag && (
-                    <span className="text-[#9CA3AF] ml-1">({msg.reasonTag})</span>
-                  )}
-                  <span className="text-[#6B7280]">: </span>
-                  <span>{msg.text}</span>
-                </div>
-              ))
+              recentHudMessages.map((msg) => {
+                const tr = translateMessagesEnabled ? hudTranslations[msg.id] : undefined;
+                return (
+                  <div key={msg.id} className="text-[#E5E7EB] break-words">
+                    <span className="text-[#E08E45] font-semibold">{msg.authorName}</span>
+                    {msg.parentMessageId && (
+                      <span className="text-[#22D3EE] ml-1">[sub]</span>
+                    )}
+                    {msg.reasonTag && (
+                      <span className="text-[#9CA3AF] ml-1">({msg.reasonTag})</span>
+                    )}
+                    {tr?.changed && (
+                      <span className="text-cyan-400 ml-1">[tr]</span>
+                    )}
+                    <span className="text-[#6B7280]">: </span>
+                    <span>{tr?.translatedText || msg.text}</span>
+                  </div>
+                );
+              })
             )}
           </div>
         )}

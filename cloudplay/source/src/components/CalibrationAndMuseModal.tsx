@@ -32,13 +32,15 @@ import {
   MBTI_PROFILES,
   MUSE_BACKENDS,
   MUSE_BIAS_POOL,
+  PARTI_MAX_AVATARS,
   autofillMuseFromMbtiAndBiases,
+  checkPartiAvatarLimit,
   detectOllamaConnection,
   fetchMuseBackendStatus,
   formatOllamaModelSize,
-  isSupportedAvatarFileName,
   requestMuseReaction,
   rollRandomBiases,
+  validateAvatarModelFile,
   type AvatarAccentStyle,
   type AvatarFinish,
   type AvatarFormFactor,
@@ -85,6 +87,8 @@ interface CalibrationAndMuseModalProps {
   onUpdateMuse: (next: SingleMuseConfig) => void;
   museModelUrl: string | null;
   onImportMuseModel: (file: File | null) => void;
+  guestModelId?: string | null;
+  onImportGuestModel?: (file: File | null) => void;
   uploadedModels?: UploadedAvatarModelMeta[];
   onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
   onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
@@ -133,6 +137,7 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
   onUpdateMuse,
   museModelUrl,
   onImportMuseModel,
+  guestModelId = null,
   uploadedModels = [],
   onSelectUploadedModel,
   onDeleteUploadedModel,
@@ -276,15 +281,20 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
     onNotify(`Applied "${EQ_PRESETS[preset].label}" EQ to live audio and rig.`);
   };
 
+  const partiVaultFull = uploadedModels.length >= PARTI_MAX_AVATARS;
+
   const handleModelFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
     e.target.value = '';
     if (!file) return;
-    if (!isSupportedAvatarFileName(file.name)) {
-      onNotify(
-        'Choose a .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg character file.',
-        'warn'
-      );
+    const validation = validateAvatarModelFile(file);
+    if (!validation.ok) {
+      onNotify(validation.error || 'Unsupported or oversized character file.', 'warn');
+      return;
+    }
+    const limitCheck = checkPartiAvatarLimit(uploadedModels.length);
+    if (!limitCheck.ok) {
+      onNotify(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warn');
       return;
     }
     if (inspectedIsMuse) {
@@ -292,7 +302,11 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
     } else {
       onImportUserModel(file);
     }
-    onNotify(`Saved & loaded "${file.name}" onto the calibration stage.`);
+    if (validation.warning) {
+      onNotify(validation.warning, 'warn');
+    } else {
+      onNotify(`Saved & loaded "${file.name}" (${validation.sizeLabel}) onto the calibration stage.`);
+    }
   };
 
   const handleClearCustomModel = () => {
@@ -491,12 +505,25 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                 />
                 <button
                   type="button"
+                  disabled={partiVaultFull}
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#181D2A] border border-white/[0.1] text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50 transition-colors"
-                  title="Upload .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg character"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                    partiVaultFull
+                      ? 'bg-amber-500/10 border-amber-400/35 text-amber-200 cursor-not-allowed'
+                      : 'bg-[#181D2A] border-white/[0.1] text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50'
+                  }`}
+                  title={
+                    partiVaultFull
+                      ? `Parti 3-avatar limit reached (${uploadedModels.length}/${PARTI_MAX_AVATARS}). Delete one in Saved Avatars first.`
+                      : 'Upload rigged avatar (.vrm ≤35MB, .glb ≤40MB, .fbx ≤65MB, .dae ≤60MB, .obj/.ply ≤40MB, .stl ≤35MB, 2.5D ≤10MB)'
+                  }
                 >
                   <Upload className="w-3 h-3 text-[#E08E45]" />
-                  <span>Upload Character</span>
+                  <span>
+                    {partiVaultFull
+                      ? `Limit ${PARTI_MAX_AVATARS}/${PARTI_MAX_AVATARS}`
+                      : `Upload (${uploadedModels.length}/${PARTI_MAX_AVATARS})`}
+                  </span>
                 </button>
                 {inspectedModelUrl && (
                   <button
@@ -905,31 +932,37 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                     <div className="flex items-center justify-between gap-2">
                       <div>
                         <div className="text-xs font-semibold text-[#F3F4F6]">
-                          Saved Uploaded Avatars &amp; 3D Objects ({uploadedModels.length})
+                          Parti Avatars ({uploadedModels.length} / {PARTI_MAX_AVATARS} max)
                         </div>
                         <p className="text-[11px] text-[#9CA3AF]">
-                          Uploaded models are stored locally in this device’s vault so they stay loaded when you reopen the app.
+                          Parti supports up to {PARTI_MAX_AVATARS} saved avatars with format-calibrated rigged size checks (.vrm ≤35 MB · .glb ≤40 MB · .fbx ≤65 MB · .dae ≤60 MB · 2.5D ≤10 MB).
                         </p>
                       </div>
                       <button
                         type="button"
+                        disabled={partiVaultFull}
                         onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-[#22D3EE]/15 border border-[#22D3EE]/40 text-[#E0F2FE] hover:bg-[#22D3EE]/25 shrink-0"
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border shrink-0 ${
+                          partiVaultFull
+                            ? 'bg-amber-500/10 border-amber-400/35 text-amber-200 cursor-not-allowed'
+                            : 'bg-[#22D3EE]/15 border-[#22D3EE]/40 text-[#E0F2FE] hover:bg-[#22D3EE]/25'
+                        }`}
                       >
                         <Upload className="w-3.5 h-3.5 text-[#22D3EE]" />
-                        <span>Upload</span>
+                        <span>{partiVaultFull ? 'Full (3/3)' : 'Upload'}</span>
                       </button>
                     </div>
 
                     {uploadedModels.length === 0 ? (
                       <div className="rounded-lg bg-[#0D1018] border border-white/[0.06] px-3 py-2.5 text-[11px] text-[#9CA3AF]">
-                        No custom avatars or 3D objects uploaded yet. Click Upload above to save a .vrm, .glb, .fbx, .obj, or character sheet.
+                        No custom avatars uploaded yet (0/{PARTI_MAX_AVATARS}). Click Upload above to save a rigged .vrm, .glb, .fbx, .dae, .obj, or 2.5D character sheet.
                       </div>
                     ) : (
                       <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
                         {uploadedModels.map((item) => {
                           const isUserActive = userAvatar.appearance.customModelId === item.id;
                           const isMuseActive = muse.appearance.customModelId === item.id;
+                          const isGuestActive = guestModelId === item.id;
                           return (
                             <div
                               key={item.id}
@@ -939,7 +972,7 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                                 <div className="text-xs font-mono text-[#F3F4F6] truncate">
                                   {item.name}
                                 </div>
-                                <div className="text-[10px] text-[#9CA3AF] flex items-center gap-2 mt-0.5">
+                                <div className="text-[10px] text-[#9CA3AF] flex items-center gap-2 mt-0.5 flex-wrap">
                                   <span>{formatFileSizeShort(item.size)}</span>
                                   {isUserActive && (
                                     <span className="text-[#E08E45] font-semibold">Active on You</span>
@@ -949,9 +982,14 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                                       Active on {muse.name}
                                     </span>
                                   )}
+                                  {isGuestActive && (
+                                    <span className="text-[#A78BFA] font-semibold">
+                                      Active on 3rd Guest
+                                    </span>
+                                  )}
                                 </div>
                               </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -966,6 +1004,16 @@ export const CalibrationAndMuseModal: React.FC<CalibrationAndMuseModalProps> = (
                                   className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[#182032] border border-white/10 text-[#E5E7EB] hover:border-[#22D3EE]/60 hover:text-white"
                                 >
                                   Use on {inspectedIsMuse ? muse.name : 'You'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void onSelectUploadedModel?.('guest', item.id);
+                                    onNotify(`Loaded "${item.name}" as 3rd Parti Guest avatar.`);
+                                  }}
+                                  className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[#1A1630] border border-[#A78BFA]/35 text-[#DDD6FE] hover:border-[#A78BFA] hover:text-white"
+                                >
+                                  3rd Guest
                                 </button>
                                 <button
                                   type="button"

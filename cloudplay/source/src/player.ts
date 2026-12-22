@@ -749,6 +749,63 @@ export class CloudPlayer {
     this.notify();
   }
 
+  /**
+   * Smoothly fades out the currently playing track (YouTube or Web Audio) and stops it.
+   */
+  fadeOutCurrent(fadeSeconds?: number): number {
+    const audioSnap = this.audio.getSnapshot();
+    const defaultDur =
+      audioSnap.crossfadeSeconds >= 1.5 ? Math.min(6, audioSnap.crossfadeSeconds) : 2.5;
+    const dur =
+      typeof fadeSeconds === 'number' && Number.isFinite(fadeSeconds)
+        ? Math.max(0.5, Math.min(10, fadeSeconds))
+        : defaultDur;
+
+    if (this.isYouTubePrimary()) {
+      this.youtube.fadeOutAndStop(dur);
+    } else if (this.audio.hasLoadedMedia()) {
+      this.audio.fadeOutAndStop(dur);
+    }
+    this.pendingResumePositionSec = 0;
+    this.persistQueueState(true);
+    this.notify();
+    return dur;
+  }
+
+  /**
+   * Smoothly fades into the next track in queue (crossfading if audio is currently playing,
+   * or fading in cleanly from silence if paused/stopped).
+   */
+  async fadeInNext(fadeSeconds?: number): Promise<Track | null> {
+    const audioSnap = this.audio.getSnapshot();
+    const defaultDur =
+      audioSnap.crossfadeSeconds >= 1.5 ? Math.min(6, audioSnap.crossfadeSeconds) : 2.5;
+    const dur =
+      typeof fadeSeconds === 'number' && Number.isFinite(fadeSeconds)
+        ? Math.max(0.5, Math.min(10, fadeSeconds))
+        : defaultDur;
+
+    if (this.isYouTubePrimary() && this.youtube.hasNextInPlaylist()) {
+      this.youtube.nextPlaylistVideo();
+      this.notify();
+      return this.queue.getSnapshot().current;
+    }
+
+    const nextTrack = this.queue.advance(this.getActivePool(), {
+      isAutoAdvance: false,
+      suppressLoop: this.jamLoopLocked,
+    });
+    this.syncDeckLoopState();
+    this.notify();
+    if (!nextTrack) return null;
+
+    await this.playWithFallback(nextTrack, true, 0, {
+      fadeDurationSec: dur,
+      fadeInFromSilence: true,
+    });
+    return nextTrack;
+  }
+
   setRepeatMode(mode: RepeatMode): void {
     if (mode === 'off') {
       this.queue.clearSelectionLoop();
@@ -1220,7 +1277,10 @@ export class CloudPlayer {
     }
   }
 
-  async playTrack(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
+  async playTrack(
+    track: Track,
+    options?: { crossfade?: boolean; startAt?: number; rethrowAutoplayError?: boolean }
+  ): Promise<void> {
     if (this.isMusicCurrentlyPlaying() && this.isAnyVideoTrack(track)) {
       await this.playVideoAlongsideMusic(track);
       return;
@@ -1232,7 +1292,9 @@ export class CloudPlayer {
     this.queue.playNow(track, pool);
     this.syncDeckLoopState();
     this.notify();
-    await this.playWithFallback(track, options?.crossfade, options?.startAt);
+    await this.playWithFallback(track, options?.crossfade, options?.startAt, {
+      rethrowAutoplayError: options?.rethrowAutoplayError,
+    });
   }
 
   async playFromQueue(track: Track, options?: { crossfade?: boolean; startAt?: number }): Promise<void> {
@@ -1302,7 +1364,7 @@ export class CloudPlayer {
   async playTrackList(
     tracks: Track[],
     startIndex = 0,
-    options?: { forceMode?: PlayMode }
+    options?: { forceMode?: PlayMode; rethrowAutoplayError?: boolean }
   ): Promise<void> {
     const rawPlayable = tracks.filter((t) => !isTrackImage(t));
     if (rawPlayable.length === 0) return;
@@ -1332,7 +1394,9 @@ export class CloudPlayer {
     this.queue.playNow(target, playable);
     this.syncDeckLoopState();
     this.notify();
-    await this.playWithFallback(target, false);
+    await this.playWithFallback(target, false, 0, {
+      rethrowAutoplayError: options?.rethrowAutoplayError,
+    });
   }
 
   /**
@@ -1490,14 +1554,23 @@ export class CloudPlayer {
   private async playWithFallback(
     primary: Track,
     crossfade?: boolean,
-    startAt = 0
+    startAt = 0,
+    fadeOptions?: {
+      fadeDurationSec?: number;
+      fadeInFromSilence?: boolean;
+      rethrowAutoplayError?: boolean;
+    }
   ): Promise<void> {
     this.pendingResumePositionSec = 0;
     this.pendingResumeDurationSec = primary.durationSec ?? 0;
     const audioSnap = this.audio.getSnapshot();
+    const effectiveFadeSec =
+      typeof fadeOptions?.fadeDurationSec === 'number' && Number.isFinite(fadeOptions.fadeDurationSec)
+        ? Math.max(0, Math.min(15, fadeOptions.fadeDurationSec))
+        : audioSnap.crossfadeSeconds;
     const shouldFade =
-      Boolean(crossfade ?? audioSnap.crossfadeEnabled) && audioSnap.crossfadeSeconds >= 0.05;
-    const fadeSec = shouldFade ? audioSnap.crossfadeSeconds : 0;
+      Boolean(crossfade ?? audioSnap.crossfadeEnabled) && effectiveFadeSec >= 0.05;
+    const fadeSec = shouldFade ? effectiveFadeSec : 0;
 
     // YouTube video or selected YouTube playlist track
     if (primary.youtubeVideoId || primary.youtubePlaylistId) {
@@ -1578,6 +1651,8 @@ export class CloudPlayer {
         }
         await this.audio.play(res.url, {
           crossfade: shouldFade,
+          fadeDurationSec: fadeOptions?.fadeDurationSec,
+          fadeInFromSilence: fadeOptions?.fadeInFromSilence,
           startAt,
           revokeOnCleanup: res.revokeOnCleanup,
           isLiveStream: res.isLiveStream ?? candidate.isLiveStream,
@@ -1599,7 +1674,15 @@ export class CloudPlayer {
         this.notify();
         return;
       } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
         lastErrMsg = err instanceof Error ? err.message : '';
+        const isAutoplayBlocked =
+          errName === 'NotAllowedError' ||
+          /notallowederror|user didn't interact|autoplay/i.test(lastErrMsg);
+        if (isAutoplayBlocked && fadeOptions?.rethrowAutoplayError) {
+          this.notify();
+          throw err;
+        }
         if (i < candidates.length - 1) {
           this.emitNotice(
             `${candidate.sourceName} unavailable for "${candidate.title}" — trying alternate source…`,

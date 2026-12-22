@@ -140,10 +140,71 @@ export class WebAudioEngine implements IAudioEngine {
     return Boolean(this.decks[this.activeIdx].url);
   }
 
+  private unlockedGesture = false;
+
+  // Minimal 1-sample silent PCM WAV used only once inside a user click/tap
+  // to mark idle <video> decks as user-activated for hands-free voice playback.
+  private static readonly SILENT_WAV_DATA_URI =
+    'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+  /**
+   * Call inside any trusted user gesture (e.g. clicking the Voice Mic button)
+   * so Chrome/Safari/Edge unlock AudioContext and HTMLMediaElement playback
+   * before async SpeechRecognition callbacks trigger "play".
+   */
+  unlockFromUserGesture(): void {
+    try {
+      this.ensureAudioGraph();
+      if (this.ctx) {
+        if (this.ctx.state === 'suspended') {
+          void this.ctx.resume().catch(() => {});
+        }
+        // Play a 1-sample silent Web Audio buffer to unlock iOS/Safari AudioContext immediately
+        const buf = this.ctx.createBuffer(1, 1, 22050);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        src.start(0);
+      }
+      if (!this.unlockedGesture) {
+        this.unlockedGesture = true;
+        for (const deck of this.decks) {
+          if (deck.url) continue;
+          const el = deck.el;
+          const prevMuted = el.muted;
+          el.muted = true;
+          el.src = WebAudioEngine.SILENT_WAV_DATA_URI;
+          const p = el.play();
+          if (p && typeof p.then === 'function') {
+            void p
+              .then(() => {
+                if (!deck.url) {
+                  el.pause();
+                  el.removeAttribute('src');
+                  el.load();
+                }
+                el.muted = prevMuted;
+              })
+              .catch(() => {
+                if (!deck.url) {
+                  el.removeAttribute('src');
+                }
+                el.muted = prevMuted;
+              });
+          } else {
+            el.muted = prevMuted;
+          }
+        }
+      }
+    } catch {
+      // Never break UI gesture handlers if Web Audio is unavailable
+    }
+  }
+
   private ensureAudioGraph(): void {
     if (this.ctx) {
       if (this.ctx.state === 'suspended') {
-        void this.ctx.resume();
+        void this.ctx.resume().catch(() => {});
       }
       return;
     }
@@ -225,7 +286,7 @@ export class WebAudioEngine implements IAudioEngine {
     const deck = this.decks[deckIdx];
 
     deck.el.addEventListener('timeupdate', () => {
-      if (this.activeIdx !== deckIdx) return;
+      if (this.activeIdx !== deckIdx || !deck.url) return;
       const currentTime = deck.el.currentTime || 0;
       const duration = Number.isFinite(deck.el.duration) ? deck.el.duration : 0;
 
@@ -260,7 +321,7 @@ export class WebAudioEngine implements IAudioEngine {
     });
 
     deck.el.addEventListener('ended', () => {
-      if (this.activeIdx !== deckIdx) return;
+      if (this.activeIdx !== deckIdx || !deck.url) return;
       const alreadyAdvancedByCrossfade = this.isCrossfading || this.crossfadeTriggeredForCurrent;
       this.crossfadeTriggeredForCurrent = false;
       this.skipCrossfadeForCurrent = false;
@@ -271,11 +332,11 @@ export class WebAudioEngine implements IAudioEngine {
     });
 
     deck.el.addEventListener('play', () => {
-      if (this.activeIdx === deckIdx) this.emitState();
+      if (this.activeIdx === deckIdx && deck.url) this.emitState();
     });
 
     deck.el.addEventListener('pause', () => {
-      if (this.activeIdx === deckIdx) this.emitState();
+      if (this.activeIdx === deckIdx && deck.url) this.emitState();
     });
 
     deck.el.addEventListener('loadedmetadata', () => {
@@ -482,12 +543,21 @@ export class WebAudioEngine implements IAudioEngine {
     options: {
       startAt?: number;
       crossfade?: boolean;
+      fadeDurationSec?: number;
+      fadeInFromSilence?: boolean;
       revokeOnCleanup?: boolean;
       isLiveStream?: boolean;
       expectVideo?: boolean;
     } = {}
   ): Promise<void> {
     this.ensureAudioGraph();
+    if (this.ctx && this.ctx.state === 'suspended') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Continue so deck.el.play() can still report or play cleanly
+      }
+    }
     const myGen = ++this.playGeneration;
     this.loading = true;
 
@@ -510,12 +580,23 @@ export class WebAudioEngine implements IAudioEngine {
     this.deckVideoMuted = false;
     this.emitState();
 
+    const effectiveFadeSec =
+      typeof options.fadeDurationSec === 'number' && Number.isFinite(options.fadeDurationSec)
+        ? Math.max(0, Math.min(15, options.fadeDurationSec))
+        : this.crossfadeSeconds;
+
     const shouldFade =
       !promotedVideoToBg &&
       Boolean(options.crossfade ?? this.crossfadeEnabled) &&
-      this.crossfadeSeconds >= 0.05 &&
+      effectiveFadeSec >= 0.05 &&
       !prevDeck.el.paused &&
       Boolean(prevDeck.url);
+
+    const shouldFadeInOnly =
+      !shouldFade &&
+      !promotedVideoToBg &&
+      Boolean(options.fadeInFromSilence) &&
+      effectiveFadeSec >= 0.05;
 
     const nextIdx: 0 | 1 = shouldFade ? (prevIdx === 0 ? 1 : 0) : prevIdx;
     const nextDeck = this.decks[nextIdx];
@@ -629,7 +710,7 @@ export class WebAudioEngine implements IAudioEngine {
     const now = ctx.currentTime;
 
     if (shouldFade && prevDeck.gain && nextDeck.gain) {
-      const fadeDur = Math.max(0.05, this.crossfadeSeconds);
+      const fadeDur = Math.max(0.05, effectiveFadeSec);
       const steps = 32;
       const fadeInCurve = new Float32Array(steps);
       const fadeOutCurve = new Float32Array(steps);
@@ -674,6 +755,48 @@ export class WebAudioEngine implements IAudioEngine {
         this.fadeTimer = null;
         this.emitState();
       }, fadeDur * 1000 + 80);
+    } else if (shouldFadeInOnly && nextDeck.gain) {
+      const fadeDur = Math.max(0.05, effectiveFadeSec);
+      const steps = 32;
+      const fadeInCurve = new Float32Array(steps);
+      for (let i = 0; i < steps; i++) {
+        fadeInCurve[i] = Math.sin((i / (steps - 1)) * Math.PI * 0.5);
+      }
+      nextDeck.gain.gain.cancelScheduledValues(now);
+      nextDeck.gain.gain.setValueAtTime(0.0001, now);
+      const otherDeck = this.decks[nextIdx === 0 ? 1 : 0];
+      if (otherDeck.gain) {
+        otherDeck.gain.gain.cancelScheduledValues(now);
+        otherDeck.gain.gain.setValueAtTime(0, now);
+      }
+
+      this.activeIdx = nextIdx;
+      this.crossfadeTriggeredForCurrent = false;
+      this.skipCrossfadeForCurrent = false;
+      this.isCrossfading = true;
+
+      try {
+        await nextDeck.el.play();
+      } catch (err) {
+        this.isCrossfading = false;
+        this.loading = false;
+        this.emitState();
+        throw err;
+      }
+
+      if (myGen !== this.playGeneration) {
+        this.cleanupDeck(nextDeck);
+        return;
+      }
+
+      const start = ctx.currentTime;
+      nextDeck.gain.gain.setValueCurveAtTime(fadeInCurve, start, fadeDur);
+      this.fadeTimer = window.setTimeout(() => {
+        if (myGen !== this.playGeneration) return;
+        this.isCrossfading = false;
+        this.fadeTimer = null;
+        this.emitState();
+      }, fadeDur * 1000 + 80);
     } else {
       if (nextDeck.gain) {
         nextDeck.gain.gain.cancelScheduledValues(now);
@@ -709,6 +832,13 @@ export class WebAudioEngine implements IAudioEngine {
 
   async resume(): Promise<void> {
     this.ensureAudioGraph();
+    if (this.ctx && this.ctx.state === 'suspended') {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Ignore resume failure and let deck.el.play() report if blocked
+      }
+    }
     const deck = this.decks[this.activeIdx];
     if (!deck.url) return;
     if (deck.gain && this.ctx) {

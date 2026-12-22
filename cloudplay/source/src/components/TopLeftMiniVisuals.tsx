@@ -30,10 +30,12 @@ import {
   MBTI_PROFILES,
   MUSE_BACKENDS,
   MUSE_BIAS_POOL,
+  PARTI_MAX_AVATARS,
+  checkPartiAvatarLimit,
   checkSafewordTrigger,
   describeAvatarFormat,
-  isSupportedAvatarFileName,
   requestMuseReaction,
+  validateAvatarModelFile,
   type MuseReactionResult,
   type SingleMuseConfig,
   type UserAvatarConfig,
@@ -139,6 +141,10 @@ interface TopLeftMiniVisualsProps {
   onUpdateMuse: (next: SingleMuseConfig) => void;
   museModelUrl: string | null;
   onImportMuseModel: (file: File | null) => void;
+  guestModelUrl?: string | null;
+  guestModelName?: string | null;
+  guestModelId?: string | null;
+  onImportGuestModel?: (file: File | null) => void;
   uploadedModels?: UploadedAvatarModelMeta[];
   onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
   onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
@@ -179,6 +185,10 @@ export function TopLeftMiniVisuals({
   onUpdateMuse,
   museModelUrl,
   onImportMuseModel,
+  guestModelUrl = null,
+  guestModelName = null,
+  guestModelId = null,
+  onImportGuestModel,
   uploadedModels = [],
   onSelectUploadedModel,
   onDeleteUploadedModel,
@@ -193,14 +203,14 @@ export function TopLeftMiniVisuals({
   const [fullscreen, setFullscreen] = useState(false);
   const [roomPresentation, setRoomPresentation] = useState<'blind' | 'full'>('blind');
   const [blindHeightVh, setBlindHeightVh] = useState(52);
-  const [stageDragOver, setStageDragOver] = useState<'user' | 'muse' | null>(null);
+  const [stageDragOver, setStageDragOver] = useState<AvatarModelSlot | null>(null);
   const [stemIdx, setStemIdx] = useState(0); // Default to All Mix radial visualizer
   const [bassCircleVisible, setBassCircleVisible] = useState(true);
   const [avatarStageVisible, setAvatarStageVisible] = useState(false);
   const [partiVisible, setPartiVisible] = useState(true);
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [drawerSection, setDrawerSection] = useState<RoomDrawerSection>('avatar');
-  const [drawerTarget, setDrawerTarget] = useState<'user' | 'muse'>('user');
+  const [drawerTarget, setDrawerTarget] = useState<AvatarModelSlot>('user');
   const [promptInput, setPromptInput] = useState('');
   const [composerOpen, setComposerOpen] = useState(false);
   const [userBalloon, setUserBalloon] = useState<{ text: string; timestamp: number } | null>(null);
@@ -230,7 +240,7 @@ export function TopLeftMiniVisuals({
   const miniCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fullCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const quickUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const quickUploadTargetRef = useRef<'user' | 'muse'>('user');
+  const quickUploadTargetRef = useRef<AvatarModelSlot>('user');
   const lastTrackIdRef = useRef<string | null>(null);
   const lastAutoReactTrackRef = useRef<string | null>(null);
   const lastShownReactionTsRef = useRef<number>(lastReaction?.timestamp ?? 0);
@@ -262,7 +272,9 @@ export function TopLeftMiniVisuals({
     }
     if (roomCommand.open) {
       setBassCircleVisible(true);
-      setAvatarStageVisible(Boolean(userModelUrl || museModelUrl || networkUserModelUrl || networkMuseModelUrl));
+      setAvatarStageVisible(
+        Boolean(userModelUrl || museModelUrl || guestModelUrl || networkUserModelUrl || networkMuseModelUrl)
+      );
       setPartiVisible(typeof roomCommand.parti === 'boolean' ? roomCommand.parti : true);
     } else if (typeof roomCommand.parti === 'boolean') {
       setPartiVisible(roomCommand.parti);
@@ -706,12 +718,45 @@ export function TopLeftMiniVisuals({
     }
   };
 
-  const triggerQuickUpload = (target: 'user' | 'muse') => {
+  const partiVaultFull = uploadedModels.length >= PARTI_MAX_AVATARS;
+
+  const validateAndImportToSlot = (file: File, targetSlot: AvatarModelSlot) => {
+    const validation = validateAvatarModelFile(file);
+    if (!validation.ok) {
+      onNotify(validation.error || 'Unsupported or oversized character file.', 'warn');
+      return;
+    }
+    const limitCheck = checkPartiAvatarLimit(uploadedModels.length);
+    if (!limitCheck.ok) {
+      onNotify(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warn');
+      return;
+    }
+    if (targetSlot === 'muse') {
+      onImportMuseModel(file);
+    } else if (targetSlot === 'guest') {
+      onImportGuestModel?.(file);
+    } else {
+      onImportUserModel(file);
+    }
+    setAvatarStageVisible(true);
+    if (validation.warning) {
+      onNotify(validation.warning, 'warn');
+    } else {
+      onNotify(`Testing "${file.name}" (${validation.sizeLabel}) live in Parti room`);
+    }
+  };
+
+  const triggerQuickUpload = (target: AvatarModelSlot) => {
+    const limitCheck = checkPartiAvatarLimit(uploadedModels.length);
+    if (!limitCheck.ok) {
+      onNotify(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warn');
+      return;
+    }
     quickUploadTargetRef.current = target;
     quickUploadInputRef.current?.click();
   };
 
-  const openCustomizerFor = (target: 'user' | 'muse') => {
+  const openCustomizerFor = (target: AvatarModelSlot) => {
     setDrawerTarget(target);
     setDrawerSection('avatar');
     setCustomizeOpen(true);
@@ -752,7 +797,7 @@ export function TopLeftMiniVisuals({
             setEnabled(true);
             setRoomPresentation('blind');
             setBassCircleVisible(true);
-            setAvatarStageVisible(Boolean(userModelUrl || museModelUrl));
+            setAvatarStageVisible(Boolean(userModelUrl || museModelUrl || guestModelUrl));
             setFullscreen(true);
           }}
           className="group relative rounded overflow-hidden bg-[#07090D] border border-white/[0.08] hover:border-[#E08E45]/60 transition-colors flex items-center"
@@ -883,25 +928,13 @@ export function TopLeftMiniVisuals({
                 const file = e.dataTransfer?.files?.[0];
                 setStageDragOver(null);
                 if (!file) return;
-                if (!isSupportedAvatarFileName(file.name)) {
-                  onNotify(
-                    'Supported character formats: .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, .jpg',
-                    'warn'
-                  );
-                  return;
-                }
                 e.preventDefault();
                 e.stopPropagation();
                 const rect = e.currentTarget.getBoundingClientRect();
                 const onRightHalf =
                   avatarStageVisible && partiVisible && muse.enabled && e.clientX - rect.left > rect.width * 0.55;
-                if (onRightHalf || e.shiftKey) {
-                  onImportMuseModel(file);
-                } else {
-                  onImportUserModel(file);
-                }
-                setAvatarStageVisible(true);
-                onNotify(`Testing "${file.name}" live in room`);
+                const targetSlot: AvatarModelSlot = onRightHalf || e.shiftKey ? 'muse' : 'user';
+                validateAndImportToSlot(file, targetSlot);
               }}
             >
               {/* Layer 1: Live Radial Audio Visualizer (active by default in the room) */}
@@ -981,6 +1014,23 @@ export function TopLeftMiniVisuals({
                           }
                         : null
                     }
+                    guestActor={
+                      partiVisible && Boolean(guestModelUrl)
+                        ? {
+                            id: 'guest-circle-room',
+                            label: guestModelName || '3rd Parti Guest',
+                            appearance: {
+                              ...userAvatar.appearance,
+                              accentColor: '#A78BFA',
+                              customModelName: guestModelName,
+                              customModelId: guestModelId,
+                            },
+                            rig: userAvatar.rig,
+                            customModelUrl: guestModelUrl,
+                            mood: 'absorbed',
+                          }
+                        : null
+                    }
                   />
                 </div>
               )}
@@ -990,10 +1040,10 @@ export function TopLeftMiniVisuals({
                 <div className="absolute inset-3 z-30 rounded-xl border-2 border-dashed border-[#22D3EE] bg-[#070B14]/88 flex flex-col items-center justify-center gap-2 pointer-events-none">
                   <Upload className="w-7 h-7 text-[#22D3EE]" />
                   <div className="text-sm font-display font-semibold text-white">
-                    Drop character file to preview in room
+                    Drop rigged character to preview in Parti ({uploadedModels.length}/{PARTI_MAX_AVATARS} limit)
                   </div>
                   <div className="text-[11px] font-mono text-[#9CA3AF]">
-                    .vrm · .glb · .gltf · .fbx · .obj · .dae · .stl · .ply · .png · .webp · .jpg
+                    .vrm ≤35MB · .glb ≤40MB · .fbx ≤65MB · .dae ≤60MB · .obj/.ply ≤40MB · .stl ≤35MB · 2.5D ≤10MB
                   </div>
                 </div>
               )}
@@ -1007,20 +1057,7 @@ export function TopLeftMiniVisuals({
                 onChange={(e) => {
                   const file = e.target.files?.[0] ?? null;
                   if (file) {
-                    if (!isSupportedAvatarFileName(file.name)) {
-                      onNotify(
-                        'Supported formats: .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, .jpg',
-                        'warn'
-                      );
-                    } else {
-                      if (quickUploadTargetRef.current === 'muse') {
-                        onImportMuseModel(file);
-                      } else {
-                        onImportUserModel(file);
-                      }
-                      setAvatarStageVisible(true);
-                      onNotify(`Testing "${file.name}" live in room`);
-                    }
+                    validateAndImportToSlot(file, quickUploadTargetRef.current);
                   }
                   e.target.value = '';
                 }}
@@ -1499,6 +1536,9 @@ export function TopLeftMiniVisuals({
                 muse={muse}
                 onUpdateMuse={onUpdateMuse}
                 onImportMuseModel={onImportMuseModel}
+                guestModelName={guestModelName}
+                guestModelId={guestModelId}
+                onImportGuestModel={onImportGuestModel}
                 uploadedModels={uploadedModels}
                 onSelectUploadedModel={onSelectUploadedModel}
                 onDeleteUploadedModel={onDeleteUploadedModel}
@@ -1582,14 +1622,24 @@ export function TopLeftMiniVisuals({
               <button
                 type="button"
                 onClick={() => triggerQuickUpload('user')}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-[#151924] border border-[#22D3EE]/35 text-[#22D3EE] hover:bg-[#22D3EE]/15 transition-colors whitespace-nowrap"
-                title="Upload .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg to test in room"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                  partiVaultFull
+                    ? 'bg-amber-500/12 border-amber-400/40 text-amber-200 hover:bg-amber-500/20'
+                    : 'bg-[#151924] border-[#22D3EE]/35 text-[#22D3EE] hover:bg-[#22D3EE]/15'
+                }`}
+                title={
+                  partiVaultFull
+                    ? `Parti 3-avatar limit reached (${uploadedModels.length}/${PARTI_MAX_AVATARS}). Delete one in Customize first.`
+                    : 'Upload rigged avatar (.vrm ≤35MB, .glb ≤40MB, .fbx ≤65MB, .dae ≤60MB, .obj/.ply ≤40MB, .stl ≤35MB, 2.5D ≤10MB)'
+                }
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>Upload Character</span>
+                <span>
+                  Upload ({uploadedModels.length}/{PARTI_MAX_AVATARS})
+                </span>
               </button>
 
-              {(userModelUrl || museModelUrl) && (
+              {(userModelUrl || museModelUrl || guestModelUrl) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1609,8 +1659,17 @@ export function TopLeftMiniVisuals({
                         onImportMuseModel(null);
                       }
                       onNotify(`Deleted "${muse.appearance.customModelName || 'uploaded character'}"`);
+                    } else if (guestModelUrl) {
+                      if (guestModelId && onDeleteUploadedModel) {
+                        void onDeleteUploadedModel(guestModelId);
+                      } else {
+                        onImportGuestModel?.(null);
+                      }
+                      onNotify(`Deleted "${guestModelName || '3rd Parti Guest'}"`);
                     }
-                    if (!museModelUrl || !userModelUrl) {
+                    const remainingLoaded =
+                      (userModelUrl ? 1 : 0) + (museModelUrl ? 1 : 0) + (guestModelUrl ? 1 : 0) - 1;
+                    if (remainingLoaded <= 0) {
                       setAvatarStageVisible(false);
                     }
                   }}

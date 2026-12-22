@@ -43,6 +43,8 @@ import {
 } from '../social/types';
 import { Track } from '../sources/types';
 import { SavedPlaylist } from '../storage/stores';
+import { useTranslatedOtherMessages } from '../i18n/messageTranslator';
+import { LanguageTranslateControl } from './LanguageTranslateControl';
 import { VISUALIZER_PLUGINS } from '../visualizers/registry';
 import { VisualizerQuality } from '../visualizers/types';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -656,6 +658,16 @@ export function ChameleonMinimalOverlay({
   const showUsersInAdSpace = isUserOnline && otherOnlineUsers.length > 0 && !adPlaying;
   const showRightAdPanel = videoAdMode !== 'full';
 
+  const latestJamMsgList = useMemo(
+    () => (jamMessages.length > 0 ? [jamMessages[jamMessages.length - 1]] : []),
+    [jamMessages]
+  );
+  const { translatedById: latestJamTranslations } = useTranslatedOtherMessages(latestJamMsgList, {
+    enabled: Boolean(socialSettings.translateMessagesEnabled),
+    targetLang: socialSettings.uiLanguage ?? 'en',
+    myUid,
+  });
+
   // Playlist cycling for Jams mode
   const cycleJamPlaylist = (delta: number) => {
     if (savedPlaylists.length === 0) return;
@@ -1007,14 +1019,20 @@ export function ChameleonMinimalOverlay({
                     </button>
                   </div>
 
-                  {jamMessages.length > 0 && (
-                    <div className="text-[11px] text-[#D1D5DB] truncate bg-black/35 rounded px-2 py-1 border border-white/[0.06]">
-                      <span className="text-[#E08E45] font-medium">
-                        {jamMessages[jamMessages.length - 1].authorName}:
-                      </span>{' '}
-                      {jamMessages[jamMessages.length - 1].text}
-                    </div>
-                  )}
+                  {jamMessages.length > 0 && (() => {
+                    const lastMsg = jamMessages[jamMessages.length - 1];
+                    const tr = socialSettings.translateMessagesEnabled
+                      ? latestJamTranslations[lastMsg.id]
+                      : undefined;
+                    return (
+                      <div className="text-[11px] text-[#D1D5DB] truncate bg-black/35 rounded px-2 py-1 border border-white/[0.06]">
+                        <span className="text-[#E08E45] font-medium">
+                          {lastMsg.authorName}:
+                        </span>{' '}
+                        {tr?.translatedText || lastMsg.text}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Selected Playlist Tracks */}
@@ -1499,7 +1517,15 @@ export function ChameleonMinimalOverlay({
               </div>
 
               {/* Body: Online Users when both you + peers are online and no ad is playing; else Ad Area */}
-              <div className="flex-1 min-h-[210px] max-h-[340px] overflow-y-auto p-2.5 flex flex-col">
+              <div className="flex-1 min-h-[210px] max-h-[340px] overflow-y-auto p-2.5 flex flex-col gap-2">
+                <LanguageTranslateControl
+                  language={socialSettings.uiLanguage ?? 'en'}
+                  translateEnabled={Boolean(socialSettings.translateMessagesEnabled)}
+                  onLanguageChange={(uiLanguage) => onUpdateSocialSettings({ uiLanguage })}
+                  onTranslateEnabledChange={(translateMessagesEnabled) =>
+                    onUpdateSocialSettings({ translateMessagesEnabled })
+                  }
+                />
                 {showUsersInAdSpace ? (
                   <div className="space-y-1.5">
                     {onlineRoster.map((person) => {
@@ -1830,6 +1856,9 @@ export function ChameleonMinimalOverlay({
                   onUpdateAvatar={onUpdateAvatar}
                   onExitPeek={onExitPeek}
                   onPlayVisitorSong={onPlayVisitorSong}
+                  uiLanguage={socialSettings.uiLanguage ?? 'en'}
+                  translateMessagesEnabled={Boolean(socialSettings.translateMessagesEnabled)}
+                  myUid={myUid}
                 />
               </ErrorBoundary>
             )}

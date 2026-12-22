@@ -46,6 +46,8 @@ export interface Track {
   localFileSize?: number;
   /** MIME type of the local file when known */
   localMimeType?: string;
+  /** Key pointing to a cached thumbnail inside the dedicated CloudPlay/artwork folder */
+  artworkCacheKey?: string;
 }
 
 export type NativeLikeSyncStatus = 'synced' | 'queued-auth' | 'local-only' | 'error';
@@ -88,4 +90,6 @@ export interface MusicSourceProvider {
   getStreamUrl(track: Track): Promise<StreamResolution>;
   /** Syncs a like/favorite action back to the native service when supported */
   setNativeLike?(track: Track, liked: boolean): Promise<NativeLikeResult>;
+  /** Optional human-readable account/origin label shown in Connected Sources (e.g. @username) */
+  getConnectionLabel?(): string | undefined;
 }

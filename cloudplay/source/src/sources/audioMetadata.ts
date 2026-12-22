@@ -346,3 +346,332 @@ export async function readEmbeddedAudioTags(file: File): Promise<ExtractedAudioT
     return {};
   }
 }
+
+function detectImageMimeFromMagic(bytes: Uint8Array, fallback?: string): string | null {
+  if (bytes.length < 4) return null;
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (fallback && /^image\/(jpeg|jpg|png|webp|gif)$/i.test(fallback)) {
+    return fallback.toLowerCase() === 'image/jpg' ? 'image/jpeg' : fallback.toLowerCase();
+  }
+  return null;
+}
+
+function findImageMagicOffset(bytes: Uint8Array, start: number, maxScan = 48): number {
+  const limit = Math.min(bytes.length - 4, start + maxScan);
+  for (let i = Math.max(0, start); i <= limit; i++) {
+    if (
+      (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) ||
+      (bytes[i] === 0x89 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x4e && bytes[i + 3] === 0x47)
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function extractId3v2Artwork(bytes: Uint8Array): Blob | null {
+  if (bytes.length < 16) return null;
+  if (bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return null; // "ID3"
+
+  const major = bytes[3];
+  if (major < 2 || major > 4) return null;
+  const flags = bytes[5];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tagSize = readSynchsafe32(view, 6);
+  const limit = Math.min(bytes.length, 10 + tagSize);
+
+  let pos = 10;
+  if (major >= 3 && (flags & 0x40) !== 0 && pos + 4 <= limit) {
+    const extSize = major === 4 ? readSynchsafe32(view, pos) : view.getUint32(pos, false);
+    pos += major === 4 ? Math.max(6, extSize) : 4 + extSize;
+  }
+
+  let fallbackBlob: Blob | null = null;
+  let framesRead = 0;
+
+  while (pos < limit && framesRead < 120) {
+    framesRead += 1;
+    if (major === 2) {
+      if (pos + 6 > limit) break;
+      const frameId = readAscii(bytes, pos, 3);
+      if (frameId === '\0\0\0' || !/^[A-Z0-9]{3}$/.test(frameId)) break;
+      const frameSize = (bytes[pos + 3] << 16) | (bytes[pos + 4] << 8) | bytes[pos + 5];
+      pos += 6;
+      if (frameSize <= 0 || pos + frameSize > limit) break;
+      if (frameId === 'PIC' && frameSize > 16) {
+        const frame = bytes.subarray(pos, pos + frameSize);
+        const enc = frame[0];
+        const fmt = readAscii(frame, 1, 3).toUpperCase();
+        const picType = frame[4];
+        let descEnd = 5;
+        if (enc === 1 || enc === 2) {
+          while (descEnd + 1 < frame.length && !(frame[descEnd] === 0 && frame[descEnd + 1] === 0)) {
+            descEnd += 2;
+          }
+          descEnd += 2;
+        } else {
+          while (descEnd < frame.length && frame[descEnd] !== 0) descEnd += 1;
+          descEnd += 1;
+        }
+        let imgStart = descEnd;
+        const magicIdx = findImageMagicOffset(frame, Math.max(5, descEnd - 2), 32);
+        if (magicIdx >= 0) imgStart = magicIdx;
+        if (imgStart < frame.length - 16) {
+          const imgBytes = frame.slice(imgStart);
+          const mime =
+            detectImageMimeFromMagic(
+              imgBytes,
+              fmt === 'PNG' ? 'image/png' : 'image/jpeg'
+            ) || 'image/jpeg';
+          const blob = new Blob([imgBytes], { type: mime });
+          if (picType === 3) return blob;
+          if (!fallbackBlob) fallbackBlob = blob;
+        }
+      }
+      pos += frameSize;
+    } else {
+      if (pos + 10 > limit) break;
+      const frameId = readAscii(bytes, pos, 4);
+      if (frameId === '\0\0\0\0' || !/^[A-Z0-9]{4}$/.test(frameId)) break;
+      let frameSize =
+        major === 4 ? readSynchsafe32(view, pos + 4) : view.getUint32(pos + 4, false);
+      // Fallback for non-compliant ID3v2.4 taggers that write raw uint32 sizes
+      if (major === 4 && (frameSize <= 0 || pos + 10 + frameSize > limit)) {
+        const rawSize = view.getUint32(pos + 4, false);
+        if (rawSize > 0 && pos + 10 + rawSize <= limit) {
+          frameSize = rawSize;
+        }
+      }
+      pos += 10;
+      if (frameSize <= 0 || pos + frameSize > limit) break;
+
+      if (frameId === 'APIC' && frameSize > 24) {
+        const frame = bytes.subarray(pos, pos + frameSize);
+        const enc = frame[0];
+        let mimeEnd = 1;
+        while (mimeEnd < frame.length && frame[mimeEnd] !== 0) mimeEnd += 1;
+        const mimeStr = readAscii(frame, 1, mimeEnd - 1).trim().toLowerCase();
+        if (mimeStr !== '-->' && mimeEnd + 2 < frame.length) {
+          const picType = frame[mimeEnd + 1];
+          let descEnd = mimeEnd + 2;
+          if (enc === 1 || enc === 2) {
+            while (
+              descEnd + 1 < frame.length &&
+              !(frame[descEnd] === 0 && frame[descEnd + 1] === 0)
+            ) {
+              descEnd += 2;
+            }
+            descEnd += 2;
+          } else {
+            while (descEnd < frame.length && frame[descEnd] !== 0) descEnd += 1;
+            descEnd += 1;
+          }
+          let imgStart = descEnd;
+          const magicIdx = findImageMagicOffset(frame, Math.max(mimeEnd + 2, descEnd - 2), 40);
+          if (magicIdx >= 0) imgStart = magicIdx;
+          if (imgStart < frame.length - 16) {
+            const imgBytes = frame.slice(imgStart);
+            const mime = detectImageMimeFromMagic(imgBytes, mimeStr);
+            if (mime) {
+              const blob = new Blob([imgBytes], { type: mime });
+              if (picType === 3) return blob;
+              if (!fallbackBlob) fallbackBlob = blob;
+            }
+          }
+        }
+      }
+      pos += frameSize;
+    }
+  }
+
+  return fallbackBlob;
+}
+
+function extractFlacArtwork(bytes: Uint8Array): Blob | null {
+  if (bytes.length < 32) return null;
+  if (readAscii(bytes, 0, 4) !== 'fLaC') return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 4;
+  let fallbackBlob: Blob | null = null;
+
+  while (pos + 4 <= bytes.length) {
+    const header = bytes[pos];
+    const isLast = (header & 0x80) !== 0;
+    const blockType = header & 0x7f;
+    const blockLen = (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3];
+    pos += 4;
+    if (pos + blockLen > bytes.length) break;
+
+    if (blockType === 6 && blockLen > 32) {
+      // METADATA_BLOCK_PICTURE
+      let p = pos;
+      const end = pos + blockLen;
+      const picType = view.getUint32(p, false);
+      p += 4;
+      if (p + 4 > end) break;
+      const mimeLen = view.getUint32(p, false);
+      p += 4;
+      if (p + mimeLen + 4 > end) break;
+      const mimeStr = readAscii(bytes, p, mimeLen).trim().toLowerCase();
+      p += mimeLen;
+      const descLen = view.getUint32(p, false);
+      p += 4 + descLen + 16; // skip description + width/height/depth/colors
+      if (p + 4 <= end && mimeStr !== '-->') {
+        const dataLen = view.getUint32(p, false);
+        p += 4;
+        if (dataLen > 16 && p + dataLen <= end) {
+          const imgBytes = bytes.slice(p, p + dataLen);
+          const mime = detectImageMimeFromMagic(imgBytes, mimeStr);
+          if (mime) {
+            const blob = new Blob([imgBytes], { type: mime });
+            if (picType === 3) return blob;
+            if (!fallbackBlob) fallbackBlob = blob;
+          }
+        }
+      }
+    }
+
+    pos += blockLen;
+    if (isLast) break;
+  }
+
+  return fallbackBlob;
+}
+
+function extractMp4Artwork(bytes: Uint8Array): Blob | null {
+  if (bytes.length < 32) return null;
+  if (readAscii(bytes, 4, 4) !== 'ftyp') return null;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let foundBlob: Blob | null = null;
+
+  const scanAtoms = (start: number, end: number, depth: number) => {
+    if (depth > 8 || foundBlob) return;
+    let pos = start;
+    while (pos + 8 <= end && !foundBlob) {
+      let size = view.getUint32(pos, false);
+      const type = readAscii(bytes, pos + 4, 4);
+      let headerSize = 8;
+      if (size === 1 && pos + 16 <= end) {
+        size = view.getUint32(pos + 12, false);
+        headerSize = 16;
+      } else if (size === 0) {
+        size = end - pos;
+      }
+      if (size < headerSize || pos + size > end) break;
+      const bodyStart = pos + headerSize;
+      const bodyEnd = pos + size;
+
+      if (type === 'moov' || type === 'udta' || type === 'ilst') {
+        scanAtoms(bodyStart, bodyEnd, depth + 1);
+      } else if (type === 'meta') {
+        if (bodyStart + 4 < bodyEnd) {
+          scanAtoms(bodyStart + 4, bodyEnd, depth + 1);
+        }
+      } else if (type === 'covr') {
+        let cPos = bodyStart;
+        while (cPos + 16 <= bodyEnd) {
+          const cSize = view.getUint32(cPos, false);
+          const cType = readAscii(bytes, cPos + 4, 4);
+          if (cSize < 16 || cPos + cSize > bodyEnd) break;
+          if (cType === 'data') {
+            const dataTypeFlag = view.getUint32(cPos + 8, false);
+            const imgBytes = bytes.slice(cPos + 16, cPos + cSize);
+            const fallbackMime =
+              dataTypeFlag === 14 ? 'image/png' : dataTypeFlag === 13 ? 'image/jpeg' : undefined;
+            const mime = detectImageMimeFromMagic(imgBytes, fallbackMime);
+            if (mime && imgBytes.length > 16) {
+              foundBlob = new Blob([imgBytes], { type: mime });
+              return;
+            }
+          }
+          cPos += cSize;
+        }
+      }
+
+      pos = bodyEnd;
+    }
+  };
+
+  scanAtoms(0, bytes.length, 0);
+  return foundBlob;
+}
+
+/**
+ * Extracts embedded album cover artwork (MP3 ID3v2 APIC/PIC, FLAC PICTURE,
+ * M4A/MP4/ALAC covr) from a local audio file slice without loading the full file.
+ */
+export async function readEmbeddedAudioArtwork(file: File): Promise<Blob | null> {
+  try {
+    const ext = (file.name.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+    const isAudioExt = /^(mp3|flac|m4a|mp4|aac|alac|aiff)$/.test(ext);
+    if (!isAudioExt && !file.type.startsWith('audio/')) {
+      return null;
+    }
+
+    // Read up to 2.5 MB header slice so high-res embedded album covers parse completely
+    const headSize = Math.min(file.size, 2_500_000);
+    const headBuf = await file.slice(0, headSize).arrayBuffer();
+    const headBytes = new Uint8Array(headBuf);
+
+    if (
+      headBytes.length >= 4 &&
+      headBytes[0] === 0x49 &&
+      headBytes[1] === 0x44 &&
+      headBytes[2] === 0x33
+    ) {
+      return extractId3v2Artwork(headBytes);
+    }
+
+    if (headBytes.length >= 4 && readAscii(headBytes, 0, 4) === 'fLaC') {
+      return extractFlacArtwork(headBytes);
+    }
+
+    if (headBytes.length >= 8 && readAscii(headBytes, 4, 4) === 'ftyp') {
+      const fromHead = extractMp4Artwork(headBytes);
+      if (fromHead) return fromHead;
+
+      // Some M4A files place 'moov' (containing covr) at the end of the file
+      if (file.size > headSize) {
+        const tailLen = Math.min(file.size, 2_000_000);
+        const tailBuf = await file.slice(file.size - tailLen, file.size).arrayBuffer();
+        const tailBytes = new Uint8Array(tailBuf);
+        // Locate 'moov' box in the tail slice
+        for (let i = 4; i < tailBytes.length - 4; i++) {
+          if (
+            tailBytes[i] === 0x6d &&
+            tailBytes[i + 1] === 0x6f &&
+            tailBytes[i + 2] === 0x6f &&
+            tailBytes[i + 3] === 0x76
+          ) {
+            const synthetic = new Uint8Array(8 + (tailBytes.length - (i - 4)));
+            synthetic.set([0, 0, 0, 8, 0x66, 0x74, 0x79, 0x70], 0);
+            synthetic.set(tailBytes.subarray(i - 4), 8);
+            const fromTail = extractMp4Artwork(synthetic);
+            if (fromTail) return fromTail;
+          }
+        }
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}

@@ -8,7 +8,12 @@ import {
   savePersistedFolder,
   savePersistedTracks,
 } from '../storage/localLibraryDb';
-import { readEmbeddedAudioTags } from './audioMetadata';
+import { readEmbeddedAudioArtwork, readEmbeddedAudioTags } from './audioMetadata';
+import {
+  getCloudPlayArtworkUrl,
+  makeArtworkCacheKey,
+  saveCloudPlayArtwork,
+} from '../storage/cloudplayArtworkCache';
 import {
   extractLocalRelPathFromTrackId,
   inferGenreFromFolderPath,
@@ -62,6 +67,33 @@ const VARIOUS_FOLDER_RE =
   /^(various artists?|compilations?|soundtracks?|ost|va|mixed|mixes|collections?|sampler|greatest hits)$/i;
 const UNTITLED_OR_NUMBERED_RE =
   /^(?:(?:track|audio\s*track|untitled|unknown(?:\s+track)?|no\s*title|song|recording|voice(?:\s*memo)?|memo|clip|video|audio|sample|sound|img|vid|mov|dsc|pxl|mvi|aud|ptt|rec|whatsapp\s+audio|cd\s*track|disc\s*\d+\s*track)[\s._#-]*\d*|\d{1,6}(?:[\s._-]+\d{1,5})*)$/i;
+
+function scoreFolderCoverFileName(fileName: string): number {
+  const stem = fileName.replace(/\.[^.]+$/, '').trim().toLowerCase();
+  if (/^(cover|folder|front|albumart|album_art|album-art)$/.test(stem)) return 100;
+  if (/^(cover|folder|front|album|artwork)/.test(stem)) return 85;
+  if (/^(art|jacket|sleeve|booklet|cd|disc|thumb|thumbnail)/.test(stem)) return 65;
+  if (/(cover|front|folder|artwork|album)/.test(stem)) return 50;
+  return 20;
+}
+
+function getParentFolderPath(relPath?: string): string {
+  if (!relPath) return '';
+  const norm = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const idx = norm.lastIndexOf('/');
+  return idx > 0 ? norm.slice(0, idx) : '';
+}
+
+function getTrackArtworkCacheKey(track: Track): string {
+  if (track.artworkCacheKey) return track.artworkCacheKey;
+  const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
+  return makeArtworkCacheKey({
+    artist: track.artist,
+    album: track.album,
+    folderPath,
+    trackId: track.id,
+  });
+}
 
 function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): {
   title: string;
@@ -189,6 +221,9 @@ export class LocalFileProvider implements MusicSourceProvider {
   private imageObjectUrls = new Map<string, string>();
   private trackFolderKeys = new Map<string, string>();
   private folderHandles = new Map<string, ReadOnlyDirectoryHandle>();
+  /** Best cover image file/handle discovered per normalized folder path */
+  private folderCoverFiles = new Map<string, { score: number; file: File }>();
+  private folderCoverHandles = new Map<string, { score: number; handle: ReadOnlyFileHandle }>();
   private tracks: Track[] = [];
   private trackIds = new Set<string>();
   /** Content/path fingerprints to prevent duplicate copies when re-adding files or folders */
@@ -222,17 +257,279 @@ export class LocalFileProvider implements MusicSourceProvider {
     this.onMetadataUpdatedCb = cb;
   }
 
+  private registerFolderCoverCandidate(
+    folderPath: string,
+    fileName: string,
+    source: { file?: File; handle?: ReadOnlyFileHandle }
+  ): void {
+    const normFolder = folderPath.trim().toLowerCase();
+    if (!normFolder) return;
+    const score = scoreFolderCoverFileName(fileName);
+    if (source.file) {
+      const prev = this.folderCoverFiles.get(normFolder);
+      if (!prev || score > prev.score) {
+        this.folderCoverFiles.set(normFolder, { score, file: source.file });
+      }
+    }
+    if (source.handle) {
+      const prev = this.folderCoverHandles.get(normFolder);
+      if (!prev || score > prev.score) {
+        this.folderCoverHandles.set(normFolder, { score, handle: source.handle });
+      }
+    }
+  }
+
   /**
-   * Non-blocking background pass that reads embedded ID3/MP4/FLAC tags from
-   * local audio files/handles (never prompting for permissions) so libraries
-   * structured as Artist/Album/Song.mp3 get accurate canonical genres and
-   * clean titles/artists without keyword bleeding.
+   * Silently resolves a folder cover image Blob for a given folder path without ever
+   * triggering browser permission prompts.
+   */
+  private async resolveFolderCoverBlob(folderPath: string): Promise<Blob | null> {
+    const normFolder = folderPath.trim().toLowerCase();
+    if (!normFolder) return null;
+
+    const directFile = this.folderCoverFiles.get(normFolder);
+    if (directFile?.file && directFile.file.size > 0) {
+      return directFile.file;
+    }
+
+    const directHandle = this.folderCoverHandles.get(normFolder);
+    if (directHandle?.handle) {
+      try {
+        if (directHandle.handle.queryPermission) {
+          const perm = await directHandle.handle.queryPermission({ mode: 'read' });
+          if (perm !== 'granted') return null;
+        }
+        const f = await directHandle.handle.getFile();
+        if (f.size > 0) return f;
+      } catch {
+        // Ignore unreadable handle
+      }
+    }
+
+    // Fallback: inspect already-imported sibling image tracks in the exact same folder
+    let bestImg: { score: number; trackId: string } | null = null;
+    for (const candidate of this.tracks) {
+      if (candidate.mediaKind !== 'image') continue;
+      const candFolder = (
+        candidate.sourceOrigin || getParentFolderPath(candidate.localRelativePath)
+      )
+        .trim()
+        .toLowerCase();
+      if (candFolder !== normFolder) continue;
+      const score = scoreFolderCoverFileName(candidate.localFileName || candidate.title);
+      if (!bestImg || score > bestImg.score) {
+        bestImg = { score, trackId: candidate.id };
+      }
+    }
+    if (!bestImg) return null;
+
+    const siblingFile = this.files.get(bestImg.trackId);
+    if (siblingFile && siblingFile.size > 0) return siblingFile;
+
+    const siblingHandle = this.handles.get(bestImg.trackId);
+    if (siblingHandle) {
+      try {
+        if (siblingHandle.queryPermission) {
+          const perm = await siblingHandle.queryPermission({ mode: 'read' });
+          if (perm !== 'granted') return null;
+        }
+        const f = await siblingHandle.getFile();
+        if (f.size > 0) return f;
+      } catch {
+        // Ignore
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Immediately restores cached artwork URLs from the dedicated CloudPlay folder
+   * without touching the original local audio files or prompting for permissions.
+   */
+  private async hydrateCachedArtworkUrls(): Promise<void> {
+    const resolvedByKey = new Map<string, string>();
+    const checkedKeys = new Set<string>();
+    let updated = 0;
+
+    for (const track of this.tracks) {
+      if (track.mediaKind !== 'music' || track.artworkUrl) continue;
+      const cacheKey = getTrackArtworkCacheKey(track);
+      const hit = resolvedByKey.get(cacheKey);
+      if (hit) {
+        track.artworkUrl = hit;
+        track.artworkCacheKey = cacheKey;
+        updated += 1;
+        continue;
+      }
+      if (checkedKeys.has(cacheKey)) continue;
+      checkedKeys.add(cacheKey);
+      const url = await getCloudPlayArtworkUrl(cacheKey);
+      if (url) {
+        resolvedByKey.set(cacheKey, url);
+        track.artworkUrl = url;
+        track.artworkCacheKey = cacheKey;
+        updated += 1;
+      }
+    }
+
+    if (updated > 0) {
+      this.onMetadataUpdatedCb?.();
+    }
+  }
+
+  /**
+   * Propagates a freshly cached cover URL to all sibling tracks sharing the same cache key.
+   */
+  private applyArtworkToSiblings(
+    cacheKey: string,
+    artworkUrl: string,
+    dirtyRecords: PersistedLocalTrackRecord[]
+  ): number {
+    let propagated = 0;
+    for (const t of this.tracks) {
+      if (t.mediaKind !== 'music') continue;
+      if (getTrackArtworkCacheKey(t) !== cacheKey) continue;
+      const needsKey = t.artworkCacheKey !== cacheKey;
+      const needsUrl = t.artworkUrl !== artworkUrl;
+      if (!needsKey && !needsUrl) continue;
+      t.artworkUrl = artworkUrl;
+      t.artworkCacheKey = cacheKey;
+      propagated += 1;
+      if (needsKey) {
+        dirtyRecords.push({
+          id: t.id,
+          track: { ...t, artworkUrl: undefined },
+          handle: this.handles.get(t.id),
+          file: this.files.get(t.id),
+          folderKey: this.trackFolderKeys.get(t.id),
+        });
+      }
+    }
+    return propagated;
+  }
+
+  /**
+   * Clears in-memory local artwork URLs on music tracks after the CloudPlay cache is cleared.
+   */
+  clearCachedArtworkUrls(): void {
+    let changed = false;
+    for (const t of this.tracks) {
+      if (t.mediaKind === 'music' && t.artworkUrl) {
+        t.artworkUrl = undefined;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.onMetadataUpdatedCb?.();
+    }
+  }
+
+  /**
+   * On-demand silent crawl over all imported/permitted local music files & folders.
+   * Extracts embedded MP3/FLAC/M4A cover art and folder images without prompting for
+   * permissions and saves thumbnails to the dedicated CloudPlay artwork cache folder.
+   */
+  async crawlLocalArtworkNow(): Promise<{
+    scanned: number;
+    cached: number;
+    alreadyCached: number;
+  }> {
+    const musicTargets = this.tracks.filter((t) => t.mediaKind === 'music');
+    let scanned = 0;
+    let cached = 0;
+    let alreadyCached = 0;
+
+    const checkedKeys = new Set<string>();
+    const resolvedByKey = new Map<string, string>();
+    const dirtyRecords: PersistedLocalTrackRecord[] = [];
+
+    for (let i = 0; i < musicTargets.length; i++) {
+      if (i > 0 && i % 10 === 0) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
+      }
+
+      const track = musicTargets[i];
+      const cacheKey = getTrackArtworkCacheKey(track);
+
+      if (resolvedByKey.has(cacheKey)) {
+        const url = resolvedByKey.get(cacheKey)!;
+        if (track.artworkUrl !== url || track.artworkCacheKey !== cacheKey) {
+          track.artworkUrl = url;
+          track.artworkCacheKey = cacheKey;
+        }
+        continue;
+      }
+
+      if (checkedKeys.has(cacheKey)) continue;
+      checkedKeys.add(cacheKey);
+      scanned += 1;
+
+      const existingCached = await getCloudPlayArtworkUrl(cacheKey);
+      if (existingCached) {
+        resolvedByKey.set(cacheKey, existingCached);
+        this.applyArtworkToSiblings(cacheKey, existingCached, dirtyRecords);
+        alreadyCached += 1;
+        continue;
+      }
+
+      // 1. Prefer folder cover image (cover.jpg, folder.jpg, front.png, etc.)
+      const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
+      let rawArtBlob: Blob | null = folderPath ? await this.resolveFolderCoverBlob(folderPath) : null;
+
+      // 2. Otherwise inspect embedded MP3/FLAC/M4A cover art silently (no prompts)
+      if (!rawArtBlob) {
+        let fileObj = this.files.get(track.id) ?? null;
+        const handle = this.handles.get(track.id);
+        if (!fileObj && handle) {
+          try {
+            if (handle.queryPermission) {
+              const perm = await handle.queryPermission({ mode: 'read' });
+              if (perm === 'granted') {
+                fileObj = await handle.getFile();
+              }
+            } else {
+              fileObj = await handle.getFile();
+            }
+          } catch {
+            fileObj = null;
+          }
+        }
+        if (fileObj) {
+          rawArtBlob = await readEmbeddedAudioArtwork(fileObj);
+        }
+      }
+
+      if (rawArtBlob) {
+        const savedUrl = await saveCloudPlayArtwork(cacheKey, rawArtBlob);
+        if (savedUrl) {
+          resolvedByKey.set(cacheKey, savedUrl);
+          this.applyArtworkToSiblings(cacheKey, savedUrl, dirtyRecords);
+          cached += 1;
+        }
+      }
+    }
+
+    if (dirtyRecords.length > 0) {
+      void savePersistedTracks(dirtyRecords);
+    }
+    if (cached > 0 || alreadyCached > 0) {
+      this.onMetadataUpdatedCb?.();
+    }
+
+    return { scanned, cached, alreadyCached };
+  }
+
+  /**
+   * Non-blocking background pass that reads embedded ID3/MP4/FLAC tags AND silently crawls
+   * embedded + folder cover artwork from local audio files/handles (never prompting for
+   * permissions), caching thumbnails into the dedicated CloudPlay folder for instant retrieval.
    */
   private enrichTracksInBackground(targets: Track[]): void {
     const musicTargets = targets.filter(
       (t) =>
         t.mediaKind === 'music' &&
-        (t.genreSource !== 'tag' ||
+        (!t.artworkUrl ||
+          t.genreSource !== 'tag' ||
           t.isUntitledOrNumbered ||
           t.artist === 'Unknown Artist' ||
           t.artist === 'Untitled / Numbered')
@@ -241,25 +538,77 @@ export class LocalFileProvider implements MusicSourceProvider {
 
     const gen = ++this.enrichmentGen;
     void (async () => {
-      // Let initial render & WebView2 startup settle before background tag I/O
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+      // Let initial render & WebView2 startup settle before background tag & art I/O
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 1200));
       if (this.enrichmentGen !== gen) return;
 
       const BATCH_PERSIST_SIZE = 32;
       const dirtyRecords: PersistedLocalTrackRecord[] = [];
+      const checkedArtKeys = new Set<string>();
+      const resolvedArtByKey = new Map<string, string>();
       let totalChanged = 0;
 
       for (let i = 0; i < musicTargets.length; i++) {
         if (this.enrichmentGen !== gen) return;
-        if (i > 0 && i % 12 === 0) {
+        if (i > 0 && i % 10 === 0) {
           if (dirtyRecords.length >= BATCH_PERSIST_SIZE) {
             void savePersistedTracks(dirtyRecords.splice(0, dirtyRecords.length));
             this.onMetadataUpdatedCb?.();
           }
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 40));
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 35));
         }
 
         const track = musicTargets[i];
+        const needsTags =
+          track.genreSource !== 'tag' ||
+          track.isUntitledOrNumbered ||
+          track.artist === 'Unknown Artist' ||
+          track.artist === 'Untitled / Numbered';
+
+        // Step A: Fast zero-disk-I/O check against the dedicated CloudPlay artwork cache
+        const initialCacheKey = getTrackArtworkCacheKey(track);
+        if (!track.artworkUrl) {
+          const memHit = resolvedArtByKey.get(initialCacheKey);
+          if (memHit) {
+            track.artworkUrl = memHit;
+            track.artworkCacheKey = initialCacheKey;
+            totalChanged += 1;
+          } else if (!checkedArtKeys.has(initialCacheKey)) {
+            const cachedUrl = await getCloudPlayArtworkUrl(initialCacheKey);
+            if (cachedUrl) {
+              checkedArtKeys.add(initialCacheKey);
+              resolvedArtByKey.set(initialCacheKey, cachedUrl);
+              this.applyArtworkToSiblings(initialCacheKey, cachedUrl, dirtyRecords);
+              totalChanged += 1;
+            }
+          }
+        }
+
+        const stillNeedsArt = !track.artworkUrl && !checkedArtKeys.has(initialCacheKey);
+        if (!needsTags && !stillNeedsArt) continue;
+
+        let changed = false;
+
+        // Step B: If artwork is still missing, try folder cover image before opening audio file
+        if (stillNeedsArt) {
+          const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
+          if (folderPath) {
+            const folderBlob = await this.resolveFolderCoverBlob(folderPath);
+            if (folderBlob) {
+              checkedArtKeys.add(initialCacheKey);
+              const savedUrl = await saveCloudPlayArtwork(initialCacheKey, folderBlob);
+              if (savedUrl) {
+                resolvedArtByKey.set(initialCacheKey, savedUrl);
+                this.applyArtworkToSiblings(initialCacheKey, savedUrl, dirtyRecords);
+                totalChanged += 1;
+              }
+            }
+          }
+        }
+
+        const needsAudioRead = needsTags || (!track.artworkUrl && !checkedArtKeys.has(initialCacheKey));
+        if (!needsAudioRead) continue;
+
         let fileObj = this.files.get(track.id) ?? null;
         const handle = this.handles.get(track.id);
         if (!fileObj && handle) {
@@ -276,30 +625,48 @@ export class LocalFileProvider implements MusicSourceProvider {
         }
         if (!fileObj) continue;
 
-        const tags = await readEmbeddedAudioTags(fileObj);
-        let changed = false;
-        if (tags.title && (track.isUntitledOrNumbered || /^track\s+\d+/i.test(track.title))) {
-          track.title = tags.title;
-          track.isUntitledOrNumbered = isUntitledOrNumberedTrack(track);
-          changed = true;
+        if (needsTags) {
+          const tags = await readEmbeddedAudioTags(fileObj);
+          if (tags.title && (track.isUntitledOrNumbered || /^track\s+\d+/i.test(track.title))) {
+            track.title = tags.title;
+            track.isUntitledOrNumbered = isUntitledOrNumberedTrack(track);
+            changed = true;
+          }
+          if (
+            tags.artist &&
+            (track.artist === 'Unknown Artist' ||
+              track.artist === 'Untitled / Numbered' ||
+              track.artist === 'Local Imports')
+          ) {
+            track.artist = tags.artist;
+            changed = true;
+          }
+          if (tags.album && (track.album === 'Local Imports' || !track.album)) {
+            track.album = tags.album;
+            changed = true;
+          }
+          if (tags.genre) {
+            track.genre = tags.genre;
+            track.genreSource = 'tag';
+            changed = true;
+          }
         }
-        if (
-          tags.artist &&
-          (track.artist === 'Unknown Artist' ||
-            track.artist === 'Untitled / Numbered' ||
-            track.artist === 'Local Imports')
-        ) {
-          track.artist = tags.artist;
-          changed = true;
-        }
-        if (tags.album && (track.album === 'Local Imports' || !track.album)) {
-          track.album = tags.album;
-          changed = true;
-        }
-        if (tags.genre) {
-          track.genre = tags.genre;
-          track.genreSource = 'tag';
-          changed = true;
+
+        // Step C: Silently extract embedded MP3/FLAC/M4A album artwork into CloudPlay cache
+        const finalCacheKey = getTrackArtworkCacheKey(track);
+        if (!track.artworkUrl && !checkedArtKeys.has(finalCacheKey)) {
+          checkedArtKeys.add(finalCacheKey);
+          const embeddedArt = await readEmbeddedAudioArtwork(fileObj);
+          if (embeddedArt) {
+            const savedUrl = await saveCloudPlayArtwork(finalCacheKey, embeddedArt);
+            if (savedUrl) {
+              resolvedArtByKey.set(finalCacheKey, savedUrl);
+              track.artworkUrl = savedUrl;
+              track.artworkCacheKey = finalCacheKey;
+              this.applyArtworkToSiblings(finalCacheKey, savedUrl, dirtyRecords);
+              changed = true;
+            }
+          }
         }
 
         if (changed) {
@@ -350,6 +717,8 @@ export class LocalFileProvider implements MusicSourceProvider {
     this.handles.clear();
     this.trackFolderKeys.clear();
     this.folderHandles.clear();
+    this.folderCoverFiles.clear();
+    this.folderCoverHandles.clear();
     this.tracks = [];
     this.trackIds.clear();
     this.fileFingerprints.clear();
@@ -434,6 +803,9 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
 
     if (this.tracks.length > 0) {
+      // 1. Instantly hydrate cached artwork from the dedicated CloudPlay folder (zero prompts)
+      void this.hydrateCachedArtworkUrls();
+      // 2. Silently crawl any remaining un-cached local artwork & tags in paced batches
       this.enrichTracksInBackground([...this.tracks]);
     }
 
@@ -469,6 +841,12 @@ export class LocalFileProvider implements MusicSourceProvider {
       }
 
       const meta = parseLocalAudioPath(relPath, file.name, file.type);
+      if (meta.mediaKind === 'image') {
+        const parentFolder = getParentFolderPath(relPath);
+        if (parentFolder) {
+          this.registerFolderCoverCandidate(parentFolder, file.name, { file });
+        }
+      }
       this.files.set(id, file);
       this.trackIds.add(id);
       this.fileFingerprints.add(fp);
@@ -619,6 +997,9 @@ export class LocalFileProvider implements MusicSourceProvider {
     if (toPersist.length > 0) {
       void savePersistedTracks(toPersist);
     }
+    if (added.length > 0) {
+      this.enrichTracksInBackground(added);
+    }
     return { added, skippedDuplicates };
   }
 
@@ -661,6 +1042,12 @@ export class LocalFileProvider implements MusicSourceProvider {
           if (this.trackIds.has(id)) continue;
 
           const meta = parseLocalAudioPath(relPath, entry.name);
+          if (meta.mediaKind === 'image') {
+            const parentFolder = getParentFolderPath(relPath);
+            if (parentFolder) {
+              this.registerFolderCoverCandidate(parentFolder, entry.name, { handle: entry });
+            }
+          }
           this.handles.set(id, entry);
           this.trackFolderKeys.set(id, folderKey);
           this.trackIds.add(id);
@@ -2056,6 +2443,7 @@ export class YouTubeProvider implements MusicSourceProvider {
     const idx = this.tracks.findIndex((t) => t.id === track.id);
     if (idx >= 0) {
       const prev = this.tracks[idx];
+      const nextAddedAt = Math.max(prev.addedAt ?? 0, track.addedAt ?? 0) || Date.now();
       const merged: Track = {
         ...prev,
         ...track,
@@ -2069,12 +2457,18 @@ export class YouTubeProvider implements MusicSourceProvider {
             : prev.artist,
         artworkUrl: track.artworkUrl || prev.artworkUrl,
         durationSec: track.durationSec ?? prev.durationSec,
+        addedAt: nextAddedAt,
       };
-      this.tracks[idx] = merged;
+      this.tracks.splice(idx, 1);
+      this.tracks.unshift(merged);
       return merged;
     }
-    this.tracks.unshift(track);
-    return track;
+    const stamped: Track = {
+      ...track,
+      addedAt: track.addedAt ?? Date.now(),
+    };
+    this.tracks.unshift(stamped);
+    return stamped;
   }
 
   authState(): SourceAuthState {
@@ -2173,7 +2567,12 @@ export class YouTubeProvider implements MusicSourceProvider {
     const existing = this.tracks.find(
       (t) => t.id === `youtube-pl:${playlistId}` || (t.youtubePlaylistId === playlistId && !t.youtubeVideoId)
     );
-    if (existing) return existing;
+    if (existing) {
+      const refreshed = this.upsertTrack({ ...existing, addedAt: Date.now() });
+      this.state = 'connected';
+      this.save();
+      return refreshed;
+    }
 
     let title = customTitle?.trim() || `YouTube Playlist (${playlistId.slice(0, 12)})`;
     let artist = 'YouTube Playlist';
@@ -2287,7 +2686,7 @@ export class YouTubeProvider implements MusicSourceProvider {
       streamHint: videoId,
       sourceOrigin: existing?.sourceOrigin || 'YouTube Video',
       sourceUrl: `https://www.youtube.com/watch?v=${videoId}`,
-      addedAt: existing?.addedAt ?? Date.now(),
+      addedAt: Date.now(),
     };
 
     this.state = 'connected';
@@ -2372,6 +2771,7 @@ export class YouTubeProvider implements MusicSourceProvider {
   importYouTubeHistoryContent(content: string, limit = 60): Track[] {
     const added: Track[] = [];
     const seen = new Set<string>(this.tracks.map((t) => t.youtubeVideoId || t.youtubePlaylistId || ''));
+    const now = Date.now();
 
     // 1. Google Takeout watch-history.json
     if (content.trim().startsWith('[')) {
@@ -2401,6 +2801,8 @@ export class YouTubeProvider implements MusicSourceProvider {
             mediaKind: 'video',
             youtubeVideoId: vid,
             streamHint: vid,
+            sourceUrl: `https://www.youtube.com/watch?v=${vid}`,
+            addedAt: now - added.length,
           };
           this.tracks.unshift(track);
           added.push(track);
@@ -2436,6 +2838,8 @@ export class YouTubeProvider implements MusicSourceProvider {
           mediaKind: 'video',
           youtubeVideoId: vid,
           streamHint: vid,
+          sourceUrl: `https://www.youtube.com/watch?v=${vid}`,
+          addedAt: now - added.length,
         };
         this.tracks.unshift(track);
         added.push(track);
@@ -2452,6 +2856,8 @@ export class YouTubeProvider implements MusicSourceProvider {
           mediaKind: 'video',
           youtubePlaylistId: pl,
           streamHint: pl,
+          sourceUrl: `https://www.youtube.com/playlist?list=${pl}`,
+          addedAt: now - added.length,
         };
         this.tracks.unshift(track);
         added.push(track);
@@ -2742,13 +3148,114 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
   readonly descriptor: SourceDescriptor;
   private savedConfig: Record<string, string> | null = null;
   private tracks: Track[] = [];
+  private externalConnected = false;
+  private accountLabel?: string;
 
   constructor(descriptor: SourceDescriptor) {
     this.descriptor = descriptor;
+    this.hydratePersistedState();
+  }
+
+  private get storageKey(): string {
+    return `cloudplay_linked_source_v1_${this.descriptor.id}`;
+  }
+
+  private hydratePersistedState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(this.storageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        connected?: boolean;
+        accountLabel?: string;
+        tracks?: Track[];
+      };
+      if (parsed.connected) {
+        this.externalConnected = true;
+      }
+      if (typeof parsed.accountLabel === 'string' && parsed.accountLabel.trim()) {
+        this.accountLabel = parsed.accountLabel.trim();
+      }
+      if (Array.isArray(parsed.tracks) && parsed.tracks.length > 0) {
+        this.tracks = parsed.tracks.filter((t) => Boolean(t && t.id && t.title));
+        this.externalConnected = true;
+      }
+    } catch {
+      // Ignore corrupt localStorage entries
+    }
+  }
+
+  private persistExternalState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      if (!this.externalConnected && this.tracks.length === 0) {
+        window.localStorage.removeItem(this.storageKey);
+        return;
+      }
+      window.localStorage.setItem(
+        this.storageKey,
+        JSON.stringify({
+          connected: this.externalConnected,
+          accountLabel: this.accountLabel,
+          tracks: this.tracks.slice(0, 500),
+        })
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  getConnectionLabel(): string | undefined {
+    return this.accountLabel;
+  }
+
+  /**
+   * Marks this source connected (or disconnected) from an external OAuth or
+   * importer workflow (such as SoundCloud OAuth 2.0 or Bandcamp Purchases/Playlists).
+   */
+  markExternalConnected(connected: boolean, accountLabel?: string): void {
+    this.externalConnected = connected;
+    if (connected) {
+      if (accountLabel?.trim()) {
+        this.accountLabel = accountLabel.trim();
+      }
+    } else {
+      this.savedConfig = null;
+      this.accountLabel = undefined;
+      this.tracks = [];
+    }
+    this.persistExternalState();
+  }
+
+  /**
+   * Merges tracks imported from SoundCloud OAuth or Bandcamp Purchases/Playlists
+   * directly into this provider so they appear under Connected Sources, count
+   * toward source totals, and participate in library filtering & Checked Only shuffle.
+   */
+  ingestExternalTracks(incoming: Track[], accountLabel?: string): number {
+    this.externalConnected = true;
+    if (accountLabel?.trim()) {
+      this.accountLabel = accountLabel.trim();
+    }
+    const byId = new Map<string, Track>();
+    for (const existing of this.tracks) {
+      byId.set(existing.id, existing);
+    }
+    for (const t of incoming) {
+      if (!t || !t.id) continue;
+      byId.set(t.id, {
+        ...t,
+        sourceId: this.descriptor.id,
+        sourceName: t.sourceName || this.descriptor.name,
+      });
+    }
+    this.tracks = Array.from(byId.values());
+    this.persistExternalState();
+    return this.tracks.length;
   }
 
   authState(): SourceAuthState {
-    return this.savedConfig ? 'connected' : 'needs-desktop-proxy';
+    return this.savedConfig || this.externalConnected ? 'connected' : 'needs-desktop-proxy';
   }
 
   async authenticate(cfg?: Record<string, string>): Promise<boolean> {
@@ -2790,6 +3297,7 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
           artwork_url?: string;
         }>;
         this.savedConfig = { ...cfg };
+        this.externalConnected = true;
         this.tracks = (Array.isArray(items) ? items : []).map((t) => {
           const cleanGenre = normalizeGenreTag(t.genre) ?? undefined;
           return {
@@ -2809,6 +3317,7 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
             sourceUrl: t.permalink_url || 'https://soundcloud.com',
           };
         });
+        this.persistExternalState();
         return true;
       } catch {
         return false;
@@ -2822,7 +3331,10 @@ export class DesktopProxyServiceStub implements MusicSourceProvider {
 
   disconnect(): void {
     this.savedConfig = null;
+    this.externalConnected = false;
+    this.accountLabel = undefined;
     this.tracks = [];
+    this.persistExternalState();
   }
 
   async listTracks(): Promise<Track[]> {

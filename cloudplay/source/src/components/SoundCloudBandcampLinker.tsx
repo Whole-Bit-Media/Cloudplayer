@@ -29,6 +29,16 @@ interface BandcampPublicPlaylistLink {
 interface SoundCloudBandcampLinkerProps {
   onImportPlaylist: (name: string, tracks: Track[]) => void;
   onAddLocalFiles: (files: FileList) => void;
+  onSetSourceConnected?: (
+    providerId: 'soundcloud' | 'bandcamp-local',
+    connected: boolean,
+    accountLabel?: string
+  ) => void;
+  onSyncSourceTracks?: (
+    providerId: 'soundcloud' | 'bandcamp-local',
+    tracks: Track[],
+    accountLabel?: string
+  ) => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -39,6 +49,8 @@ function isTrustedOAuthOrigin(origin: string): boolean {
 export const SoundCloudBandcampLinker: React.FC<SoundCloudBandcampLinkerProps> = ({
   onImportPlaylist,
   onAddLocalFiles,
+  onSetSourceConnected,
+  onSyncSourceTracks,
   onNotify,
 }) => {
   // SoundCloud OAuth 2.0 Popup State
@@ -74,7 +86,15 @@ export const SoundCloudBandcampLinker: React.FC<SoundCloudBandcampLinkerProps> =
     try {
       const res = await fetch('/api/auth/soundcloud/status', { credentials: 'include' });
       if (res.ok) {
-        setScStatus((await res.json()) as SoundCloudStatus);
+        const nextStatus = (await res.json()) as SoundCloudStatus;
+        setScStatus(nextStatus);
+        if (nextStatus.connected) {
+          onSetSourceConnected?.(
+            'soundcloud',
+            true,
+            nextStatus.username ? `@${nextStatus.username}` : 'OAuth'
+          );
+        }
       }
     } catch {
       // Ignore transient status fetch failure
@@ -155,6 +175,7 @@ export const SoundCloudBandcampLinker: React.FC<SoundCloudBandcampLinkerProps> =
         credentials: 'include',
       });
       setScResultSummary(null);
+      onSetSourceConnected?.('soundcloud', false);
       await refreshSoundCloudStatus();
       onNotify?.('Disconnected SoundCloud account.');
     } catch {
@@ -217,16 +238,33 @@ export const SoundCloudBandcampLinker: React.FC<SoundCloudBandcampLinkerProps> =
       });
 
       const playlists = data.playlists ?? [];
+      const collectedAll: Track[] = [];
       for (const pl of playlists) {
         if (pl.tracks.length > 0) {
-          onImportPlaylist(`SoundCloud · ${pl.name}`, pl.tracks.map(toTrack));
+          const mapped = pl.tracks.map(toTrack);
+          collectedAll.push(...mapped);
+          onImportPlaylist(`SoundCloud · ${pl.name}`, mapped);
         }
       }
       const allTracks = (data.tracks ?? []).map(toTrack);
+      collectedAll.push(...allTracks);
       if (allTracks.length > 0 && playlists.length === 0) {
         onImportPlaylist(
           `SoundCloud · ${data.username || 'Library'}`,
           allTracks
+        );
+      }
+      if (collectedAll.length > 0) {
+        onSyncSourceTracks?.(
+          'soundcloud',
+          collectedAll,
+          data.username ? `@${data.username}` : 'OAuth'
+        );
+      } else {
+        onSetSourceConnected?.(
+          'soundcloud',
+          true,
+          data.username ? `@${data.username}` : 'OAuth'
         );
       }
 
@@ -292,6 +330,8 @@ export const SoundCloudBandcampLinker: React.FC<SoundCloudBandcampLinkerProps> =
           sourceOrigin: 'Bandcamp Purchase',
           sourceUrl: p.sourceUrl,
         }));
+        const bcLabel = data.username ? `@${data.username}` : data.displayName || clean;
+        onSyncSourceTracks?.('bandcamp-local', tracks, bcLabel);
         onImportPlaylist(`Bandcamp Purchases · ${data.displayName || data.username || clean}`, tracks);
         setBcPurchasesMsg(
           `Imported ${tracks.length} Bandcamp purchase track(s) for @${data.username || clean}.`
@@ -357,6 +397,7 @@ export const SoundCloudBandcampLinker: React.FC<SoundCloudBandcampLinkerProps> =
 
       const titlePrefix = data.isPrivate ? 'Bandcamp Private' : 'Bandcamp';
       const plName = `${titlePrefix} · ${data.playlistTitle || 'Playlist'}`;
+      onSyncSourceTracks?.('bandcamp-local', tracks, data.playlistTitle || 'Playlists');
       onImportPlaylist(plName, tracks);
       setBcPlaylistMsg(`Imported "${plName}" (${tracks.length} tracks).`);
       if (!overrideUrl) setBcPlaylistUrl('');

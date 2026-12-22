@@ -30,6 +30,16 @@ interface SourcesAndImporterViewProps {
   onAddFiles: (files: FileList) => void;
   onAddYouTubeLinks?: (rawInput: string, mode: 'play-now' | 'queue-next' | 'library-only') => Promise<boolean>;
   onSaveImportedPlaylist: (name: string, tracks: Track[]) => void;
+  onSetSourceConnected?: (
+    providerId: 'soundcloud' | 'bandcamp-local',
+    connected: boolean,
+    accountLabel?: string
+  ) => void;
+  onSyncSourceTracks?: (
+    providerId: 'soundcloud' | 'bandcamp-local',
+    tracks: Track[],
+    accountLabel?: string
+  ) => void;
   onOpenRepoTab?: () => void;
   onNotify?: (msg: string) => void;
 }
@@ -54,6 +64,8 @@ export function SourcesAndImporterView({
   onAddFiles,
   onAddYouTubeLinks,
   onSaveImportedPlaylist,
+  onSetSourceConnected,
+  onSyncSourceTracks,
   onOpenRepoTab,
   onNotify,
 }: SourcesAndImporterViewProps) {
@@ -346,6 +358,8 @@ export function SourcesAndImporterView({
         <SoundCloudBandcampLinker
           onImportPlaylist={onSaveImportedPlaylist}
           onAddLocalFiles={onAddFiles}
+          onSetSourceConnected={onSetSourceConnected}
+          onSyncSourceTracks={onSyncSourceTracks}
           onNotify={onNotify}
         />
 

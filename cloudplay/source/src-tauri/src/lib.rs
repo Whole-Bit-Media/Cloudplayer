@@ -425,6 +425,107 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_cloudplay_artwork_cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let base = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Failed to locate local data directory: {e}"))?;
+    let cache_dir = base.join("CloudPlay").join("ArtworkCache");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Failed to create CloudPlay/ArtworkCache directory: {e}"))?;
+    Ok(cache_dir)
+}
+
+fn sanitize_artwork_key(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Invalid artwork cache key".to_string());
+    }
+    Ok(cleaned)
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'' | b'
+' | b' ' | b'	' => continue,
+            _ => return Err("Invalid base64 character".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[tauri::command]
+fn get_cloudplay_artwork_dir(app: AppHandle) -> Result<String, String> {
+    let dir = resolve_cloudplay_artwork_cache_dir(&app)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn save_cloudplay_artwork(app: AppHandle, key: String, base64_jpeg: String) -> Result<String, String> {
+    let safe_key = sanitize_artwork_key(&key)?;
+    let dir = resolve_cloudplay_artwork_cache_dir(&app)?;
+    let bytes = b64_decode(base64_jpeg.trim())?;
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return Err("Artwork payload size out of bounds".to_string());
+    }
+    let file_path = dir.join(format!("{}.jpg", safe_key));
+    std::fs::write(&file_path, bytes)
+        .map_err(|e| format!("Failed to write cached artwork: {e}"))?;
+    Ok(file_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn load_cloudplay_artwork(app: AppHandle, key: String) -> Result<Option<String>, String> {
+    let safe_key = sanitize_artwork_key(&key)?;
+    let dir = resolve_cloudplay_artwork_cache_dir(&app)?;
+    let file_path = dir.join(format!("{}.jpg", safe_key));
+    if !file_path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&file_path)
+        .map_err(|e| format!("Failed to read cached artwork: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let b64 = b64_encode(&bytes);
+    Ok(Some(format!("data:image/jpeg;base64,{}", b64)))
+}
+
 #[tauri::command]
 fn close_app_window(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
     #[cfg(desktop)]
@@ -987,6 +1088,9 @@ pub fn run() {
             set_cursor_pass_through,
             open_external_url,
             reveal_in_file_manager,
+            get_cloudplay_artwork_dir,
+            save_cloudplay_artwork,
+            load_cloudplay_artwork,
             close_app_window,
             snap_window_edge,
             list_system_windows,

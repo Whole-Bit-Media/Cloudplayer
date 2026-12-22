@@ -84,6 +84,8 @@ export interface IAudioEngine {
     options?: {
       startAt?: number;
       crossfade?: boolean;
+      fadeDurationSec?: number;
+      fadeInFromSilence?: boolean;
       revokeOnCleanup?: boolean;
       isLiveStream?: boolean;
       expectVideo?: boolean;
@@ -93,6 +95,7 @@ export interface IAudioEngine {
   resume(): Promise<void>;
   restartCurrent(): Promise<void>;
   togglePlayPause(): Promise<void>;
+  unlockFromUserGesture?: () => void;
   hasLoadedMedia(): boolean;
   stop(): void;
   stopBackgroundVideo(): void;

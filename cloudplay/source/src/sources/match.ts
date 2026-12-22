@@ -334,6 +334,10 @@ function enrichWinnerFromDuplicate(winner: Track, loser: Track): Track {
   if (!winner.matchKey && loser.matchKey) {
     ensurePatch().matchKey = loser.matchKey;
   }
+  const latestAddedAt = Math.max(winner.addedAt ?? 0, loser.addedAt ?? 0);
+  if (latestAddedAt > (winner.addedAt ?? 0)) {
+    ensurePatch().addedAt = latestAddedAt;
+  }
 
   return patched ?? winner;
 }

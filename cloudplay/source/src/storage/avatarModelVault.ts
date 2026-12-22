@@ -6,13 +6,20 @@
  * inspect, re-apply, or permanently delete any uploaded avatar or 3D object.
  */
 
+import {
+  PARTI_MAX_AVATARS,
+  checkPartiAvatarLimit,
+  validateAvatarModelFile,
+} from '../muse/avatarValidation';
+
 const DB_NAME = 'fazer_avatar_model_vault_v1';
 const DB_VERSION = 1;
 const STORE_MODELS = 'models';
 const STORE_SLOTS = 'slots';
-const MAX_AVATAR_BYTES = 120 * 1024 * 1024; // 120 MB cap per uploaded model
 
-export type AvatarModelSlot = 'user' | 'muse';
+export const MAX_PARTI_AVATARS = PARTI_MAX_AVATARS;
+
+export type AvatarModelSlot = 'user' | 'muse' | 'guest';
 
 export interface UploadedAvatarModelMeta {
   id: string;
@@ -77,17 +84,31 @@ export function formatFileSizeShort(bytes: number): string {
 
 /**
  * Saves an uploaded avatar/object File into IndexedDB and optionally binds it
- * to the 'user' or 'muse' stage slot so it survives app restarts.
+ * to the 'user', 'muse', or 'guest' Parti stage slot so it survives restarts.
+ * Enforces format-calibrated rigged character size limits and the 3-avatar Parti cap.
  */
 export async function saveUploadedAvatarModel(
   file: File,
   bindToSlot?: AvatarModelSlot
 ): Promise<UploadedAvatarModelMeta> {
-  if (file.size > MAX_AVATAR_BYTES) {
-    throw new Error('Model file exceeds the 120 MB local vault limit.');
+  const fileCheck = validateAvatarModelFile(file);
+  if (!fileCheck.ok) {
+    throw new Error(fileCheck.error || 'Avatar file failed format/size validation.');
   }
 
   const db = await openVaultDb();
+  const existingCount = await new Promise<number>((resolve, reject) => {
+    const tx = db.transaction(STORE_MODELS, 'readonly');
+    const req = tx.objectStore(STORE_MODELS).count();
+    req.onsuccess = () => resolve(typeof req.result === 'number' ? req.result : 0);
+    req.onerror = () => reject(req.error ?? new Error('Failed to check Parti avatar count.'));
+  });
+
+  const limitCheck = checkPartiAvatarLimit(existingCount);
+  if (!limitCheck.ok) {
+    throw new Error(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`);
+  }
+
   const meta: UploadedAvatarModelMeta = {
     id: generateModelId(),
     name: file.name,

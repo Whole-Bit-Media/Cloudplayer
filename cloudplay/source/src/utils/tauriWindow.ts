@@ -154,6 +154,63 @@ export async function openMailtoUrl(mailtoUrl: string): Promise<boolean> {
 }
 
 /**
+ * Returns the dedicated OS artwork cache directory (<AppLocalData>/CloudPlay/ArtworkCache)
+ * when running inside the Tauri desktop app, creating it automatically if needed.
+ */
+export async function getNativeCloudPlayArtworkDir(): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const res = await internals.invoke('get_cloudplay_artwork_dir');
+    return typeof res === 'string' && res.trim() ? res.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Writes a compressed JPEG thumbnail into <AppLocalData>/CloudPlay/ArtworkCache/<key>.jpg
+ * on the Tauri desktop runtime without prompting the user.
+ */
+export async function saveNativeCloudPlayArtwork(
+  key: string,
+  base64Jpeg: string
+): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const res = await internals.invoke('save_cloudplay_artwork', {
+      key,
+      base64Jpeg,
+    });
+    return typeof res === 'string' ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads a cached artwork thumbnail from <AppLocalData>/CloudPlay/ArtworkCache/<key>.jpg
+ * as a data URL when running inside Tauri desktop.
+ */
+export async function loadNativeCloudPlayArtwork(key: string): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const res = await internals.invoke('load_cloudplay_artwork', { key });
+    return typeof res === 'string' && res.startsWith('data:image/') ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Applies real OS-level Chameleon transparent window behavior when running inside
  * the Tauri 2.0 desktop build:
  * - transparent frameless surface so desktop/other apps shine through

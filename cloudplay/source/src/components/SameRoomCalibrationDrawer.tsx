@@ -29,11 +29,14 @@ import {
   MBTI_LIST,
   MBTI_PROFILES,
   MUSE_BACKENDS,
+  PARTI_MAX_AVATARS,
   autofillMuseFromMbtiAndBiases,
+  checkPartiAvatarLimit,
   describeAvatarFormat,
   detectOllamaConnection,
   formatOllamaModelSize,
-  isSupportedAvatarFileName,
+  getFormatBudgetBadge,
+  validateAvatarModelFile,
   type MbtiType,
   type MuseBackendId,
   type OllamaConnectionResult,
@@ -76,6 +79,9 @@ interface SameRoomCalibrationDrawerProps {
   muse: SingleMuseConfig;
   onUpdateMuse: (next: SingleMuseConfig) => void;
   onImportMuseModel: (file: File | null) => void;
+  guestModelName?: string | null;
+  guestModelId?: string | null;
+  onImportGuestModel?: (file: File | null) => void;
   uploadedModels?: UploadedAvatarModelMeta[];
   onSelectUploadedModel?: (slot: AvatarModelSlot, modelId: string) => void | Promise<void>;
   onDeleteUploadedModel?: (modelId: string) => void | Promise<void>;
@@ -98,7 +104,7 @@ interface SameRoomCalibrationDrawerProps {
   onNotify: (msg: string, tone?: 'info' | 'warn') => void;
   onClose: () => void;
   initialSection?: RoomDrawerSection;
-  initialTarget?: 'user' | 'muse';
+  initialTarget?: AvatarModelSlot;
   avatarStageVisible?: boolean;
   onToggleAvatarStage?: (visible: boolean) => void;
 }
@@ -115,6 +121,9 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   muse,
   onUpdateMuse,
   onImportMuseModel,
+  guestModelName = null,
+  guestModelId = null,
+  onImportGuestModel,
   uploadedModels = [],
   onSelectUploadedModel,
   onDeleteUploadedModel,
@@ -143,7 +152,7 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
   const [section, setSection] = useState<'avatar' | 'dances' | 'muse'>(
     initialSection === 'muse' ? 'muse' : initialSection === 'dances' ? 'dances' : 'avatar'
   );
-  const [editTarget, setEditTarget] = useState<'user' | 'muse'>(initialTarget);
+  const [editTarget, setEditTarget] = useState<AvatarModelSlot>(initialTarget);
   const [dropActive, setDropActive] = useState(false);
   const [ollamaProbe, setOllamaProbe] = useState<OllamaConnectionResult | null>(null);
   const [ollamaDetecting, setOllamaDetecting] = useState(false);
@@ -190,25 +199,50 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
     }
   }, [section]);
 
-  const activeAppearance = editTarget === 'user' ? userAvatar.appearance : muse.appearance;
+  const activeAppearance =
+    editTarget === 'muse'
+      ? muse.appearance
+      : editTarget === 'guest'
+        ? {
+            ...userAvatar.appearance,
+            customModelName: guestModelName,
+            customModelId: guestModelId,
+          }
+        : userAvatar.appearance;
   const activeFormatInfo = describeAvatarFormat(activeAppearance);
+  const partiVaultFull = uploadedModels.length >= PARTI_MAX_AVATARS;
+  const targetDisplayLabel =
+    editTarget === 'user'
+      ? userAvatar.displayName
+      : editTarget === 'muse'
+        ? muse.name
+        : '3rd Parti Guest';
 
   const handleSelectedFile = (file: File | null) => {
     if (!file) return;
-    if (!isSupportedAvatarFileName(file.name)) {
-      onNotify(
-        'Unsupported file type. Try .vrm, .glb, .gltf, .fbx, .obj, .dae, .stl, .ply, .png, .webp, or .jpg.',
-        'warn'
-      );
+    const validation = validateAvatarModelFile(file);
+    if (!validation.ok) {
+      onNotify(validation.error || 'Unsupported or oversized character file.', 'warn');
+      return;
+    }
+    const limitCheck = checkPartiAvatarLimit(uploadedModels.length);
+    if (!limitCheck.ok) {
+      onNotify(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warn');
       return;
     }
     if (editTarget === 'user') {
       onImportUserModel(file);
-    } else {
+    } else if (editTarget === 'muse') {
       onImportMuseModel(file);
+    } else {
+      onImportGuestModel?.(file);
     }
     onToggleAvatarStage?.(true);
-    onNotify(`Loaded "${file.name}" into room preview`);
+    if (validation.warning) {
+      onNotify(validation.warning, 'warn');
+    } else {
+      onNotify(`Loaded "${file.name}" (${validation.sizeLabel}) onto ${targetDisplayLabel}`);
+    }
   };
 
   const mookContext = mookSnapshot
@@ -266,7 +300,7 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
 
         {/* Target Slot + Stage Mode Switcher */}
         {section === 'avatar' && (
-          <div className="flex items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
             <div className="inline-flex rounded-md bg-[#090C12] p-0.5 border border-white/[0.08]">
               <button
                 type="button"
@@ -286,6 +320,18 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
               >
                 {muse.name}
               </button>
+              {onImportGuestModel && (
+                <button
+                  type="button"
+                  onClick={() => setEditTarget('guest')}
+                  className={`px-2 py-0.5 rounded font-semibold ${
+                    editTarget === 'guest' ? 'bg-[#E08E45] text-[#081018]' : 'text-[#9CA3AF] hover:text-white'
+                  }`}
+                  title="3rd Parti Guest avatar slot (3-avatar Parti maximum)"
+                >
+                  3rd Guest
+                </button>
+              )}
             </div>
             {onToggleAvatarStage && (
               <button
@@ -355,7 +401,8 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                     type="button"
                     onClick={() => {
                       if (editTarget === 'user') onImportUserModel(null);
-                      else onImportMuseModel(null);
+                      else if (editTarget === 'muse') onImportMuseModel(null);
+                      else onImportGuestModel?.(null);
                       onNotify(`Cleared "${activeAppearance.customModelName}" from stage`);
                     }}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/15 border border-red-500/35 text-[10px] font-semibold text-red-300 hover:bg-red-500/25 transition-colors shrink-0"
@@ -382,19 +429,26 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
               {/* Drag-and-Drop / Click Upload Trigger */}
               <button
                 type="button"
+                disabled={partiVaultFull}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full py-3 px-3 rounded-lg border border-dashed border-[#22D3EE]/55 bg-[#0A0F1A] hover:bg-[#22D3EE]/12 text-center transition-colors space-y-1"
+                className={`w-full py-3 px-3 rounded-lg border border-dashed text-center transition-colors space-y-1 ${
+                  partiVaultFull
+                    ? 'border-amber-400/40 bg-amber-500/10 text-amber-200 cursor-not-allowed'
+                    : 'border-[#22D3EE]/55 bg-[#0A0F1A] hover:bg-[#22D3EE]/12'
+                }`}
               >
                 <div className="inline-flex items-center justify-center gap-1.5 text-[11px] font-semibold text-[#E0F2FE]">
                   <Upload className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
                   <span className="truncate">
-                    {activeAppearance.customModelName
-                      ? 'Upload Another Avatar or 3D Object'
-                      : 'Click to Browse or Drag & Drop Avatar / Object'}
+                    {partiVaultFull
+                      ? `Parti 3-Avatar Limit Reached (${uploadedModels.length}/${PARTI_MAX_AVATARS}) — Delete one below`
+                      : activeAppearance.customModelName
+                        ? `Upload Avatar to ${targetDisplayLabel} (${uploadedModels.length}/${PARTI_MAX_AVATARS})`
+                        : `Click or Drop Rigged Avatar (${uploadedModels.length}/${PARTI_MAX_AVATARS})`}
                   </span>
                 </div>
                 <div className="text-[10px] text-[#9CA3AF]">
-                  Saved locally in this device’s vault · Restores automatically when you reopen
+                  Max {PARTI_MAX_AVATARS} Parti avatars · Format-calibrated rigged size check active
                 </div>
               </button>
 
@@ -402,7 +456,9 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
               {uploadedModels.length > 0 && (
                 <div className="border-t border-white/[0.08] pt-2.5 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF]">
-                    <span>Saved Avatars &amp; Objects ({uploadedModels.length})</span>
+                    <span>
+                      Parti Avatars ({uploadedModels.length} / {PARTI_MAX_AVATARS} max)
+                    </span>
                     <span className="font-mono text-[#6B7280]">Persisted</span>
                   </div>
                   <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
@@ -422,15 +478,15 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                             onClick={() => {
                               void onSelectUploadedModel?.(editTarget, item.id);
                               onToggleAvatarStage?.(true);
-                              onNotify(`Loaded "${item.name}" onto ${editTarget === 'user' ? userAvatar.displayName : muse.name}`);
+                              onNotify(`Loaded "${item.name}" onto ${targetDisplayLabel}`);
                             }}
                             className="flex-1 min-w-0 text-left hover:text-[#22D3EE] transition-colors"
-                            title={`Apply ${item.name} to ${editTarget === 'user' ? userAvatar.displayName : muse.name}`}
+                            title={`Apply ${item.name} to ${targetDisplayLabel}`}
                           >
                             <div className="font-mono text-[10px] truncate">{item.name}</div>
                             <div className="text-[9px] text-[#6B7280]">
                               {formatFileSizeShort(item.size)}
-                              {isActiveOnTarget ? ' · Active' : ' · Click to use'}
+                              {isActiveOnTarget ? ' · Active' : ` · Click to use on ${targetDisplayLabel}`}
                             </div>
                           </button>
                           <button
@@ -452,25 +508,32 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
                 </div>
               )}
 
-              {/* Plainly Listed Supported Formats */}
+              {/* Plainly Listed Supported Formats & Rigged Character Size Limits */}
               <div className="border-t border-white/[0.08] pt-2 space-y-1.5">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF]">
-                  Available Upload Formats
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF]">
+                  <span>Format Size Limits (Rigged)</span>
+                  <span className="font-mono text-[#E08E45]">{PARTI_MAX_AVATARS} Max</span>
                 </div>
                 <div className="grid grid-cols-1 gap-1">
-                  {AVATAR_UPLOAD_FORMATS.map((fmt) => (
-                    <div
-                      key={fmt.ext}
-                      className="flex items-start justify-between gap-2 px-2 py-1 rounded bg-[#0A0E17] border border-white/[0.05] text-[10px] leading-snug"
-                    >
-                      <span className="font-mono text-[#22D3EE] font-semibold shrink-0">
-                        {fmt.ext}
-                      </span>
-                      <span className="text-[#D1D5DB] text-right truncate" title={fmt.summary}>
-                        {fmt.title}
-                      </span>
-                    </div>
-                  ))}
+                  {AVATAR_UPLOAD_FORMATS.map((fmt) => {
+                    const budget = getFormatBudgetBadge(fmt.ext);
+                    return (
+                      <div
+                        key={fmt.ext}
+                        className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#0A0E17] border border-white/[0.05] text-[10px] leading-snug"
+                      >
+                        <span className="font-mono text-[#22D3EE] font-semibold shrink-0">
+                          {fmt.ext}
+                        </span>
+                        <span
+                          className="font-mono text-[#D1D5DB] text-right truncate"
+                          title={`${fmt.title}: ${fmt.summary}`}
+                        >
+                          {budget || fmt.title}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -729,7 +792,7 @@ export const SameRoomCalibrationDrawer: React.FC<SameRoomCalibrationDrawerProps>
               onNotify('Enter a direct https:// link to a .fbx, .glb, .gltf, or .vrm avatar', 'warn');
               return;
             }
-            onLoadNetworkAvatarUrl?.(editTarget, trimmed);
+            onLoadNetworkAvatarUrl?.(editTarget === 'muse' ? 'muse' : 'user', trimmed);
             onToggleAvatarStage?.(true);
             onNotify('Loading network avatar — scanning skeleton, dance motion & fabric meshes');
           };

@@ -92,6 +92,7 @@ import { MediaViewerDock } from './components/MediaViewerDock';
 import { NoteEditorModal, NoteEditorTarget } from './components/NoteEditorModal';
 import { ActiveTransferState, NotificationsDrawer } from './components/NotificationsDrawer';
 import { RightStudioRail } from './components/RightStudioRail';
+import { translateUi } from './i18n/translations';
 import { SendToFazeModal } from './components/SendToFazeModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SonicGenreChooser } from './components/SonicGenreChooser';
@@ -109,14 +110,26 @@ import {
 } from './components/ViewportFormatShowcase';
 import { WindowEdgeSnapper } from './components/WindowEdgeSnapper';
 import { BottomPartiHoverTab } from './components/BottomPartiHoverTab';
+import { VoiceCommandButton, VoiceCommandHud } from './components/VoiceCommandControl';
 import {
+  useVoiceCommandListener,
+  type VoiceCommandAction,
+} from './voice/voiceCommands';
+import {
+  findBestVoicePlaylistMatch,
+  findBestVoiceTrackMatches,
+} from './voice/voiceMatch';
+import {
+  checkPartiAvatarLimit,
   loadSingleMuseConfig,
   loadUserAvatarConfig,
   MuseReactionResult,
+  PARTI_MAX_AVATARS,
   saveSingleMuseConfig,
   saveUserAvatarConfig,
   SingleMuseConfig,
   UserAvatarConfig,
+  validateAvatarModelFile,
 } from './muse/museEngine';
 import {
   AvatarModelSlot,
@@ -260,6 +273,7 @@ import {
 import {
   AudiusProvider,
   createDesktopCloudStubs,
+  DesktopProxyServiceStub,
   InternetArchiveProvider,
   InternetRadioProvider,
   JellyfinProvider,
@@ -272,6 +286,7 @@ import {
   SubsonicProvider,
   YouTubeProvider,
 } from './sources/providers';
+import { getSourceVisualMeta, getTrackSourceBadge } from './sources/sourceBadges';
 import { isQueueMusicTrack, isTrackVideo } from './sources/genres';
 import { computeMatchKey, deduplicateTracks } from './sources/match';
 import { searchTracksSmart } from './sources/search';
@@ -595,7 +610,14 @@ export default function App() {
   const [userModelUrl, setUserModelUrl] = useState<string | null>(null);
   const [singleMuse, setSingleMuse] = useState<SingleMuseConfig>(() => loadSingleMuseConfig());
   const [museModelUrl, setMuseModelUrl] = useState<string | null>(null);
+  const [guestModelUrl, setGuestModelUrl] = useState<string | null>(null);
+  const [guestModelMeta, setGuestModelMeta] = useState<{ id: string | null; name: string | null }>({
+    id: null,
+    name: null,
+  });
   const [uploadedAvatarModels, setUploadedAvatarModels] = useState<UploadedAvatarModelMeta[]>([]);
+  const uploadedAvatarCountRef = useRef(0);
+  uploadedAvatarCountRef.current = uploadedAvatarModels.length;
   const [museLastReaction, setMuseLastReaction] = useState<MuseReactionResult | null>(null);
   const [mookSnapshot, setMookSnapshot] = useState<MookSyncSnapshot | null>(() =>
     loadCachedMookSnapshot()
@@ -616,17 +638,26 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const [modelsList, activeUser, activeMuse] = await Promise.all([
+      const [modelsList, activeUser, activeMuse, activeGuest] = await Promise.all([
         listUploadedAvatarModels(),
         loadActiveSlotAvatarModel('user'),
         loadActiveSlotAvatarModel('muse'),
+        loadActiveSlotAvatarModel('guest'),
       ]);
       if (cancelled) {
         if (activeUser?.url) URL.revokeObjectURL(activeUser.url);
         if (activeMuse?.url) URL.revokeObjectURL(activeMuse.url);
+        if (activeGuest?.url) URL.revokeObjectURL(activeGuest.url);
         return;
       }
       setUploadedAvatarModels(modelsList);
+      if (activeGuest) {
+        setGuestModelUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return activeGuest.url;
+        });
+        setGuestModelMeta({ id: activeGuest.meta.id, name: activeGuest.meta.name });
+      }
 
       if (activeUser) {
         setUserModelUrl((prev) => {
@@ -693,11 +724,11 @@ export default function App() {
   }, []);
 
   const handleImportUserModel = useCallback((file: File | null) => {
-    setUserModelUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return file ? URL.createObjectURL(file) : null;
-    });
     if (!file) {
+      setUserModelUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
       void bindUploadedAvatarModelToSlot('user', null);
       setUserAvatar((prev) => {
         const next: UserAvatarConfig = {
@@ -710,6 +741,21 @@ export default function App() {
       return;
     }
 
+    const validation = validateAvatarModelFile(file);
+    if (!validation.ok) {
+      showNotice(validation.error || 'Avatar file failed format/size check.', 'error');
+      return;
+    }
+    const limitCheck = checkPartiAvatarLimit(uploadedAvatarCountRef.current);
+    if (!limitCheck.ok) {
+      showNotice(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warning');
+      return;
+    }
+
+    setUserModelUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
     setUserAvatar((prev) => {
       const next: UserAvatarConfig = {
         ...prev,
@@ -731,17 +777,18 @@ export default function App() {
           return next;
         });
       })
-      .catch(() => {
-        // Keep session object URL active even if IndexedDB quota is exceeded
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg) showNotice(msg, 'warning');
       });
   }, []);
 
   const handleImportMuseModel = useCallback((file: File | null) => {
-    setMuseModelUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return file ? URL.createObjectURL(file) : null;
-    });
     if (!file) {
+      setMuseModelUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
       void bindUploadedAvatarModelToSlot('muse', null);
       setSingleMuse((prev) => {
         const next: SingleMuseConfig = {
@@ -754,6 +801,21 @@ export default function App() {
       return;
     }
 
+    const validation = validateAvatarModelFile(file);
+    if (!validation.ok) {
+      showNotice(validation.error || 'Avatar file failed format/size check.', 'error');
+      return;
+    }
+    const limitCheck = checkPartiAvatarLimit(uploadedAvatarCountRef.current);
+    if (!limitCheck.ok) {
+      showNotice(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warning');
+      return;
+    }
+
+    setMuseModelUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
     setSingleMuse((prev) => {
       const next: SingleMuseConfig = {
         ...prev,
@@ -775,8 +837,48 @@ export default function App() {
           return next;
         });
       })
-      .catch(() => {
-        // Keep session object URL active even if IndexedDB quota is exceeded
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg) showNotice(msg, 'warning');
+      });
+  }, []);
+
+  const handleImportGuestModel = useCallback((file: File | null) => {
+    if (!file) {
+      setGuestModelUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setGuestModelMeta({ id: null, name: null });
+      void bindUploadedAvatarModelToSlot('guest', null);
+      return;
+    }
+
+    const validation = validateAvatarModelFile(file);
+    if (!validation.ok) {
+      showNotice(validation.error || 'Avatar file failed format/size check.', 'error');
+      return;
+    }
+    const limitCheck = checkPartiAvatarLimit(uploadedAvatarCountRef.current);
+    if (!limitCheck.ok) {
+      showNotice(limitCheck.error || `Parti avatar limit reached (${PARTI_MAX_AVATARS} max).`, 'warning');
+      return;
+    }
+
+    setGuestModelUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
+    setGuestModelMeta({ id: null, name: file.name });
+
+    void saveUploadedAvatarModel(file, 'guest')
+      .then((meta) => {
+        setUploadedAvatarModels((prev) => [meta, ...prev.filter((m) => m.id !== meta.id)]);
+        setGuestModelMeta({ id: meta.id, name: meta.name });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg) showNotice(msg, 'warning');
       });
   }, []);
 
@@ -802,7 +904,7 @@ export default function App() {
           saveUserAvatarConfig(next);
           return next;
         });
-      } else {
+      } else if (slot === 'muse') {
         setMuseModelUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
           return loaded.url;
@@ -819,6 +921,12 @@ export default function App() {
           saveSingleMuseConfig(next);
           return next;
         });
+      } else {
+        setGuestModelUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return loaded.url;
+        });
+        setGuestModelMeta({ id: loaded.meta.id, name: loaded.meta.name });
       }
     },
     []
@@ -855,6 +963,15 @@ export default function App() {
       saveSingleMuseConfig(next);
       return next;
     });
+
+    setGuestModelMeta((prev) => {
+      if (prev.id !== modelId && !clearedSlots.includes('guest')) return prev;
+      setGuestModelUrl((cur) => {
+        if (cur) URL.revokeObjectURL(cur);
+        return null;
+      });
+      return { id: null, name: null };
+    });
   }, []);
 
   useEffect(() => {
@@ -868,6 +985,12 @@ export default function App() {
       if (museModelUrl) URL.revokeObjectURL(museModelUrl);
     };
   }, [museModelUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (guestModelUrl) URL.revokeObjectURL(guestModelUrl);
+    };
+  }, [guestModelUrl]);
 
   const handleOpenCalibrationStudio = useCallback((tab: CalibrationStudioTab = 'customizer') => {
     setCalibrationStudioTab(tab);
@@ -3466,6 +3589,12 @@ export default function App() {
         return false;
       }
 
+      if (!player.isSourceEnabled('youtube')) {
+        player.toggleSourceEnabled('youtube');
+      }
+      if (sourceFilterId && sourceFilterId !== 'youtube') {
+        setSourceFilterId(null);
+      }
       await player.refreshCatalog();
 
       // If an album/playlist expanded into playable YouTube tracks, save/update it as a Playlist automatically
@@ -4568,9 +4697,60 @@ export default function App() {
     const provider = player.getProvider(providerId);
     if (!provider) return;
     provider.disconnect();
-    void player.refreshCatalog();
+    void player.refreshCatalog().then((all) => setCatalog(all));
     showNotice(`Disconnected ${provider.descriptor.name}`);
   };
+
+  const handleSetExternalSourceConnected = useCallback(
+    (
+      providerId: 'soundcloud' | 'bandcamp-local',
+      connected: boolean,
+      accountLabel?: string
+    ) => {
+      const provider = player.getProvider(providerId);
+      if (provider instanceof DesktopProxyServiceStub) {
+        provider.markExternalConnected(connected, accountLabel);
+        void player.refreshCatalog().then((all) => setCatalog(all));
+      }
+    },
+    [player]
+  );
+
+  const handleSyncExternalSourceTracks = useCallback(
+    (
+      providerId: 'soundcloud' | 'bandcamp-local',
+      tracks: Track[],
+      accountLabel?: string
+    ) => {
+      const provider = player.getProvider(providerId);
+      if (provider instanceof DesktopProxyServiceStub) {
+        provider.ingestExternalTracks(tracks, accountLabel);
+        void player.refreshCatalog().then((all) => setCatalog(all));
+      }
+    },
+    [player]
+  );
+
+  // Check if a SoundCloud OAuth session is already active on load so it appears in Connected Sources immediately
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/auth/soundcloud/status', { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { connected?: boolean; username?: string | null } | null) => {
+        if (cancelled || !data?.connected) return;
+        handleSetExternalSourceConnected(
+          'soundcloud',
+          true,
+          data.username ? `@${data.username}` : 'OAuth'
+        );
+      })
+      .catch(() => {
+        // Ignore when offline or running in static preview
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [handleSetExternalSourceConnected]);
 
   // Compute displayed tracks for Library view
   const historyPlaylistView: SavedPlaylist | null = useMemo(() => {
@@ -4753,6 +4933,379 @@ export default function App() {
     return () => window.removeEventListener('fazer:taskbar-transport', onTaskbarTransport);
   }, []);
 
+  // Hands-free Voice Commands for Mobile & Home listening
+  const [voiceGuideOpen, setVoiceGuideOpen] = useState(false);
+  const [voiceBlockedPrompt, setVoiceBlockedPrompt] = useState<{
+    label: string;
+    onRetry: () => void;
+  } | null>(null);
+
+  // Unlock AudioContext & idle media decks on the very first click/tap/key press
+  // so hands-free voice commands like "play" are never blocked by browser autoplay rules.
+  useEffect(() => {
+    const unlockOnce = () => {
+      engine.unlockFromUserGesture?.();
+      window.removeEventListener('pointerdown', unlockOnce, true);
+      window.removeEventListener('keydown', unlockOnce, true);
+    };
+    window.addEventListener('pointerdown', unlockOnce, { capture: true, passive: true });
+    window.addEventListener('keydown', unlockOnce, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce, true);
+      window.removeEventListener('keydown', unlockOnce, true);
+    };
+  }, [engine]);
+
+  const voiceStateRef = useRef({
+    currentTrack,
+    effectivePlaying,
+    displayedTracks,
+    catalog,
+    savedPlaylists,
+    queueUpNext: queueSnap.upNext,
+    timePos,
+    audioSnap,
+    sourceFilterId,
+  });
+  voiceStateRef.current = {
+    currentTrack,
+    effectivePlaying,
+    displayedTracks,
+    catalog,
+    savedPlaylists,
+    queueUpNext: queueSnap.upNext,
+    timePos,
+    audioSnap,
+    sourceFilterId,
+  };
+
+  const isAutoplayBlockedErr = (err: unknown): boolean => {
+    const name = err instanceof Error ? err.name : '';
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return (
+      name === 'NotAllowedError' ||
+      /notallowederror|user didn't interact|autoplay|gesture/i.test(msg)
+    );
+  };
+
+  const handleVoiceCommand = useCallback(
+    (action: VoiceCommandAction) => {
+      const st = voiceStateRef.current;
+      setVoiceBlockedPrompt(null);
+
+      const triggerPlayTrack = (track: Track, labelPrefix = 'Voice: Playing') => {
+        showNotice(`${labelPrefix} "${track.title}" — ${track.artist}`, 'info');
+        void player
+          .playTrack(track, { rethrowAutoplayError: true })
+          .then(() => {
+            setVoiceBlockedPrompt(null);
+          })
+          .catch((err) => {
+            if (isAutoplayBlockedErr(err)) {
+              setVoiceBlockedPrompt({
+                label: `Tap to play "${track.title}"`,
+                onRetry: () => {
+                  engine.unlockFromUserGesture?.();
+                  setVoiceBlockedPrompt(null);
+                  void player.playTrack(track);
+                },
+              });
+              showNotice('Browser paused autoplay — tap the button in the voice bar to start audio.', 'warning');
+            }
+          });
+      };
+
+      switch (action.type) {
+        case 'play_resume': {
+          if (st.currentTrack) {
+            if (st.effectivePlaying) {
+              showNotice(`Voice: Already playing "${st.currentTrack.title}"`, 'info');
+            } else {
+              const resumingTitle = st.currentTrack.title;
+              void player
+                .togglePlayPause()
+                .then(() => {
+                  setVoiceBlockedPrompt(null);
+                  showNotice(`Voice: Resumed "${resumingTitle}"`, 'info');
+                })
+                .catch((err) => {
+                  if (isAutoplayBlockedErr(err)) {
+                    setVoiceBlockedPrompt({
+                      label: `Tap to resume "${resumingTitle}"`,
+                      onRetry: () => {
+                        engine.unlockFromUserGesture?.();
+                        setVoiceBlockedPrompt(null);
+                        void player.togglePlayPause();
+                      },
+                    });
+                    showNotice('Browser blocked hands-free resume — tap the voice bar button to allow audio.', 'warning');
+                  } else {
+                    showNotice(`Voice: Could not resume "${resumingTitle}".`, 'warning');
+                  }
+                });
+            }
+            break;
+          }
+
+          // Pick the best playable (non-image) track from current view -> queue -> full catalog -> playlists
+          const fallbackTrack =
+            st.displayedTracks.find((t) => t.mediaKind !== 'image') ??
+            st.queueUpNext.find((t) => t.mediaKind !== 'image') ??
+            st.catalog.find((t) => t.mediaKind !== 'image') ??
+            st.savedPlaylists.flatMap((p) => p.tracks).find((t) => t.mediaKind !== 'image') ??
+            null;
+
+          if (fallbackTrack) {
+            triggerPlayTrack(fallbackTrack);
+          } else {
+            showNotice('Voice: No playable tracks loaded yet — import files or connect a source.', 'warning');
+          }
+          break;
+        }
+        case 'play_query': {
+          const q = action.query.trim();
+          if (!q) break;
+          const allQueries =
+            action.alternatives && action.alternatives.length > 0 ? action.alternatives : [q];
+
+          // Build combined playable pool (preferring active source filter first, then full catalog + playlists)
+          const filteredPool = st.sourceFilterId
+            ? st.catalog.filter((t) => t.sourceId === st.sourceFilterId && t.mediaKind !== 'image')
+            : st.catalog.filter((t) => t.mediaKind !== 'image');
+
+          const playlistTracksPool = st.savedPlaylists
+            .flatMap((p) => p.tracks)
+            .filter((t) => t.mediaKind !== 'image');
+
+          const fullPoolMap = new Map<string, Track>();
+          for (const t of st.catalog) {
+            if (t.mediaKind !== 'image' && !fullPoolMap.has(t.id)) fullPoolMap.set(t.id, t);
+          }
+          for (const t of playlistTracksPool) {
+            if (!fullPoolMap.has(t.id)) fullPoolMap.set(t.id, t);
+          }
+          const fullPool = Array.from(fullPoolMap.values());
+
+          // Check playlist name match too (e.g. "play Favorites", "play chill playlist")
+          const explicitPlaylistAsk = /\bplaylist\b/i.test(q);
+          const playlistMatch = findBestVoicePlaylistMatch(st.savedPlaylists, allQueries);
+
+          // Fuzzy + phonetic + multi-alternative track search (filtered source first, then full library)
+          let voiceMatches = findBestVoiceTrackMatches(filteredPool, allQueries, 25);
+          if (
+            (voiceMatches.length === 0 || voiceMatches[0].score < 60) &&
+            fullPool.length > filteredPool.length
+          ) {
+            const globalMatches = findBestVoiceTrackMatches(fullPool, allQueries, 25);
+            if (
+              globalMatches.length > 0 &&
+              (voiceMatches.length === 0 || globalMatches[0].score > voiceMatches[0].score + 10)
+            ) {
+              voiceMatches = globalMatches;
+            }
+          }
+
+          // If a playlist matches cleanly and either was explicitly requested or outscores track hits, play it
+          if (
+            playlistMatch &&
+            (explicitPlaylistAsk ||
+              voiceMatches.length === 0 ||
+              playlistMatch.score >= Math.max(165, (voiceMatches[0]?.score ?? 0) + 15))
+          ) {
+            const plTracks = playlistMatch.playlist.tracks.filter((t) => t.mediaKind !== 'image');
+            if (plTracks.length > 0) {
+              showNotice(
+                `Voice: Playing playlist "${playlistMatch.playlist.name}" (${plTracks.length} tracks)`,
+                'info'
+              );
+              void player.playTrackList(plTracks, 0, { rethrowAutoplayError: true }).catch((err) => {
+                if (isAutoplayBlockedErr(err)) {
+                  setVoiceBlockedPrompt({
+                    label: `Tap to play "${playlistMatch.playlist.name}"`,
+                    onRetry: () => {
+                      engine.unlockFromUserGesture?.();
+                      setVoiceBlockedPrompt(null);
+                      void player.playTrackList(plTracks, 0);
+                    },
+                  });
+                }
+              });
+              break;
+            }
+          }
+
+          if (voiceMatches.length > 0) {
+            const top = voiceMatches[0].track;
+            triggerPlayTrack(top);
+          } else {
+            // Fall back to live remote discovery sources (trying primary then best alternative)
+            showNotice(`Voice: Searching connected sources for "${q}"…`, 'info');
+            void (async () => {
+              let remote: Track[] = [];
+              for (const candidateQ of allQueries.slice(0, 2)) {
+                const res = await player.searchRemoteSources(candidateQ, st.sourceFilterId);
+                if (res.length > 0) {
+                  remote = res;
+                  break;
+                }
+              }
+              if (remote.length === 0 && st.sourceFilterId) {
+                remote = await player.searchRemoteSources(q, null);
+              }
+              const playable = remote.filter((t) => t.mediaKind !== 'image');
+              if (playable.length > 0) {
+                const ranked = findBestVoiceTrackMatches(playable, allQueries, 5);
+                const pick = ranked[0]?.track ?? playable[0];
+                triggerPlayTrack(pick);
+              } else {
+                setActiveTab('library');
+                setSearchQuery(q);
+                showNotice(`Voice: No playable tracks found for "${q}".`, 'warning');
+              }
+            })();
+          }
+          break;
+        }
+        case 'search': {
+          const allQueries =
+            action.alternatives && action.alternatives.length > 0
+              ? action.alternatives
+              : [action.query];
+          // Pick whichever speech alternative best matches tracks in the user's library
+          const matched = findBestVoiceTrackMatches(st.catalog, allQueries, 1);
+          const bestSearchText =
+            matched.length > 0 && matched[0].score >= 85
+              ? matched[0].matchedQuery
+              : action.query;
+          setActiveTab('library');
+          setSearchQuery(bestSearchText);
+          showNotice(`Voice: Searching for "${bestSearchText}"`, 'info');
+          break;
+        }
+        case 'clear_search': {
+          setSearchQuery('');
+          showNotice('Voice: Cleared search', 'info');
+          break;
+        }
+        case 'stop': {
+          player.stopPlayback();
+          showNotice('Voice: Stopped playback', 'info');
+          break;
+        }
+        case 'pause': {
+          if (st.effectivePlaying) {
+            void player.togglePlayPause();
+            showNotice('Voice: Paused', 'info');
+          } else {
+            showNotice('Voice: Already paused', 'info');
+          }
+          break;
+        }
+        case 'fade_out': {
+          const dur = player.fadeOutCurrent(action.seconds);
+          showNotice(`Voice: Fading out current track (${dur.toFixed(1)}s)`, 'info');
+          break;
+        }
+        case 'fade_in_next': {
+          void player.fadeInNext(action.seconds).then((nextTrack) => {
+            if (nextTrack) {
+              showNotice(`Voice: Fading in "${nextTrack.title}"`, 'info');
+            } else {
+              showNotice('Voice: No upcoming track in queue to fade in.', 'warning');
+            }
+          });
+          break;
+        }
+        case 'next': {
+          void player.next();
+          showNotice('Voice: Next track', 'info');
+          break;
+        }
+        case 'skip': {
+          void player.next(false);
+          showNotice('Voice: Skipped track', 'info');
+          break;
+        }
+        case 'previous': {
+          void player.prev();
+          showNotice('Voice: Previous track', 'info');
+          break;
+        }
+        case 'back': {
+          if (st.timePos.currentTime <= 2) {
+            void player.prev();
+            showNotice('Voice: Previous track', 'info');
+          } else {
+            const target = Math.max(0, st.timePos.currentTime - action.seconds);
+            player.seek(target);
+            showNotice(`Voice: Back ${action.seconds}s`, 'info');
+          }
+          break;
+        }
+        case 'forward': {
+          if (st.timePos.duration > 0) {
+            const target = Math.min(
+              Math.max(0, st.timePos.duration - 0.5),
+              st.timePos.currentTime + action.seconds
+            );
+            player.seek(target);
+            showNotice(`Voice: Forward ${action.seconds}s`, 'info');
+          }
+          break;
+        }
+        case 'mute': {
+          player.setMuted(true);
+          showNotice('Voice: Muted', 'info');
+          break;
+        }
+        case 'unmute': {
+          player.setMuted(false);
+          showNotice('Voice: Unmuted', 'info');
+          break;
+        }
+        case 'volume_up': {
+          const nextVol = Math.min(1, Math.round((st.audioSnap.volume + 0.15) * 100) / 100);
+          player.setMuted(false);
+          player.setVolume(nextVol);
+          saveSettings({ volume: nextVol });
+          showNotice(`Voice: Volume ${Math.round(nextVol * 100)}%`, 'info');
+          break;
+        }
+        case 'volume_down': {
+          const nextVol = Math.max(0.05, Math.round((st.audioSnap.volume - 0.15) * 100) / 100);
+          player.setVolume(nextVol);
+          saveSettings({ volume: nextVol });
+          showNotice(`Voice: Volume ${Math.round(nextVol * 100)}%`, 'info');
+          break;
+        }
+      }
+    },
+    [engine, player, showNotice]
+  );
+
+  const voiceCommands = useVoiceCommandListener({
+    language: socialSettings.uiLanguage ?? 'en',
+    onCommand: handleVoiceCommand,
+    onBeforeStart: () => engine.unlockFromUserGesture?.(),
+    onStatusNotice: (msg, tone) => showNotice(msg, tone),
+  });
+
+  useEffect(() => {
+    if (!voiceCommands.listening || !voiceCommands.duckAudioWhileListening) return;
+    engine.setMusicDucked(true);
+    const ytActive = player.youtube.getSnapshot().active;
+    const baseVol = voiceStateRef.current.audioSnap.volume;
+    if (ytActive) {
+      player.youtube.setVolume(Math.min(0.2, baseVol * 0.25));
+    }
+    return () => {
+      engine.setMusicDucked(false);
+      if (player.youtube.getSnapshot().active) {
+        player.youtube.setVolume(voiceStateRef.current.audioSnap.volume);
+      }
+    };
+  }, [engine, player, voiceCommands.listening, voiceCommands.duckAudioWhileListening]);
+
   // Push live Play/Pause/Mute icons + taskbar progress + track metadata to Windows Taskbar & OS Media Session
   const taskbarSecondBucket = Math.floor(timePos.currentTime);
   useEffect(() => {
@@ -4871,10 +5424,15 @@ export default function App() {
   const handlePullGlassFullscreen = useCallback(
     (layerOverride?: ChameleonLayer, clickThroughOverride?: boolean) => {
       const targetLayer = layerOverride ?? socialSettings.chameleonLayer;
-      const targetClickThrough = clickThroughOverride ?? socialSettings.chameleonClickThrough;
+      const targetClickThrough =
+        clickThroughOverride ??
+        (socialSettings.chameleonEnabled ? socialSettings.chameleonClickThrough : true);
       requestGlassBrowserFullscreen();
       if (!socialSettings.chameleonEnabled) {
-        handleUpdateSocialSettings({ chameleonEnabled: true });
+        handleUpdateSocialSettings({
+          chameleonEnabled: true,
+          chameleonClickThrough: targetClickThrough,
+        });
         return;
       }
       void applyNativeChameleonWindow({
@@ -4906,7 +5464,11 @@ export default function App() {
       handleUpdateSocialSettings({ chameleonCompact: true });
       handlePullGlassFullscreen();
     } else {
-      handleUpdateSocialSettings({ chameleonEnabled: true, chameleonCompact: true });
+      handleUpdateSocialSettings({
+        chameleonEnabled: true,
+        chameleonCompact: true,
+        chameleonClickThrough: true,
+      });
     }
   };
 
@@ -5587,6 +6149,10 @@ export default function App() {
             onUpdateMuse={handleUpdateSingleMuse}
             museModelUrl={museModelUrl}
             onImportMuseModel={handleImportMuseModel}
+            guestModelUrl={guestModelUrl}
+            guestModelName={guestModelMeta.name}
+            guestModelId={guestModelMeta.id}
+            onImportGuestModel={handleImportGuestModel}
             uploadedModels={uploadedAvatarModels}
             onSelectUploadedModel={handleSelectUploadedAvatarModel}
             onDeleteUploadedModel={handleDeleteUploadedAvatarModel}
@@ -5631,9 +6197,13 @@ export default function App() {
               <>
                 <LogIn className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden 2xl:inline max-w-[130px] truncate">
-                  {activeAccount ? `Sign In · @${activeAccount.fazeHandle}` : 'Sign In'}
+                  {activeAccount
+                    ? `${translateUi(socialSettings.uiLanguage ?? 'en', 'header.signIn')} · @${activeAccount.fazeHandle}`
+                    : translateUi(socialSettings.uiLanguage ?? 'en', 'header.signIn')}
                 </span>
-                <span className="hidden sm:inline 2xl:hidden">Sign In</span>
+                <span className="hidden sm:inline 2xl:hidden">
+                  {translateUi(socialSettings.uiLanguage ?? 'en', 'header.signIn')}
+                </span>
               </>
             )}
           </button>
@@ -5643,12 +6213,12 @@ export default function App() {
         <nav className="hidden lg:flex items-center justify-center gap-3 xl:gap-5 min-w-0 flex-1 text-[13px] xl:text-sm font-medium overflow-x-auto no-scrollbar">
           {(
             [
-              ['library', 'Library'],
-              ['visualizer', 'Visualizer & EQ'],
-              ['sources', 'Sources'],
-              ['jams', 'Jams'],
-              ['images', 'Images'],
-              ['dossier', 'Dossier'],
+              ['library', translateUi(socialSettings.uiLanguage ?? 'en', 'nav.library')],
+              ['visualizer', translateUi(socialSettings.uiLanguage ?? 'en', 'nav.visualizer')],
+              ['sources', translateUi(socialSettings.uiLanguage ?? 'en', 'nav.sources')],
+              ['jams', translateUi(socialSettings.uiLanguage ?? 'en', 'nav.jams')],
+              ['images', translateUi(socialSettings.uiLanguage ?? 'en', 'nav.images')],
+              ['dossier', translateUi(socialSettings.uiLanguage ?? 'en', 'nav.dossier')],
             ] as Array<[AppTab, string]>
           ).map(([id, label]) => {
             const active = activeTab === id;
@@ -5696,9 +6266,16 @@ export default function App() {
               aria-expanded={viewportMenuOpen}
             >
               <Monitor className="w-3.5 h-3.5" />
-              <span className="hidden 2xl:inline">Views</span>
+              <span className="hidden 2xl:inline">
+                {translateUi(socialSettings.uiLanguage ?? 'en', 'header.views')}
+              </span>
             </button>
           )}
+
+          <VoiceCommandButton
+            voice={voiceCommands}
+            onOpenGuide={() => setVoiceGuideOpen(true)}
+          />
 
           {(() => {
             const unreadInboxCount = fazeInbox.filter((i) => !i.acknowledged).length;
@@ -5782,7 +6359,9 @@ export default function App() {
           >
             <LayoutPanelLeft className="w-3.5 h-3.5" />
             <span className="hidden 2xl:inline">
-              {libraryViewLayout === 'classic' ? 'Classic' : 'Split'}
+              {libraryViewLayout === 'classic'
+                ? translateUi(socialSettings.uiLanguage ?? 'en', 'header.classic')
+                : translateUi(socialSettings.uiLanguage ?? 'en', 'header.split')}
             </span>
           </button>
 
@@ -5796,6 +6375,7 @@ export default function App() {
               handleUpdateSocialSettings({
                 chameleonEnabled: nextChameleon,
                 chameleonCompact: false,
+                ...(nextChameleon ? { chameleonClickThrough: true } : {}),
               });
             }}
             className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
@@ -5803,10 +6383,12 @@ export default function App() {
                 ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                 : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
             }`}
-            title="Toggle Chameleon translucent desktop mode (keeps Pass-Through setting saved)"
+            title="Toggle Chameleon translucent desktop mode (Click-Through turns on by default)"
           >
             <Eye className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">Chameleon</span>
+            <span className="hidden 2xl:inline">
+              {translateUi(socialSettings.uiLanguage ?? 'en', 'header.chameleon')}
+            </span>
           </button>
 
           <button
@@ -5841,7 +6423,9 @@ export default function App() {
           >
             <MousePointerClick className="w-3.5 h-3.5" />
             <span className="hidden 2xl:inline">
-              {socialSettings.chameleonClickThrough ? 'Pass-Thru On' : 'Pass-Thru'}
+              {socialSettings.chameleonClickThrough
+                ? translateUi(socialSettings.uiLanguage ?? 'en', 'header.passThruOn')
+                : translateUi(socialSettings.uiLanguage ?? 'en', 'header.passThru')}
             </span>
           </button>
 
@@ -5856,15 +6440,17 @@ export default function App() {
             title="Reduced Chameleon Mode: two movable opposite-side panels (Queue/Jam + Users/Ad) or single movable Visualizer/Images/Video stage. Double-click to return to Full UI."
           >
             <Columns2 className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">Dual HUD</span>
+            <span className="hidden 2xl:inline">
+              {translateUi(socialSettings.uiLanguage ?? 'en', 'header.dualHud')}
+            </span>
           </button>
 
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
-            title="Studio, Social & Safety Settings"
-            aria-label="Settings"
+            title={translateUi(socialSettings.uiLanguage ?? 'en', 'header.settings')}
+            aria-label={translateUi(socialSettings.uiLanguage ?? 'en', 'header.settings')}
           >
             <Settings className="w-3.5 h-3.5" />
           </button>
@@ -5874,20 +6460,24 @@ export default function App() {
               type="button"
               onClick={() => void downloadCloudPlayRepoZip()}
               className="hidden md:inline-flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 xl:py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
-              title="Download Repo"
+              title={translateUi(socialSettings.uiLanguage ?? 'en', 'header.downloadRepo')}
             >
               <Download className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Download Repo</span>
+              <span className="hidden xl:inline">
+                {translateUi(socialSettings.uiLanguage ?? 'en', 'header.downloadRepo')}
+              </span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => void handlePickFiles()}
               className="hidden md:inline-flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1.5 xl:py-2 rounded-lg text-xs font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap shrink-0"
-              title="Import Media"
+              title={translateUi(socialSettings.uiLanguage ?? 'en', 'header.importMedia')}
             >
               <FilePlus className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Import Media</span>
+              <span className="hidden xl:inline">
+                {translateUi(socialSettings.uiLanguage ?? 'en', 'header.importMedia')}
+              </span>
             </button>
           )}
         </div>
@@ -5941,10 +6531,18 @@ export default function App() {
               </div>
 
               {/* Connected Sources (Shown on Mobile/Tablet Drawer & Laptop < xl — xl+ Desktop hosts Connected Sources at top of Right Studio Rail) */}
+              {(() => {
+                const connectedSources = player
+                  .getProviders()
+                  .filter((p) => p.authState() === 'connected');
+                return (
               <section className="space-y-2.5 shrink-0 xl:hidden">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-xs font-display font-semibold text-[#9CA3AF]">
-                    Connected Sources
+                  <h2 className="text-xs font-display font-semibold text-[#9CA3AF] flex items-center gap-1.5">
+                    <span>Connected Sources</span>
+                    <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+                      ({connectedSources.length})
+                    </span>
                   </h2>
               <button
                 type="button"
@@ -5955,11 +6553,8 @@ export default function App() {
               </button>
             </div>
 
-            <ul className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
-              {player
-                .getProviders()
-                .filter((p) => p.authState() === 'connected')
-                .map((p) => {
+            <ul className="space-y-1 max-h-52 overflow-y-auto pr-0.5">
+              {connectedSources.map((p) => {
                   const id = p.descriptor.id;
                   const count = player.getTracksForSource(id).length;
                   const enabled = player.isSourceEnabled(id);
@@ -5968,13 +6563,21 @@ export default function App() {
                     activeTab === 'library' &&
                     !activePlaylistId &&
                     !viewingHistory;
+                  const visual = getSourceVisualMeta(id, p.descriptor.name, p.descriptor.category);
+                  const accountLabel = p.getConnectionLabel?.();
+                  const originSubtitle = accountLabel
+                    ? `${visual.originTag} · ${accountLabel}`
+                    : visual.originTag;
 
                   return (
                     <li
                       key={id}
                       className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-xs transition-colors ${
-                        isFiltered ? 'bg-[#1C2029] text-[#F3F4F6]' : 'text-[#D1D5DB] hover:bg-white/[0.03]'
+                        isFiltered
+                          ? 'bg-[#1C2029] text-[#F3F4F6] ring-1 ring-[#E08E45]/35'
+                          : 'text-[#D1D5DB] hover:bg-white/[0.03]'
                       }`}
+                      title={`${p.descriptor.name} — ${originSubtitle} (${count} tracks)`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <input
@@ -5983,6 +6586,11 @@ export default function App() {
                           onChange={() => player.toggleSourceEnabled(id)}
                           aria-label={`Include ${p.descriptor.name} in Checked Only shuffle`}
                           className="accent-[#E08E45] rounded cursor-pointer shrink-0"
+                        />
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: visual.dotColor }}
+                          aria-hidden="true"
                         />
                         <button
                           type="button"
@@ -5994,9 +6602,12 @@ export default function App() {
                             setSourceFilterId(isFiltered ? null : id);
                             setActiveTab('library');
                           }}
-                          className="truncate text-left hover:text-white"
+                          className="min-w-0 text-left hover:text-white flex flex-col"
                         >
-                          {p.descriptor.name}
+                          <span className="truncate leading-tight">{p.descriptor.name}</span>
+                          <span className="text-[10px] text-[#6B7280] truncate leading-tight">
+                            {originSubtitle}
+                          </span>
                         </button>
                       </div>
                       <span className="font-mono text-[11px] tabular-nums text-[#6B7280] shrink-0">
@@ -6118,6 +6729,8 @@ export default function App() {
               </div>
             )}
           </section>
+                );
+              })()}
 
           {/* Expanded Queue — Full Remaining Height & Width */}
           <section
@@ -6432,7 +7045,24 @@ export default function App() {
                         <Play className="w-2.5 h-2.5 fill-current ml-0.5" />
                       </button>
                       <div className="flex-1 min-w-0 text-left">
-                        <div className="text-[10px] font-mono uppercase text-[#6B7280]">Past</div>
+                        <div className="text-[10px] font-mono uppercase text-[#6B7280] flex items-center gap-1.5">
+                          <span>Past</span>
+                          {(() => {
+                            const badge = getTrackSourceBadge(t);
+                            return (
+                              <span
+                                title={badge.tooltip}
+                                className={`inline-flex items-center gap-1 px-1 py-0 rounded border normal-case font-sans text-[9px] leading-tight ${badge.badgeClass}`}
+                              >
+                                <span
+                                  className="w-1 h-1 rounded-full shrink-0"
+                                  style={{ backgroundColor: badge.dotColor }}
+                                />
+                                <span>{badge.label}</span>
+                              </span>
+                            );
+                          })()}
+                        </div>
                         <div className="text-xs text-[#D1D5DB] group-hover:text-white truncate">
                           {t.title}
                         </div>
@@ -6562,6 +7192,21 @@ export default function App() {
                             <Play className="w-2.5 h-2.5 opacity-75" />
                           )}
                           <span>{effectivePlaying ? 'Now Playing' : 'Loaded'}</span>
+                          {(() => {
+                            const badge = getTrackSourceBadge(cur);
+                            return (
+                              <span
+                                title={badge.tooltip}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0 rounded border normal-case font-sans font-medium text-[9px] leading-tight ${badge.badgeClass}`}
+                              >
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: badge.dotColor }}
+                                />
+                                <span>{badge.label}</span>
+                              </span>
+                            );
+                          })()}
                         </div>
                         <div className="text-xs font-bold text-white truncate mt-0.5">
                           {cur.title}
@@ -6702,8 +7347,25 @@ export default function App() {
                         <div className="text-xs text-[#E5E7EB] group-hover:text-white font-medium truncate">
                           {t.title}
                         </div>
-                        <div className="text-[11px] text-[#6B7280] group-hover:text-[#9CA3AF] truncate">
-                          {t.artist} · {origin.primary}
+                        <div className="text-[11px] text-[#6B7280] group-hover:text-[#9CA3AF] flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">
+                            {t.artist} · {origin.primary}
+                          </span>
+                          {(() => {
+                            const badge = getTrackSourceBadge(t);
+                            return (
+                              <span
+                                title={badge.tooltip}
+                                className={`inline-flex items-center gap-1 px-1 py-0 rounded border text-[9px] font-medium leading-tight shrink-0 ${badge.badgeClass}`}
+                              >
+                                <span
+                                  className="w-1 h-1 rounded-full shrink-0"
+                                  style={{ backgroundColor: badge.dotColor }}
+                                />
+                                <span>{badge.label}</span>
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">
@@ -6969,6 +7631,7 @@ export default function App() {
               }}
               onVisitArtist={handleVisitArtist}
               onLocateTrackOnDrive={(t) => void handleLocateTrackOnDrive(t)}
+              uiLanguage={socialSettings.uiLanguage ?? 'en'}
               onClearArtistSelection={() => {
                 setSelectedArtist(null);
                 setSelectedAlbum(null);
@@ -7098,6 +7761,9 @@ export default function App() {
                 onUpdateAvatar={handleUpdateAvatar}
                 onExitPeek={() => setPeekingProfile(null)}
                 onPlayVisitorSong={handlePlayVisitorSong}
+                uiLanguage={socialSettings.uiLanguage ?? 'en'}
+                translateMessagesEnabled={Boolean(socialSettings.translateMessagesEnabled)}
+                myUid={user?.uid ?? null}
               />
             </ErrorBoundary>
           )}
@@ -7192,7 +7858,17 @@ export default function App() {
               onDisconnectProvider={handleDisconnectProvider}
               onAddFiles={(files) => void handleAddFiles(files)}
               onAddYouTubeLinks={(raw, mode) => handleAddYouTubeLinks(mode, raw)}
+              onSetSourceConnected={handleSetExternalSourceConnected}
+              onSyncSourceTracks={handleSyncExternalSourceTracks}
               onSaveImportedPlaylist={(name, tracks) => {
+                const scTracks = tracks.filter((t) => t.sourceId === 'soundcloud');
+                if (scTracks.length > 0) {
+                  handleSyncExternalSourceTracks('soundcloud', scTracks);
+                }
+                const bcTracks = tracks.filter((t) => t.sourceId === 'bandcamp-local');
+                if (bcTracks.length > 0) {
+                  handleSyncExternalSourceTracks('bandcamp-local', bcTracks);
+                }
                 const created = playlists.create(name, tracks);
                 setSavedPlaylists(playlists.list());
                 setViewingHistory(false);
@@ -7761,6 +8437,12 @@ export default function App() {
         isUserOnline={Boolean(user)}
         onSignInRequest={() => setAuthModalOpen(true)}
         onOpenProxyRoom={handleOpenProxyRoom}
+        uiLanguage={socialSettings.uiLanguage ?? 'en'}
+        translateMessagesEnabled={Boolean(socialSettings.translateMessagesEnabled)}
+        onLanguageChange={(uiLanguage) => handleUpdateSocialSettings({ uiLanguage })}
+        onTranslateMessagesChange={(translateMessagesEnabled) =>
+          handleUpdateSocialSettings({ translateMessagesEnabled })
+        }
       />
       </div>
       )}
@@ -8280,6 +8962,9 @@ export default function App() {
           player.setCrossfadeSeconds(sec);
           saveSettings({ crossfadeSeconds: sec, queueFadeVersion: 2 });
         }}
+        onCrawlLocalArtwork={() => localProvider.crawlLocalArtworkNow()}
+        onClearLocalArtworkCache={() => localProvider.clearCachedArtworkUrls()}
+        onNotify={(msg) => showNotice(msg)}
         onClose={() => setSettingsOpen(false)}
       />
 
@@ -9098,6 +9783,11 @@ export default function App() {
               </button>
 
               <div className="flex items-center gap-0.5 shrink-0">
+                <VoiceCommandButton
+                  voice={voiceCommands}
+                  compact
+                  onOpenGuide={() => setVoiceGuideOpen(true)}
+                />
                 <button
                   type="button"
                   onClick={() => void player.prev()}
@@ -9772,6 +10462,8 @@ export default function App() {
         onUpdateMuse={handleUpdateSingleMuse}
         museModelUrl={museModelUrl}
         onImportMuseModel={handleImportMuseModel}
+        guestModelId={guestModelMeta.id}
+        onImportGuestModel={handleImportGuestModel}
         uploadedModels={uploadedAvatarModels}
         onSelectUploadedModel={handleSelectUploadedAvatarModel}
         onDeleteUploadedModel={handleDeleteUploadedAvatarModel}
@@ -9780,6 +10472,15 @@ export default function App() {
         mookSnapshot={mookSnapshot}
         onMookSnapshotChange={setMookSnapshot}
         onNotify={(msg, tone) => showNotice(msg, tone === 'warn' ? 'warning' : 'info')}
+      />
+
+      {/* Floating Live Voice Command HUD & Command Cheat-Sheet (Mobile & Home hands-free) */}
+      <VoiceCommandHud
+        voice={voiceCommands}
+        guideOpen={voiceGuideOpen}
+        onToggleGuide={setVoiceGuideOpen}
+        onExecuteAction={handleVoiceCommand}
+        blockedPrompt={voiceBlockedPrompt}
       />
 
       {/* Window Edge-Snapping Zones (stays active in Parti mode; disabled only during native fullscreen or Chameleon glass) */}

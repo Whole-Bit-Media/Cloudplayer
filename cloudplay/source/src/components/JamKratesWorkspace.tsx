@@ -33,6 +33,8 @@ import {
   X,
 } from 'lucide-react';
 import { moderateWithSafetyEngine } from '../social/safety';
+import { useTranslatedOtherMessages } from '../i18n/messageTranslator';
+import { translateUi } from '../i18n/translations';
 import {
   addTrackToJamQueue,
   createJamRoom,
@@ -841,6 +843,7 @@ export function JamKratesWorkspace({
     const pendingTrackMessages: Array<{
       id: string;
       kind: 'pending' | 'active' | 'chat';
+      authorUid?: string;
       authorName: string;
       text: string;
       trackTitle?: string;
@@ -861,6 +864,7 @@ export function JamKratesWorkspace({
       pendingTrackMessages.push({
         id: `qmsg-${item.id}`,
         kind: isNowPlaying && !item.greyedOut ? 'active' : 'pending',
+        authorUid: item.requesterUid,
         authorName: item.requesterName,
         text: item.attachedMessage.trim(),
         trackTitle: item.title,
@@ -873,6 +877,7 @@ export function JamKratesWorkspace({
       ? jamMessages.map((m) => ({
           id: m.id,
           kind: 'chat' as const,
+          authorUid: m.authorUid,
           authorName: m.authorName,
           text: m.text,
           trackTitle:
@@ -885,6 +890,7 @@ export function JamKratesWorkspace({
       : localSessionMessages.map((m) => ({
           id: m.id,
           kind: 'chat' as const,
+          authorUid: user?.uid,
           authorName: m.authorName,
           text: m.text,
           trackTitle: m.trackTitle,
@@ -893,7 +899,16 @@ export function JamKratesWorkspace({
         }));
 
     return [...pendingTrackMessages, ...chatEntries.slice(-24).reverse()];
-  }, [orderedQueue, currentTrack, activeJam, jamMessages, jamQueue, localSessionMessages]);
+  }, [orderedQueue, currentTrack, activeJam, jamMessages, jamQueue, localSessionMessages, user?.uid]);
+
+  const uiLang = settings.uiLanguage ?? 'en';
+  const translateOn = Boolean(settings.translateMessagesEnabled);
+  const { translatedById: translatedMessages, translating: translatingMessages } =
+    useTranslatedOtherMessages(sessionMessageFeed, {
+      enabled: translateOn,
+      targetLang: uiLang,
+      myUid: user?.uid ?? null,
+    });
 
   return (
     <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
@@ -1905,15 +1920,54 @@ export function JamKratesWorkspace({
 
         {/* BOTTOM HALF: SESSION MESSAGES (Pending Song Messages + Live Session Chat, AI Checked) */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-white/[0.06] bg-[#10131A] flex items-center justify-between gap-2 shrink-0">
-            <span className="inline-flex items-center gap-1.5 text-xs font-display font-semibold text-[#F3F4F6]">
-              <MessageSquare className="w-3.5 h-3.5 text-[#E08E45]" />
-              <span>Session Messages</span>
-            </span>
-            <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400">
-              <Sparkles className="w-2.5 h-2.5" />
-              <span>AI Checked</span>
-            </span>
+          <div className="px-4 py-2 border-b border-white/[0.06] bg-[#10131A] space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-display font-semibold text-[#F3F4F6]">
+                <MessageSquare className="w-3.5 h-3.5 text-[#E08E45]" />
+                <span>{translateUi(uiLang, 'jams.sessionMessages')}</span>
+              </span>
+              <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400">
+                <Sparkles className="w-2.5 h-2.5" />
+                <span>
+                  {translatingMessages
+                    ? translateUi(uiLang, 'lang.translating')
+                    : translateUi(uiLang, 'jams.aiChecked')}
+                </span>
+              </span>
+            </div>
+
+            <fieldset className="flex items-center justify-between gap-2 text-[10px] text-[#9CA3AF]">
+              <span className="inline-flex items-center gap-1 truncate">
+                <Globe className="w-3 h-3 text-cyan-400 shrink-0" />
+                <span className="truncate">{translateUi(uiLang, 'lang.translateMessages')}</span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                  <input
+                    type="radio"
+                    name="jam-session-translate-msgs"
+                    checked={translateOn}
+                    onChange={() => onUpdateSocialSettings({ translateMessagesEnabled: true })}
+                    className="accent-cyan-400 w-3 h-3 cursor-pointer"
+                  />
+                  <span className={translateOn ? 'text-cyan-300 font-semibold' : 'text-[#9CA3AF]'}>
+                    {translateUi(uiLang, 'lang.translateOn')}
+                  </span>
+                </label>
+                <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                  <input
+                    type="radio"
+                    name="jam-session-translate-msgs"
+                    checked={!translateOn}
+                    onChange={() => onUpdateSocialSettings({ translateMessagesEnabled: false })}
+                    className="accent-[#E08E45] w-3 h-3 cursor-pointer"
+                  />
+                  <span className={!translateOn ? 'text-[#F3F4F6] font-semibold' : 'text-[#9CA3AF]'}>
+                    {translateUi(uiLang, 'lang.translateOff')}
+                  </span>
+                </label>
+              </div>
+            </fieldset>
           </div>
 
           <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
@@ -1922,51 +1976,68 @@ export function JamKratesWorkspace({
                 Pending song messages from Krates and live session notes appear here — checked by AI before delivery.
               </div>
             ) : (
-              sessionMessageFeed.map((m) => (
-                <div
-                  key={m.id}
-                  className={`rounded-lg border p-2.5 space-y-1 text-xs ${
-                    m.greyedOut
-                      ? 'opacity-45 bg-[#0A0C10] border-white/[0.04]'
-                      : m.kind === 'active'
-                        ? 'bg-[#E08E45]/12 border-[#E08E45]/50'
-                        : m.kind === 'pending'
-                          ? 'bg-[#121621] border-amber-400/25'
-                          : 'bg-[#111318] border-white/[0.06]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1.5 text-[10px]">
-                    <span className="font-semibold text-[#F3F4F6] truncate">
-                      {m.authorName}
-                    </span>
-                    <span
-                      className={`font-mono px-1.5 py-0.5 rounded shrink-0 ${
-                        m.kind === 'active'
-                          ? 'bg-[#E08E45] text-[#0B0C0E] font-bold'
+              sessionMessageFeed.map((m) => {
+                const tr = translateOn ? translatedMessages[m.id] : undefined;
+                const displayText = tr?.translatedText || m.text;
+                const wasTranslated = Boolean(tr?.changed);
+                return (
+                  <div
+                    key={m.id}
+                    className={`rounded-lg border p-2.5 space-y-1 text-xs ${
+                      m.greyedOut
+                        ? 'opacity-45 bg-[#0A0C10] border-white/[0.04]'
+                        : m.kind === 'active'
+                          ? 'bg-[#E08E45]/12 border-[#E08E45]/50'
                           : m.kind === 'pending'
-                            ? 'bg-amber-500/15 text-amber-300'
-                            : 'bg-emerald-500/12 text-emerald-300'
-                      }`}
-                    >
-                      {m.kind === 'active'
-                        ? 'BLINKING'
-                        : m.kind === 'pending'
-                          ? 'PENDING'
-                          : m.safetyVerified
-                            ? 'AI OK'
-                            : 'CHECK'}
-                    </span>
-                  </div>
-                  {m.trackTitle && (
-                    <div className="text-[10px] text-[#9CA3AF] truncate">
-                      On track: <span className="text-[#D1D5DB]">{m.trackTitle}</span>
+                            ? 'bg-[#121621] border-amber-400/25'
+                            : 'bg-[#111318] border-white/[0.06]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                      <span className="font-semibold text-[#F3F4F6] truncate">
+                        {m.authorName}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {wasTranslated && (
+                          <span className="font-mono px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300">
+                            {translateUi(uiLang, 'lang.translatedTag')}
+                          </span>
+                        )}
+                        <span
+                          className={`font-mono px-1.5 py-0.5 rounded shrink-0 ${
+                            m.kind === 'active'
+                              ? 'bg-[#E08E45] text-[#0B0C0E] font-bold'
+                              : m.kind === 'pending'
+                                ? 'bg-amber-500/15 text-amber-300'
+                                : 'bg-emerald-500/12 text-emerald-300'
+                          }`}
+                        >
+                          {m.kind === 'active'
+                            ? 'BLINKING'
+                            : m.kind === 'pending'
+                              ? 'PENDING'
+                              : m.safetyVerified
+                                ? 'AI OK'
+                                : 'CHECK'}
+                        </span>
+                      </div>
                     </div>
-                  )}
-                  <p className="text-[11px] text-[#E5E7EB] leading-snug break-words">
-                    {m.text}
-                  </p>
-                </div>
-              ))
+                    {m.trackTitle && (
+                      <div className="text-[10px] text-[#9CA3AF] truncate">
+                        On track: <span className="text-[#D1D5DB]">{m.trackTitle}</span>
+                      </div>
+                    )}
+                    <p className="text-[11px] text-[#E5E7EB] leading-snug break-words">
+                      {displayText}
+                    </p>
+                    {wasTranslated && (
+                      <p className="text-[10px] text-[#6B7280] leading-snug break-words">
+                        {translateUi(uiLang, 'lang.showOriginal')}: {m.text}
+                      </p>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
 
@@ -1983,7 +2054,7 @@ export function JamKratesWorkspace({
               maxLength={activeJam?.maxMessageLength ?? 240}
               value={sessionMsgDraft}
               onChange={(e) => setSessionMsgDraft(e.target.value)}
-              placeholder="Session note (AI checked)…"
+              placeholder={translateUi(uiLang, 'jams.notePlaceholder')}
               className="flex-1 min-w-0 rounded-md bg-[#0B0C0E] border border-white/10 px-2.5 py-1.5 text-xs text-[#F3F4F6] placeholder-[#4B5563] focus:outline-none focus:border-[#E08E45]"
             />
             <button

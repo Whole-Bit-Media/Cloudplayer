@@ -16,6 +16,7 @@ import type { IAudioEngine } from '../audio/types';
 import type { Track } from '../sources/types';
 import {
   MBTI_PROFILES,
+  PARTI_MAX_AVATARS,
   checkSafewordTrigger,
   getBiasObjects,
   requestMuseReaction,
@@ -43,6 +44,8 @@ interface PartiCurtainProps {
   muse: SingleMuseConfig;
   onUpdateMuse: (next: SingleMuseConfig) => void;
   museModelUrl: string | null;
+  guestModelUrl?: string | null;
+  guestModelName?: string | null;
   lastReaction: MuseReactionResult | null;
   onReactionResult: (res: MuseReactionResult) => void;
   mookSnapshot?: MookSyncSnapshot | null;
@@ -64,6 +67,8 @@ export const PartiCurtain: React.FC<PartiCurtainProps> = ({
   muse,
   onUpdateMuse,
   museModelUrl,
+  guestModelUrl = null,
+  guestModelName = null,
   lastReaction,
   onReactionResult,
   mookSnapshot = null,
@@ -293,6 +298,22 @@ export const PartiCurtain: React.FC<PartiCurtainProps> = ({
                   }
                 : null
             }
+            guestActor={
+              guestModelUrl
+                ? {
+                    id: 'guest-stage',
+                    label: guestModelName || 'Guest Avatar',
+                    appearance: {
+                      ...userAvatar.appearance,
+                      accentColor: '#A78BFA',
+                      customModelName: guestModelName,
+                    },
+                    rig: userAvatar.rig,
+                    customModelUrl: guestModelUrl,
+                    mood: 'absorbed',
+                  }
+                : null
+            }
             onEnergyFrame={setLiveEnergy}
           />
         </div>
@@ -302,8 +323,10 @@ export const PartiCurtain: React.FC<PartiCurtainProps> = ({
           {/* Attendees Roster */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#9CA3AF]">
-              <span>In The Room (2)</span>
-              <span className="text-[#6B7280]">1 Muse · Multi-Agent Next</span>
+              <span>
+                In The Room ({1 + (muse.enabled ? 1 : 0) + (guestModelUrl ? 1 : 0)} / {PARTI_MAX_AVATARS})
+              </span>
+              <span className="text-[#6B7280]">{PARTI_MAX_AVATARS} Avatar Parti Limit</span>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-lg bg-[#141926] border border-white/[0.07] px-2.5 py-2 flex items-center gap-2 min-w-0">
@@ -330,6 +353,19 @@ export const PartiCurtain: React.FC<PartiCurtainProps> = ({
                   </div>
                 </div>
               </div>
+              {guestModelUrl && (
+                <div className="col-span-2 rounded-lg bg-[#141926] border border-[#A78BFA]/35 px-2.5 py-2 flex items-center gap-2 min-w-0">
+                  <User className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#F3F4F6] truncate">
+                      3rd Parti Guest
+                    </div>
+                    <div className="text-[10px] text-[#A78BFA] font-mono truncate">
+                      {guestModelName || 'Custom 3D'}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

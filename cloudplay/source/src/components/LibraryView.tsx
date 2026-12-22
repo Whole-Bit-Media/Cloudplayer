@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { translateUi, type UiLanguageCode } from '../i18n/translations';
 import {
   AlertCircle,
   ArrowDownAZ,
@@ -8,6 +9,7 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Disc3,
   ExternalLink,
@@ -87,6 +89,7 @@ import {
 } from '../sources/genres';
 import { deduplicateTracks } from '../sources/match';
 import { normalizeSearchText, searchTracksSmart } from '../sources/search';
+import { getTrackSourceBadge } from '../sources/sourceBadges';
 import { Track } from '../sources/types';
 import {
   ArtistPhotoMap,
@@ -248,6 +251,7 @@ interface LibraryViewProps {
   onOpenTrackRecovery?: () => void;
   recentlyUpdatedPlaylistId?: string | null;
   onLocateTrackOnDrive?: (track: Track) => void;
+  uiLanguage?: UiLanguageCode;
 }
 
 function formatDuration(sec?: number, isLive?: boolean): string {
@@ -428,6 +432,7 @@ export function LibraryView({
   onOpenTrackRecovery,
   recentlyUpdatedPlaylistId = null,
   onLocateTrackOnDrive,
+  uiLanguage = 'en',
 }: LibraryViewProps) {
   const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
@@ -472,6 +477,32 @@ export function LibraryView({
   const [dragOverNewPlaylist, setDragOverNewPlaylist] = useState(false);
   const [scrolledPastPlaylistTop, setScrolledPastPlaylistTop] = useState(false);
   const [isAnyTrackDragging, setIsAnyTrackDragging] = useState(false);
+  const [playlistsFolded, setPlaylistsFolded] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('cloudplay_playlists_folded_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const setPlaylistsFoldedPersisted = (next: boolean) => {
+    setPlaylistsFolded(next);
+    try {
+      window.localStorage.setItem('cloudplay_playlists_folded_v1', String(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+  const togglePlaylistsFolded = () => {
+    setPlaylistsFolded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('cloudplay_playlists_folded_v1', String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
   const [selectedGenre, setSelectedGenre] = useState<string | null>(null);
   const [noteFilter, setNoteFilter] = useState<'all' | 'track' | 'album' | 'artist'>('all');
   const [columnSortKey, setColumnSortKey] = useState<ColumnSortKey | null>(null);
@@ -1123,8 +1154,14 @@ export function LibraryView({
     const mult = dir === 'desc' ? -1 : 1;
     return [...sourceList].sort((a, b) => {
       if (key === 'date') {
-        const aTs = a.fileModifiedAt ?? a.addedAt ?? 0;
-        const bTs = b.fileModifiedAt ?? b.addedAt ?? 0;
+        const aTs =
+          subtab === 'recent'
+            ? (a.addedAt ?? a.fileModifiedAt ?? 0)
+            : (a.fileModifiedAt ?? a.addedAt ?? 0);
+        const bTs =
+          subtab === 'recent'
+            ? (b.addedAt ?? b.fileModifiedAt ?? 0)
+            : (b.fileModifiedAt ?? b.addedAt ?? 0);
         if (aTs !== bTs) return (aTs - bTs) * mult;
         return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base', numeric: true });
       }
@@ -1223,6 +1260,20 @@ export function LibraryView({
     }
 
     if (subtab === 'notes') return list;
+
+    if (subtab === 'recent') {
+      return list.filter((t) => {
+        if (Boolean(t.youtubeVideoId || t.youtubePlaylistId)) {
+          return true;
+        }
+        if (isImageTrack(t) || isVideoTrack(t)) {
+          return allowedTypes.length === 0;
+        }
+        return trackMatchesAllowedType(t, allowedTypes, useSonicTrueType, {
+          allowSpokenInAll: true,
+        });
+      });
+    }
 
     return list.filter((t) => {
       if (isImageTrack(t) || isVideoTrack(t)) {
@@ -1427,7 +1478,11 @@ export function LibraryView({
     }
     if (targetSubtab === 'recent') {
       const sorted = [...uniqueTracks]
-        .filter((t) => !isImageTrack(t) && !isVideoTrack(t))
+        .filter(
+          (t) =>
+            !isImageTrack(t) &&
+            (!isVideoTrack(t) || Boolean(t.youtubeVideoId || t.youtubePlaylistId))
+        )
         .sort((a, b) => (b.addedAt ?? b.fileModifiedAt ?? 0) - (a.addedAt ?? a.fileModifiedAt ?? 0));
       return { tracks: sorted, viewKind: 'audio', label: 'Recently Added' };
     }
@@ -1803,18 +1858,18 @@ export function LibraryView({
   };
 
   const subtabs: Array<{ id: LibrarySubtab; label: string; count?: number }> = [
-    { id: 'playlists', label: 'Playlists', count: allPlaylists.length },
-    { id: 'recent', label: 'Recently Added', count: uniqueTracks.length },
-    { id: 'podcasts', label: 'Podcasts', count: podcastCount },
-    { id: 'songs', label: 'Songs', count: deduplicatedSongs.length },
-    { id: 'artists', label: 'Artists', count: artistEntries.length },
-    { id: 'albums', label: 'Albums', count: allAlbums.length },
-    { id: 'video', label: 'Video', count: videoCount },
-    { id: 'images', label: 'Images', count: imageCount },
-    { id: 'genre', label: 'Genre', count: genreEntries.length },
-    { id: 'untitled', label: 'Untitled / Various', count: untitledVariousCount },
-    { id: 'all', label: 'All', count: uniqueTracks.length },
-    { id: 'notes', label: 'Notes', count: totalNotesCount },
+    { id: 'playlists', label: translateUi(uiLanguage, 'library.playlists'), count: allPlaylists.length },
+    { id: 'recent', label: translateUi(uiLanguage, 'library.recentlyAdded'), count: uniqueTracks.length },
+    { id: 'podcasts', label: translateUi(uiLanguage, 'library.podcasts'), count: podcastCount },
+    { id: 'songs', label: translateUi(uiLanguage, 'library.songs'), count: deduplicatedSongs.length },
+    { id: 'artists', label: translateUi(uiLanguage, 'library.artists'), count: artistEntries.length },
+    { id: 'albums', label: translateUi(uiLanguage, 'library.albums'), count: allAlbums.length },
+    { id: 'video', label: translateUi(uiLanguage, 'library.videos'), count: videoCount },
+    { id: 'images', label: translateUi(uiLanguage, 'nav.images'), count: imageCount },
+    { id: 'genre', label: translateUi(uiLanguage, 'library.genres'), count: genreEntries.length },
+    { id: 'untitled', label: translateUi(uiLanguage, 'library.untitledVarious'), count: untitledVariousCount },
+    { id: 'all', label: translateUi(uiLanguage, 'library.all'), count: uniqueTracks.length },
+    { id: 'notes', label: translateUi(uiLanguage, 'library.notes'), count: totalNotesCount },
   ];
 
   const activeTabPlaylist =
@@ -1967,15 +2022,16 @@ export function LibraryView({
     const startContentX = startX - initialRect.left + container.scrollLeft;
     const startContentY = startY - initialRect.top + container.scrollTop;
 
-    // Identify the active ordered track list (including greyed-out library tracks in the Playlists tab!)
+    // Identify the active ordered track list (including library tracks in the Playlists tab!)
     const startedInGreyCatalog = Boolean(targetEl.closest('[data-playlist-catalog-list="true"]'));
+    const playlistCatalogLimit = playlistsFolded ? Math.max(120, visibleCount) : 120;
     const activeOrderedIds =
       subtab === 'playlists' && !activePlaylist && !selectedArtist
-        ? startedInGreyCatalog
-          ? playableCatalogTracks.slice(0, 120).map((t) => t.id)
+        ? startedInGreyCatalog || playlistsFolded
+          ? playableCatalogTracks.slice(0, playlistCatalogLimit).map((t) => t.id)
           : [
               ...activeTabPlaylistTracks.map((t) => t.id),
-              ...playableCatalogTracks.slice(0, 120).map((t) => t.id),
+              ...playableCatalogTracks.slice(0, playlistCatalogLimit).map((t) => t.id),
             ]
         : filteredTracks.map((t) => t.id);
     const idToOrderIdx = new Map<string, number>();
@@ -2503,74 +2559,95 @@ export function LibraryView({
           </div>
 
           {/* Quick Playlists Jump & Drop Area inside Smaller Area List */}
-          <div className="flex-1 min-h-0 flex flex-col border-t border-white/[0.07]">
-            <div className="px-3 py-2 flex items-center justify-between shrink-0">
-              <span className="text-[11px] font-display font-semibold text-[#9CA3AF]">
-                Playlists
-              </span>
+          <div
+            className={`${
+              playlistsFolded && !isAnyTrackDragging ? 'shrink-0' : 'flex-1 min-h-0'
+            } flex flex-col border-t border-white/[0.07]`}
+          >
+            <div className="px-3 py-2 flex items-center justify-between shrink-0 gap-1">
+              <button
+                type="button"
+                onClick={togglePlaylistsFolded}
+                aria-expanded={!playlistsFolded || isAnyTrackDragging}
+                className="inline-flex items-center gap-1 text-[11px] font-display font-semibold text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors min-w-0"
+                title={playlistsFolded ? 'Show playlists' : 'Hide playlists'}
+              >
+                {playlistsFolded && !isAnyTrackDragging ? (
+                  <ChevronRight className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#9CA3AF] shrink-0" />
+                )}
+                <span className="truncate">Playlists</span>
+                <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+                  {allPlaylists.length}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
+                  setPlaylistsFoldedPersisted(false);
                   if (activePlaylist) onBackToLibrary();
                   setSubtab('playlists');
                   onClearArtistSelection();
                   setCreatingTab(true);
                 }}
-                className="inline-flex items-center gap-0.5 text-[11px] text-[#E08E45] hover:text-[#EB9F59]"
+                className="inline-flex items-center gap-0.5 text-[11px] text-[#E08E45] hover:text-[#EB9F59] shrink-0"
                 title="Create new playlist"
               >
                 <Plus className="w-3 h-3" />
                 <span>New</span>
               </button>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 space-y-0.5">
-              {allPlaylists.map((pl) => {
-                const isSelected =
-                  activePlaylist?.id === pl.id ||
-                  (!activePlaylist && subtab === 'playlists' && activeTabPlaylist?.id === pl.id);
-                const isDragTarget = dragOverPlaylistId === pl.id;
-                const isJustUpdated = recentlyUpdatedPlaylistId === pl.id;
-                return (
-                  <button
-                    key={pl.id}
-                    type="button"
-                    onDragOver={(e) => {
-                      if (!isTrackDragEvent(e.dataTransfer)) return;
-                      e.preventDefault();
-                      if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
-                    }}
-                    onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
-                    onClick={() => {
-                      onClearArtistSelection();
-                      setSelectedPlaylistTabId(pl.id);
-                      if (activePlaylist) {
-                        onSelectPlaylist(pl.id);
-                      } else {
-                        setSubtab('playlists');
-                      }
-                    }}
-                    className={`w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-all text-left ${
-                      isDragTarget
-                        ? 'bg-[#E08E45]/20 text-[#F3F4F6] ring-1 ring-[#E08E45]'
-                        : isJustUpdated
-                          ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/70'
-                          : isSelected
-                            ? 'bg-[#171B24] text-[#F3F4F6] font-medium'
-                            : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.03]'
-                    }`}
-                    title={`${pl.name} (${pl.tracks.length}) — drop tracks to add`}
-                  >
-                    <span className="truncate">{pl.name}</span>
-                    <span className={`font-mono text-[10px] tabular-nums shrink-0 ${isJustUpdated ? 'text-emerald-300 font-bold' : 'text-[#6B7280]'}`}>
-                      {pl.tracks.length}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            {(!playlistsFolded || isAnyTrackDragging) && (
+              <div className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 space-y-0.5">
+                {allPlaylists.map((pl) => {
+                  const isSelected =
+                    activePlaylist?.id === pl.id ||
+                    (!activePlaylist && subtab === 'playlists' && activeTabPlaylist?.id === pl.id);
+                  const isDragTarget = dragOverPlaylistId === pl.id;
+                  const isJustUpdated = recentlyUpdatedPlaylistId === pl.id;
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onDragOver={(e) => {
+                        if (!isTrackDragEvent(e.dataTransfer)) return;
+                        e.preventDefault();
+                        if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
+                      }}
+                      onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
+                      onClick={() => {
+                        onClearArtistSelection();
+                        setSelectedPlaylistTabId(pl.id);
+                        if (activePlaylist) {
+                          onSelectPlaylist(pl.id);
+                        } else {
+                          setSubtab('playlists');
+                        }
+                      }}
+                      className={`w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-all text-left ${
+                        isDragTarget
+                          ? 'bg-[#E08E45]/20 text-[#F3F4F6] ring-1 ring-[#E08E45]'
+                          : isJustUpdated
+                            ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/70'
+                            : isSelected
+                              ? 'bg-[#171B24] text-[#F3F4F6] font-medium'
+                              : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.03]'
+                      }`}
+                      title={`${pl.name} (${pl.tracks.length}) — drop tracks to add`}
+                    >
+                      <span className="truncate">{pl.name}</span>
+                      <span className={`font-mono text-[10px] tabular-nums shrink-0 ${isJustUpdated ? 'text-emerald-300 font-bold' : 'text-[#6B7280]'}`}>
+                        {pl.tracks.length}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </nav>
       )}
@@ -2799,13 +2876,15 @@ export function LibraryView({
                 }
               }}
               placeholder={
-                forcedSubtab === 'images' || subtab === 'images'
-                  ? 'Search images…'
-                  : activeSearchCategory === 'artists'
-                    ? 'Search artists, albums, or songs…'
-                    : activeSearchCategory === 'albums'
-                      ? 'Search albums, artists, or songs…'
-                      : 'Search songs, albums, or artists…'
+                uiLanguage !== 'en'
+                  ? translateUi(uiLanguage, 'library.searchPlaceholder')
+                  : forcedSubtab === 'images' || subtab === 'images'
+                    ? 'Search images…'
+                    : activeSearchCategory === 'artists'
+                      ? 'Search artists, albums, or songs…'
+                      : activeSearchCategory === 'albums'
+                        ? 'Search albums, artists, or songs…'
+                        : 'Search songs, albums, or artists…'
               }
               aria-expanded={searchDropdownOpen && hasSearchQuery}
               aria-haspopup="listbox"
@@ -3846,7 +3925,7 @@ export function LibraryView({
         </div>
       )}
 
-      {/* Always-On-Screen Playlist Strip (occupies at least one space on screen; reveals/elevates when scrolling away or dragging a song) */}
+      {/* Always-On-Screen Playlist Strip (collapsible via foldout; auto-reveals when dragging a song) */}
       {!forcedSubtab && (!showPlaylistGrid || scrolledPastPlaylistTop || isAnyTrackDragging) && (
         <div
           aria-label="Quick playlist dock"
@@ -3858,87 +3937,113 @@ export function LibraryView({
                 : 'bg-[#0C0E13] border-white/[0.06]'
           }`}
         >
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-display font-semibold text-[#9CA3AF] whitespace-nowrap shrink-0 pr-1 border-r border-white/10">
+          <button
+            type="button"
+            onClick={togglePlaylistsFolded}
+            aria-expanded={!playlistsFolded || isAnyTrackDragging}
+            className={`inline-flex items-center gap-1.5 text-[11px] font-display font-semibold whitespace-nowrap shrink-0 transition-colors ${
+              playlistsFolded && !isAnyTrackDragging
+                ? 'text-[#E5E7EB] hover:text-[#E08E45]'
+                : 'text-[#9CA3AF] hover:text-[#F3F4F6] pr-2 border-r border-white/10'
+            }`}
+            title={playlistsFolded ? 'Expand playlists foldout' : 'Hide playlists with foldout'}
+          >
+            {playlistsFolded && !isAnyTrackDragging ? (
+              <ChevronRight className="w-3.5 h-3.5 text-[#E08E45]" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-[#9CA3AF]" />
+            )}
             <ListMusic className={`w-3.5 h-3.5 ${isAnyTrackDragging || scrolledPastPlaylistTop ? 'text-[#E08E45]' : 'text-[#6B7280]'}`} />
             <span>{isAnyTrackDragging ? 'Drop on Playlist' : 'Playlists'}</span>
-          </span>
+            <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+              ({allPlaylists.length})
+            </span>
+            {playlistsFolded && !isAnyTrackDragging && (
+              <span className="text-[10px] font-normal text-[#6B7280] ml-0.5">
+                · Show
+              </span>
+            )}
+          </button>
 
-          <div className="flex items-center gap-1.5 min-w-0">
-            {allPlaylists.map((pl) => {
-              const isSelected =
-                activePlaylist?.id === pl.id ||
-                (!activePlaylist && subtab === 'playlists' && activeTabPlaylist?.id === pl.id);
-              const isDragTarget = dragOverPlaylistId === pl.id;
-              const isJustUpdated = recentlyUpdatedPlaylistId === pl.id;
-              return (
-                <button
-                  key={`strip-${pl.id}`}
-                  type="button"
-                  onDragOver={(e) => {
-                    if (!isTrackDragEvent(e.dataTransfer)) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
-                  }}
-                  onDragLeave={() => {
-                    if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
-                  }}
-                  onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
-                  onClick={() => {
-                    onClearArtistSelection();
-                    setSelectedPlaylistTabId(pl.id);
-                    onSelectPlaylist(pl.id);
-                  }}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] transition-all whitespace-nowrap shrink-0 border ${
-                    isDragTarget
-                      ? 'bg-[#E08E45]/25 border-[#E08E45] text-white font-semibold scale-[1.03]'
-                      : isJustUpdated
-                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-semibold shadow-[0_0_14px_rgba(52,211,153,0.3)]'
-                        : isSelected
-                          ? 'bg-[#1D212B] border-[#E08E45]/45 text-[#F3F4F6] font-medium'
-                          : 'bg-[#13161E] border-white/[0.07] text-[#9CA3AF] hover:text-[#F3F4F6] hover:border-white/20'
-                  }`}
-                  title={`Open "${pl.name}" or drop songs here to add`}
-                >
-                  <span className="max-w-[140px] truncate">{pl.name}</span>
-                  <span className={`font-mono text-[10px] tabular-nums ${isJustUpdated ? 'text-emerald-300 font-bold' : 'text-[#6B7280]'}`}>
-                    {pl.tracks.length}
-                  </span>
-                </button>
-              );
-            })}
+          {(!playlistsFolded || isAnyTrackDragging) && (
+            <div className="flex items-center gap-1.5 min-w-0">
+              {allPlaylists.map((pl) => {
+                const isSelected =
+                  activePlaylist?.id === pl.id ||
+                  (!activePlaylist && subtab === 'playlists' && activeTabPlaylist?.id === pl.id);
+                const isDragTarget = dragOverPlaylistId === pl.id;
+                const isJustUpdated = recentlyUpdatedPlaylistId === pl.id;
+                return (
+                  <button
+                    key={`strip-${pl.id}`}
+                    type="button"
+                    onDragOver={(e) => {
+                      if (!isTrackDragEvent(e.dataTransfer)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (dragOverPlaylistId !== pl.id) setDragOverPlaylistId(pl.id);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverPlaylistId === pl.id) setDragOverPlaylistId(null);
+                    }}
+                    onDrop={(e) => handleDropOntoPlaylist(e, pl.id)}
+                    onClick={() => {
+                      onClearArtistSelection();
+                      setSelectedPlaylistTabId(pl.id);
+                      onSelectPlaylist(pl.id);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] transition-all whitespace-nowrap shrink-0 border ${
+                      isDragTarget
+                        ? 'bg-[#E08E45]/25 border-[#E08E45] text-white font-semibold scale-[1.03]'
+                        : isJustUpdated
+                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200 font-semibold shadow-[0_0_14px_rgba(52,211,153,0.3)]'
+                          : isSelected
+                            ? 'bg-[#1D212B] border-[#E08E45]/45 text-[#F3F4F6] font-medium'
+                            : 'bg-[#13161E] border-white/[0.07] text-[#9CA3AF] hover:text-[#F3F4F6] hover:border-white/20'
+                    }`}
+                    title={`Open "${pl.name}" or drop songs here to add`}
+                  >
+                    <span className="max-w-[140px] truncate">{pl.name}</span>
+                    <span className={`font-mono text-[10px] tabular-nums ${isJustUpdated ? 'text-emerald-300 font-bold' : 'text-[#6B7280]'}`}>
+                      {pl.tracks.length}
+                    </span>
+                  </button>
+                );
+              })}
 
-            <button
-              type="button"
-              onDragOver={(e) => {
-                if (!isTrackDragEvent(e.dataTransfer)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (!dragOverNewPlaylist) setDragOverNewPlaylist(true);
-              }}
-              onDragLeave={() => {
-                if (dragOverNewPlaylist) setDragOverNewPlaylist(false);
-              }}
-              onDrop={handleDropOntoNewPlaylist}
-              onClick={() => {
-                if (activePlaylist) onBackToLibrary();
-                setSubtab('playlists');
-                onClearArtistSelection();
-                setCreatingTab(true);
-              }}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 border border-dashed ${
-                dragOverNewPlaylist
-                  ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
-                  : isAnyTrackDragging
-                    ? 'bg-[#E08E45]/15 border-[#E08E45]/70 text-[#E08E45]'
-                    : 'bg-transparent border-white/15 text-[#E08E45] hover:border-[#E08E45]/60 hover:bg-[#E08E45]/10'
-              }`}
-              title="Click to create a new playlist, or drop a song here to create one immediately"
-            >
-              <Plus className="w-3 h-3" />
-              <span>{isAnyTrackDragging ? 'Drop → New Playlist' : 'New Playlist'}</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onDragOver={(e) => {
+                  if (!isTrackDragEvent(e.dataTransfer)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!dragOverNewPlaylist) setDragOverNewPlaylist(true);
+                }}
+                onDragLeave={() => {
+                  if (dragOverNewPlaylist) setDragOverNewPlaylist(false);
+                }}
+                onDrop={handleDropOntoNewPlaylist}
+                onClick={() => {
+                  setPlaylistsFoldedPersisted(false);
+                  if (activePlaylist) onBackToLibrary();
+                  setSubtab('playlists');
+                  onClearArtistSelection();
+                  setCreatingTab(true);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 border border-dashed ${
+                  dragOverNewPlaylist
+                    ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
+                    : isAnyTrackDragging
+                      ? 'bg-[#E08E45]/15 border-[#E08E45]/70 text-[#E08E45]'
+                      : 'bg-transparent border-white/15 text-[#E08E45] hover:border-[#E08E45]/60 hover:bg-[#E08E45]/10'
+                }`}
+                title="Click to create a new playlist, or drop a song here to create one immediately"
+              >
+                <Plus className="w-3 h-3" />
+                <span>{isAnyTrackDragging ? 'Drop → New Playlist' : 'New Playlist'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -4682,9 +4787,88 @@ export function LibraryView({
             )}
           </div>
         ) : showPlaylistGrid ? (
-          <div className="px-7 py-5 space-y-6">
-            {/* Multi-Tab Playlist Favorites Strip + Online User Roster Side-by-Side */}
+          <div className="px-7 py-5 space-y-5">
+            {/* Collapsible Playlists Foldout Bar + Multi-Tab Strip & Active Playlist Panel */}
             <div className="space-y-3">
+              <div
+                onDragOver={(e) => {
+                  if (!playlistsFolded || !activeTabPlaylist || !isTrackDragEvent(e.dataTransfer)) return;
+                  e.preventDefault();
+                  if (dragOverPlaylistId !== activeTabPlaylist.id) {
+                    setDragOverPlaylistId(activeTabPlaylist.id);
+                  }
+                }}
+                onDragLeave={() => {
+                  if (playlistsFolded && activeTabPlaylist && dragOverPlaylistId === activeTabPlaylist.id) {
+                    setDragOverPlaylistId(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!playlistsFolded || !activeTabPlaylist) return;
+                  handleDropOntoPlaylist(e, activeTabPlaylist.id);
+                }}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 transition-colors ${
+                  playlistsFolded && activeTabPlaylist && dragOverPlaylistId === activeTabPlaylist.id
+                    ? 'bg-[#E08E45]/15 border-[#E08E45]'
+                    : 'bg-[#111318] border-white/[0.08]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={togglePlaylistsFolded}
+                  aria-expanded={!playlistsFolded}
+                  className="inline-flex items-center gap-2 text-xs font-display font-semibold text-[#F3F4F6] hover:text-[#E08E45] transition-colors min-w-0"
+                  title={playlistsFolded ? 'Show playlists' : 'Hide playlists with foldout'}
+                >
+                  {playlistsFolded ? (
+                    <ChevronRight className="w-4 h-4 text-[#E08E45] shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-[#9CA3AF] shrink-0" />
+                  )}
+                  <ListMusic className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                  <span>Playlists</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#9CA3AF]">
+                    ({allPlaylists.length})
+                  </span>
+                  {playlistsFolded && activeTabPlaylist && (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-normal text-[#9CA3AF] pl-2 ml-1 border-l border-white/10 truncate">
+                      <span className="text-[#E5E7EB] font-medium truncate max-w-[180px]">
+                        {activeTabPlaylist.name}
+                      </span>
+                      <span className="font-mono text-[10px] tabular-nums text-[#6B7280]">
+                        {activeTabPlaylist.tracks.length}
+                      </span>
+                    </span>
+                  )}
+                </button>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {playlistsFolded && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlaylistsFoldedPersisted(false);
+                        setCreatingTab(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-white/15 text-[11px] text-[#E08E45] hover:border-[#E08E45]/60 hover:bg-[#E08E45]/10 transition-colors"
+                      title="Create a new playlist"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>New</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={togglePlaylistsFolded}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#181B22] border border-white/10 text-[11px] font-medium text-[#D1D5DB] hover:text-white hover:border-white/20 transition-colors"
+                  >
+                    <span>{playlistsFolded ? 'Show Playlists' : 'Hide Playlists'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {!playlistsFolded && (
+              <>
               <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-3 border-b border-white/[0.07] pb-3">
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
                 {allPlaylists.map((pl) => {
@@ -5191,17 +5375,32 @@ export function LibraryView({
                   )}
                 </div>
               )}
+              </>
+              )}
             </div>
 
-            {/* Greyed-Out Library Tracks Section (Drag into playlist tab to add + AI mix) */}
+            {/* Library Tracks Section (dimmed while playlists are expanded; full brightness when playlists are folded) */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <h3 className="text-xs font-display font-semibold text-[#6B7280] uppercase tracking-wider">
+                  <h3
+                    className={`text-xs font-display font-semibold uppercase tracking-wider transition-colors ${
+                      playlistsFolded ? 'text-[#E5E7EB]' : 'text-[#6B7280]'
+                    }`}
+                  >
                     Library Tracks
                   </h3>
-                  <span className="text-[11px] font-mono tabular-nums text-[#4B5563]">
-                    {playableCatalogTracks.length} available · drag to {activeTabPlaylist?.name ?? 'playlist'}
+                  <span
+                    className={`text-[11px] font-mono tabular-nums transition-colors ${
+                      playlistsFolded ? 'text-[#9CA3AF]' : 'text-[#4B5563]'
+                    }`}
+                  >
+                    {playableCatalogTracks.length} available
+                    {playlistsFolded
+                      ? activeTabPlaylist
+                        ? ` · drag or click Add for ${activeTabPlaylist.name}`
+                        : ' · full view'
+                      : ` · drag to ${activeTabPlaylist?.name ?? 'playlist'}`}
                   </span>
                 </div>
               </div>
@@ -5213,173 +5412,229 @@ export function LibraryView({
               ) : (
                 <div
                   data-playlist-catalog-list="true"
-                  className="rounded-xl border border-white/[0.06] bg-[#0D0F14] divide-y divide-white/[0.04] overflow-hidden"
+                  className={`rounded-xl border divide-y divide-white/[0.04] overflow-hidden transition-colors ${
+                    playlistsFolded
+                      ? 'border-white/[0.08] bg-[#111318]'
+                      : 'border-white/[0.06] bg-[#0D0F14]'
+                  }`}
                 >
-                  {playableCatalogTracks.slice(0, 120).map((track, idx) => {
-                    const inActiveTab = Boolean(
-                      activeTabPlaylist?.tracks.some((t) => t.id === track.id)
-                    );
-                    const isSelected = selectedTrackIdSet.has(track.id);
-                    const isInLoop = selectionLoopIdSet.has(track.id);
-                    const origin = getTrackOriginLabel(track);
-                    const playFromGrey = () => onPlayTrack(track, playableCatalogTracks);
-                    return (
-                      <div
-                        key={`grey-${track.id}-${idx}`}
-                        data-selectable-track-id={track.id}
-                        draggable={!shiftHeld}
-                        onDragStart={(e) => {
-                          if (e.shiftKey || shiftHeld) {
-                            e.preventDefault();
-                            return;
+                  {playableCatalogTracks
+                    .slice(0, playlistsFolded ? Math.max(120, visibleCount) : 120)
+                    .map((track, idx) => {
+                      const isCurrent = currentTrack?.id === track.id;
+                      const inActiveTab = Boolean(
+                        activeTabPlaylist?.tracks.some((t) => t.id === track.id)
+                      );
+                      const isSelected = selectedTrackIdSet.has(track.id);
+                      const isInLoop = selectionLoopIdSet.has(track.id);
+                      const origin = getTrackOriginLabel(track);
+                      const playFromCatalog = () => onPlayTrack(track, playableCatalogTracks);
+                      return (
+                        <div
+                          key={`grey-${track.id}-${idx}`}
+                          data-selectable-track-id={track.id}
+                          draggable={!shiftHeld}
+                          onDragStart={(e) => {
+                            if (e.shiftKey || shiftHeld) {
+                              e.preventDefault();
+                              return;
+                            }
+                            handleTrackDragStart(e, track, 'library');
+                          }}
+                          onDragEnd={handleTrackDragEnd}
+                          onClick={(e) =>
+                            handleTrackRowClick(e, track, playableCatalogTracks, playFromCatalog)
                           }
-                          handleTrackDragStart(e, track, 'library');
-                        }}
-                        onDragEnd={handleTrackDragEnd}
-                        onClick={(e) =>
-                          handleTrackRowClick(e, track, playableCatalogTracks, playFromGrey)
-                        }
-                        onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
-                        onDoubleClick={playFromGrey}
-                        className={`px-4 py-2 flex items-center justify-between gap-3 transition-all select-none ${
-                          shiftHeld ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
-                        } ${
-                          isSelected
-                            ? 'opacity-100 bg-[#E08E45]/[0.16]'
-                            : isInLoop
-                              ? 'opacity-100 bg-emerald-500/[0.1]'
-                              : inActiveTab
-                                ? 'opacity-35 hover:opacity-70'
-                                : 'opacity-50 hover:opacity-95'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span
-                            data-track-drag-handle="true"
-                            draggable={!shiftHeld}
-                            onDragStart={(e) => {
-                              if (e.shiftKey || shiftHeld) {
-                                e.preventDefault();
-                                return;
-                              }
-                              handleTrackDragStart(e, track, 'library');
-                            }}
-                            onDragEnd={handleTrackDragEnd}
-                            className="p-0.5 text-[#4B5563] hover:text-[#E08E45] cursor-grab active:cursor-grabbing shrink-0"
-                            title="Drag to playlist · Shift+Click/Drag to highlight multiple songs"
-                          >
-                            <GripVertical className="w-3.5 h-3.5" />
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (e.shiftKey || e.ctrlKey || e.metaKey) {
-                                handleTrackRowClick(e, track, playableCatalogTracks, playFromGrey);
-                              } else {
-                                playFromGrey();
-                              }
-                            }}
-                            className="w-6 h-6 rounded flex items-center justify-center text-[#6B7280] hover:text-[#F3F4F6] shrink-0"
-                            aria-label={`Play ${track.title}`}
-                          >
-                            <Play className="w-3 h-3 fill-current" />
-                          </button>
-                          <div className="min-w-0">
-                            <div className="text-xs font-medium text-[#9CA3AF] truncate">
-                              {track.title}
-                            </div>
-                            <div className="text-[11px] text-[#6B7280] truncate flex items-center gap-1 min-w-0">
-                              <button
-                                type="button"
-                                draggable={false}
-                                onMouseDown={(e) => {
-                                  if (!e.shiftKey) e.stopPropagation();
-                                }}
-                                onClick={(e) => {
-                                  if (e.shiftKey || e.ctrlKey || e.metaKey) {
-                                    e.stopPropagation();
-                                    handleTrackRowClick(e, track, playableCatalogTracks, playFromGrey);
-                                    return;
-                                  }
-                                  e.stopPropagation();
-                                  onVisitArtist(track.artist, null);
-                                }}
-                                className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                                title={`Go to artist: ${track.artist}`}
-                              >
-                                {track.artist}
-                              </button>
-                              <span className="shrink-0" aria-hidden="true">·</span>
-                              <button
-                                type="button"
-                                draggable={false}
-                                onMouseDown={(e) => {
-                                  if (!e.shiftKey) e.stopPropagation();
-                                }}
-                                onClick={(e) => {
-                                  if (e.shiftKey || e.ctrlKey || e.metaKey) {
-                                    e.stopPropagation();
-                                    handleTrackRowClick(e, track, playableCatalogTracks, playFromGrey);
-                                    return;
-                                  }
-                                  e.stopPropagation();
-                                  onVisitArtist(
-                                    track.artist,
-                                    (track.album || origin.primary || 'Singles & Loose Tracks').trim()
-                                  );
-                                }}
-                                className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                                title={`Open album: ${track.album || origin.primary}`}
-                              >
-                                {origin.primary}
-                              </button>
-                              <span className="shrink-0" aria-hidden="true">·</span>
-                              <span className="truncate">{track.sourceName}</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2.5 shrink-0">
-                          <span className="font-mono text-[11px] tabular-nums text-[#4B5563]">
-                            {formatDuration(track.durationSec, track.isLiveStream)}
-                          </span>
-                          {activeTabPlaylist && (
+                          onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
+                          onDoubleClick={playFromCatalog}
+                          className={`px-4 ${playlistsFolded ? rowPadClass : 'py-2'} flex items-center justify-between gap-3 transition-all select-none ${
+                            shiftHeld ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+                          } ${
+                            playlistsFolded
+                              ? isCurrent
+                                ? 'opacity-100 fazer-playing-row'
+                                : isSelected
+                                  ? 'opacity-100 bg-[#E08E45]/[0.18]'
+                                  : isInLoop
+                                    ? 'opacity-100 bg-emerald-500/[0.1]'
+                                    : 'opacity-100 hover:bg-white/[0.04]'
+                              : isSelected
+                                ? 'opacity-100 bg-[#E08E45]/[0.16]'
+                                : isInLoop
+                                  ? 'opacity-100 bg-emerald-500/[0.1]'
+                                  : inActiveTab
+                                    ? 'opacity-35 hover:opacity-70'
+                                    : 'opacity-50 hover:opacity-95'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              data-track-drag-handle="true"
+                              draggable={!shiftHeld}
+                              onDragStart={(e) => {
+                                if (e.shiftKey || shiftHeld) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                handleTrackDragStart(e, track, 'library');
+                              }}
+                              onDragEnd={handleTrackDragEnd}
+                              className="p-0.5 text-[#4B5563] hover:text-[#E08E45] cursor-grab active:cursor-grabbing shrink-0"
+                              title="Drag to playlist · Shift+Click/Drag to highlight multiple songs"
+                            >
+                              <GripVertical className="w-3.5 h-3.5" />
+                            </span>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onAddTrackToPlaylist(activeTabPlaylist.id, track, { triggerAi: false });
+                                if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                  handleTrackRowClick(e, track, playableCatalogTracks, playFromCatalog);
+                                } else {
+                                  playFromCatalog();
+                                }
                               }}
-                              disabled={inActiveTab}
-                              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors ${
-                                inActiveTab
-                                  ? 'text-[#6B7280] cursor-default'
-                                  : 'text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06]'
+                              className={`w-6 h-6 rounded flex items-center justify-center shrink-0 transition-colors ${
+                                playlistsFolded
+                                  ? 'text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/10'
+                                  : 'text-[#6B7280] hover:text-[#F3F4F6]'
                               }`}
-                              title={
-                                inActiveTab
-                                  ? `Already in ${activeTabPlaylist.name}`
-                                  : `Add to ${activeTabPlaylist.name}`
-                              }
+                              aria-label={`Play ${track.title}`}
                             >
-                              {inActiveTab ? (
-                                <>
-                                  <Check className="w-3 h-3" />
-                                  <span>In tab</span>
-                                </>
+                              {playlistsFolded && isCurrent && isPlaying ? (
+                                <span className="flex items-end gap-[2px] h-3.5" aria-hidden="true">
+                                  <span className="w-[2.5px] h-full bg-[#E08E45] rounded-full fazer-eq-bar" />
+                                  <span className="w-[2.5px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-1" />
+                                  <span className="w-[2.5px] h-full bg-[#E08E45] rounded-full fazer-eq-bar fazer-eq-bar-delay-2" />
+                                </span>
                               ) : (
-                                <>
-                                  <ListPlus className="w-3 h-3" />
-                                  <span>Add</span>
-                                </>
+                                <Play className="w-3 h-3 fill-current" />
                               )}
                             </button>
-                          )}
+                            <div className="min-w-0">
+                              <div
+                                className={`${
+                                  playlistsFolded ? titleSizeClass : 'text-xs'
+                                } truncate flex items-center gap-2 ${
+                                  playlistsFolded
+                                    ? isCurrent
+                                      ? 'text-[#E08E45] font-bold'
+                                      : 'text-[#F3F4F6] font-medium'
+                                    : 'text-[#9CA3AF] font-medium'
+                                }`}
+                              >
+                                <span className="truncate">{track.title}</span>
+                                {playlistsFolded && isCurrent && (
+                                  <span className="text-[9px] font-mono uppercase tracking-wider text-[#E08E45] shrink-0">
+                                    {isPlaying ? 'Now Playing' : 'Loaded'}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`text-[11px] truncate flex items-center gap-1 min-w-0 ${
+                                  playlistsFolded ? 'text-[#9CA3AF]' : 'text-[#6B7280]'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  draggable={false}
+                                  onMouseDown={(e) => {
+                                    if (!e.shiftKey) e.stopPropagation();
+                                  }}
+                                  onClick={(e) => {
+                                    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                      e.stopPropagation();
+                                      handleTrackRowClick(e, track, playableCatalogTracks, playFromCatalog);
+                                      return;
+                                    }
+                                    e.stopPropagation();
+                                    onVisitArtist(track.artist, null);
+                                  }}
+                                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                  title={`Go to artist: ${track.artist}`}
+                                >
+                                  {track.artist}
+                                </button>
+                                <span className="shrink-0" aria-hidden="true">·</span>
+                                <button
+                                  type="button"
+                                  draggable={false}
+                                  onMouseDown={(e) => {
+                                    if (!e.shiftKey) e.stopPropagation();
+                                  }}
+                                  onClick={(e) => {
+                                    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                      e.stopPropagation();
+                                      handleTrackRowClick(e, track, playableCatalogTracks, playFromCatalog);
+                                      return;
+                                    }
+                                    e.stopPropagation();
+                                    onVisitArtist(
+                                      track.artist,
+                                      (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                                    );
+                                  }}
+                                  className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                                  title={`Open album: ${track.album || origin.primary}`}
+                                >
+                                  {origin.primary}
+                                </button>
+                                <span className="shrink-0" aria-hidden="true">·</span>
+                                <span className={`truncate ${playlistsFolded ? 'text-[#6B7280]' : ''}`}>
+                                  {track.sourceName}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span
+                              className={`font-mono text-[11px] tabular-nums ${
+                                playlistsFolded ? 'text-[#9CA3AF]' : 'text-[#4B5563]'
+                              }`}
+                            >
+                              {formatDuration(track.durationSec, track.isLiveStream)}
+                            </span>
+                            {activeTabPlaylist && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onAddTrackToPlaylist(activeTabPlaylist.id, track, { triggerAi: false });
+                                }}
+                                disabled={inActiveTab}
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors ${
+                                  inActiveTab
+                                    ? playlistsFolded
+                                      ? 'text-emerald-400 cursor-default'
+                                      : 'text-[#6B7280] cursor-default'
+                                    : playlistsFolded
+                                      ? 'text-[#D1D5DB] hover:text-[#E08E45] hover:bg-white/[0.06]'
+                                      : 'text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06]'
+                                }`}
+                                title={
+                                  inActiveTab
+                                    ? `Already in ${activeTabPlaylist.name}`
+                                    : `Add to ${activeTabPlaylist.name}`
+                                }
+                              >
+                                {inActiveTab ? (
+                                  <>
+                                    <Check className="w-3 h-3" />
+                                    <span>In tab</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ListPlus className="w-3 h-3" />
+                                    <span>Add</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
                 </div>
               )}
             </div>
@@ -5992,6 +6247,22 @@ export function LibraryView({
                               : track.isUntitledOrNumbered
                                 ? ' · Numbered'
                                 : ''}
+                            {(() => {
+                              const badge = getTrackSourceBadge(track);
+                              return (
+                                <span
+                                  title={badge.tooltip}
+                                  className={`xl:hidden inline-flex items-center gap-1 px-1.5 py-[1px] rounded border text-[10px] font-sans font-medium leading-tight shrink-0 ${badge.badgeClass}`}
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: badge.dotColor }}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{badge.label}</span>
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
@@ -6063,31 +6334,50 @@ export function LibraryView({
                         className="font-mono tabular-nums text-[11px] text-[#9CA3AF] hover:text-[#E08E45] transition-colors"
                         title="Click to sort or randomize list by date"
                       >
-                        {formatDateShort(track.fileModifiedAt ?? track.addedAt)}
+                        {formatDateShort(
+                          subtab === 'recent'
+                            ? (track.addedAt ?? track.fileModifiedAt)
+                            : (track.fileModifiedAt ?? track.addedAt)
+                        )}
                       </button>
                     </td>
 
                     <td className="py-2.5 px-3 text-xs text-[#9CA3AF] whitespace-nowrap hidden xl:table-cell">
-                      <div className="flex items-center gap-1.5">
-                        <span>{track.sourceName}</span>
-                        {fav && syncRec?.status === 'synced' && (
-                          <span title={syncRec.message}>
-                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
-                          </span>
-                        )}
-                        {track.sourceUrl && (
-                          <a
-                            href={track.sourceUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="text-[#6B7280] hover:text-[#E08E45] transition-colors"
-                            title={`Open on ${track.sourceName}`}
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
-                      </div>
+                      {(() => {
+                        const badge = getTrackSourceBadge(track);
+                        return (
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              title={badge.tooltip}
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-medium leading-tight ${badge.badgeClass}`}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: badge.dotColor }}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate max-w-[130px]">{badge.label}</span>
+                            </span>
+                            {fav && syncRec?.status === 'synced' && (
+                              <span title={syncRec.message}>
+                                <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                              </span>
+                            )}
+                            {track.sourceUrl && (
+                              <a
+                                href={track.sourceUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="text-[#6B7280] hover:text-[#E08E45] transition-colors"
+                                title={`Open on ${track.sourceName}`}
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     <td className="py-2.5 px-3 text-right font-mono text-xs tabular-nums text-[#9CA3AF] hidden sm:table-cell">

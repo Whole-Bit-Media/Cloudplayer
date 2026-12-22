@@ -1,3 +1,5 @@
+import type { UiLanguageCode } from '../i18n/translations';
+
 export type PresenceStatus = 'here' | 'busy' | 'gone' | 'bot';
 export type AvatarStyle = 'silhouette' | 'monolith' | 'prisma' | 'classic';
 export type LooseBrandName =
@@ -181,6 +183,10 @@ export interface SocialUserSettings {
   fontScale: 'compact' | 'standard' | 'large';
   /** Interval in seconds to blink between playing song title and its attached Jam message (0 = Off). */
   titleMessageBlinkSeconds: number;
+  /** Selected front-page interface & translation language. */
+  uiLanguage: UiLanguageCode;
+  /** When ON, other users' messages are automatically translated into uiLanguage. */
+  translateMessagesEnabled: boolean;
 }
 
 export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
@@ -194,11 +200,13 @@ export const DEFAULT_SOCIAL_SETTINGS: SocialUserSettings = {
   chameleonOpacity: 0.72,
   chameleonEnabled: false,
   chameleonLayer: 'bottom',
-  chameleonClickThrough: false,
+  chameleonClickThrough: true,
   chameleonCompact: false,
   safetyStrictness: 'standard',
   fontScale: 'standard',
   titleMessageBlinkSeconds: 3,
+  uiLanguage: 'en',
+  translateMessagesEnabled: false,
 };
 
 export interface JamRoomDoc {
