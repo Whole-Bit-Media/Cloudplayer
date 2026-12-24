@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::RwLock;
+use reqwest::Client;
+use serde::Serialize;
 
 use auth::TokenVault;
 use history::{append_history_record, HistoryRecord};
