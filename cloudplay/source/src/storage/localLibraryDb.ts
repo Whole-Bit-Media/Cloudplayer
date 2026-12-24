@@ -12,6 +12,10 @@ export interface ReadOnlyDirectoryHandle {
   readonly kind: 'directory';
   readonly name: string;
   values(): AsyncIterable<ReadOnlyFileHandle | ReadOnlyDirectoryHandle>;
+  getDirectoryHandle?: (
+    name: string,
+    options?: { create?: boolean }
+  ) => Promise<ReadOnlyDirectoryHandle>;
   queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
   requestPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
 }

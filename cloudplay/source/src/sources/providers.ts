@@ -14,6 +14,7 @@ import {
   makeArtworkCacheKey,
   saveCloudPlayArtwork,
 } from '../storage/cloudplayArtworkCache';
+import { crawlNativeLocalFolderImage, isRunningInTauri } from '../utils/tauriWindow';
 import {
   extractLocalRelPathFromTrackId,
   inferGenreFromFolderPath,
@@ -68,13 +69,45 @@ const VARIOUS_FOLDER_RE =
 const UNTITLED_OR_NUMBERED_RE =
   /^(?:(?:track|audio\s*track|untitled|unknown(?:\s+track)?|no\s*title|song|recording|voice(?:\s*memo)?|memo|clip|video|audio|sample|sound|img|vid|mov|dsc|pxl|mvi|aud|ptt|rec|whatsapp\s+audio|cd\s*track|disc\s*\d+\s*track)[\s._#-]*\d*|\d{1,6}(?:[\s._-]+\d{1,5})*)$/i;
 
-function scoreFolderCoverFileName(fileName: string): number {
+const ARTWORK_SUBFOLDER_RE =
+  /^(artwork|album\s*artwork|covers?|scans?|images?|art|booklet|pics|photos)$/i;
+const MULTI_DISC_FOLDER_RE = /^(?:cd|disc|disk|side)[\s._-]*\d+[a-z]?$/i;
+
+function scoreFolderCoverFileName(fileName: string, hint?: string): number {
   const stem = fileName.replace(/\.[^.]+$/, '').trim().toLowerCase();
-  if (/^(cover|folder|front|albumart|album_art|album-art)$/.test(stem)) return 100;
-  if (/^(cover|folder|front|album|artwork)/.test(stem)) return 85;
-  if (/^(art|jacket|sleeve|booklet|cd|disc|thumb|thumbnail)/.test(stem)) return 65;
-  if (/(cover|front|folder|artwork|album)/.test(stem)) return 50;
-  return 20;
+  let score = 20;
+  if (/^(cover|folder|front|albumart|album_art|album-art)$/.test(stem)) score = 100;
+  else if (/^(cover|folder|front|album|artwork)/.test(stem)) score = 85;
+  else if (/^(art|jacket|sleeve|booklet|cd|disc|thumb|thumbnail)/.test(stem)) score = 65;
+  else if (/(cover|front|folder|artwork|album)/.test(stem)) score = 50;
+
+  const cleanHint = (hint || '').trim().toLowerCase();
+  if (cleanHint.length >= 2 && cleanHint !== 'local imports' && cleanHint !== 'singles & loose tracks') {
+    if (stem === cleanHint) {
+      score += 95;
+    } else if (stem.includes(cleanHint) || (stem.length >= 3 && cleanHint.includes(stem))) {
+      score += 55;
+    }
+  }
+  return score;
+}
+
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    const header = dataUrl.slice(0, commaIdx);
+    const mime = header.match(/data:([^;]+)/i)?.[1] || 'image/jpeg';
+    const b64 = dataUrl.slice(commaIdx + 1);
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
 }
 
 function getParentFolderPath(relPath?: string): string {
@@ -231,6 +264,8 @@ export class LocalFileProvider implements MusicSourceProvider {
   private hydrated = false;
   private onMetadataUpdatedCb: (() => void) | null = null;
   private enrichmentGen = 0;
+  private inFlightFolderCrawls = new Map<string, Promise<string | null>>();
+  private emptyFolderCrawls = new Set<string>();
 
   private cacheImageObjectUrl(id: string, url: string): string {
     const existing = this.imageObjectUrls.get(id);
@@ -283,40 +318,56 @@ export class LocalFileProvider implements MusicSourceProvider {
    * Silently resolves a folder cover image Blob for a given folder path without ever
    * triggering browser permission prompts.
    */
-  private async resolveFolderCoverBlob(folderPath: string): Promise<Blob | null> {
-    const normFolder = folderPath.trim().toLowerCase();
+  private async resolveFolderCoverBlob(folderPath: string, hint?: string): Promise<Blob | null> {
+    const normFolder = folderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim().toLowerCase();
     if (!normFolder) return null;
 
-    const directFile = this.folderCoverFiles.get(normFolder);
-    if (directFile?.file && directFile.file.size > 0) {
-      return directFile.file;
+    const candidateFolders = [normFolder];
+    const leafName = normFolder.split('/').pop() || '';
+    if (MULTI_DISC_FOLDER_RE.test(leafName)) {
+      const parentOfDisc = getParentFolderPath(normFolder).toLowerCase();
+      if (parentOfDisc) candidateFolders.push(parentOfDisc);
     }
 
-    const directHandle = this.folderCoverHandles.get(normFolder);
-    if (directHandle?.handle) {
-      try {
-        if (directHandle.handle.queryPermission) {
-          const perm = await directHandle.handle.queryPermission({ mode: 'read' });
-          if (perm !== 'granted') return null;
+    for (const folder of candidateFolders) {
+      const directFile = this.folderCoverFiles.get(folder);
+      if (directFile?.file && directFile.file.size > 0) {
+        return directFile.file;
+      }
+
+      const directHandle = this.folderCoverHandles.get(folder);
+      if (directHandle?.handle) {
+        try {
+          if (directHandle.handle.queryPermission) {
+            const perm = await directHandle.handle.queryPermission({ mode: 'read' });
+            if (perm !== 'granted') continue;
+          }
+          const f = await directHandle.handle.getFile();
+          if (f.size > 0) return f;
+        } catch {
+          // Ignore unreadable handle
         }
-        const f = await directHandle.handle.getFile();
-        if (f.size > 0) return f;
-      } catch {
-        // Ignore unreadable handle
       }
     }
 
-    // Fallback: inspect already-imported sibling image tracks in the exact same folder
+    // Fallback: inspect already-imported sibling image tracks in the exact same folder (or disc parent / artwork subfolder)
     let bestImg: { score: number; trackId: string } | null = null;
     for (const candidate of this.tracks) {
       if (candidate.mediaKind !== 'image') continue;
       const candFolder = (
         candidate.sourceOrigin || getParentFolderPath(candidate.localRelativePath)
       )
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
         .trim()
         .toLowerCase();
-      if (candFolder !== normFolder) continue;
-      const score = scoreFolderCoverFileName(candidate.localFileName || candidate.title);
+      if (!candFolder) continue;
+      const isDirectMatch = candidateFolders.includes(candFolder);
+      const isArtworkSubfolder =
+        candFolder.startsWith(`${normFolder}/`) &&
+        ARTWORK_SUBFOLDER_RE.test(candFolder.slice(normFolder.length + 1));
+      if (!isDirectMatch && !isArtworkSubfolder) continue;
+      const score = scoreFolderCoverFileName(candidate.localFileName || candidate.title, hint);
       if (!bestImg || score > bestImg.score) {
         bestImg = { score, trackId: candidate.id };
       }
@@ -340,6 +391,369 @@ export class LocalFileProvider implements MusicSourceProvider {
       }
     }
     return null;
+  }
+
+  /**
+   * Navigates a persisted ReadOnlyDirectoryHandle straight to a local track's folder
+   * (plus common artwork subfolders and disc parent folders) and extracts the best cover image.
+   * Strictly non-prompting: only reads handles whose read permission is already granted.
+   */
+  private async crawlLiveDirectoryHandleForTrack(
+    track: Track,
+    hint?: string
+  ): Promise<Blob | null> {
+    const rawRel =
+      track.localRelativePath ||
+      extractLocalRelPathFromTrackId(track.id) ||
+      (track.sourceOrigin ? `${track.sourceOrigin}/${track.localFileName || ''}` : '');
+    const normRel = rawRel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const segments = normRel.split('/').filter(Boolean);
+
+    const folderKey = this.trackFolderKeys.get(track.id);
+    let rootDir = folderKey ? this.folderHandles.get(folderKey) : undefined;
+    if (!rootDir && segments.length > 0) {
+      const firstLower = segments[0].toLowerCase();
+      for (const candidateRoot of this.folderHandles.values()) {
+        if (candidateRoot.name.toLowerCase() === firstLower) {
+          rootDir = candidateRoot;
+          break;
+        }
+      }
+    }
+    if (!rootDir && this.folderHandles.size === 1) {
+      rootDir = this.folderHandles.values().next().value;
+    }
+    if (!rootDir) return null;
+
+    try {
+      if (typeof rootDir.queryPermission === 'function') {
+        const perm = await rootDir.queryPermission({ mode: 'read' });
+        if (perm !== 'granted') return null;
+      }
+    } catch {
+      return null;
+    }
+
+    // Determine directory path segments below rootDir (exclude rootDir name and leaf filename)
+    const dirSegments = segments.length > 1 ? segments.slice(0, -1) : [];
+    const startIdx =
+      dirSegments.length > 0 && dirSegments[0].toLowerCase() === rootDir.name.toLowerCase() ? 1 : 0;
+    const subSegments = dirSegments.slice(startIdx);
+
+    const resolveChildDir = async (
+      parent: ReadOnlyDirectoryHandle,
+      segName: string
+    ): Promise<ReadOnlyDirectoryHandle | null> => {
+      if (typeof parent.getDirectoryHandle === 'function') {
+        try {
+          return await parent.getDirectoryHandle(segName);
+        } catch {
+          // Fall back to case-insensitive scan below
+        }
+      }
+      try {
+        const lower = segName.toLowerCase();
+        for await (const entry of parent.values()) {
+          if (entry.kind === 'directory' && entry.name.toLowerCase() === lower) {
+            return entry;
+          }
+        }
+      } catch {
+        // Ignore unreadable directory
+      }
+      return null;
+    };
+
+    let currentDir: ReadOnlyDirectoryHandle = rootDir;
+    let parentOfTargetDir: ReadOnlyDirectoryHandle | null = null;
+    for (const seg of subSegments) {
+      const next = await resolveChildDir(currentDir, seg);
+      if (!next) break;
+      parentOfTargetDir = currentDir;
+      currentDir = next;
+    }
+
+    const scanSingleDir = async (
+      dir: ReadOnlyDirectoryHandle,
+      allowSubfolderScan: boolean
+    ): Promise<{ score: number; handle: ReadOnlyFileHandle } | null> => {
+      let best: { score: number; handle: ReadOnlyFileHandle } | null = null;
+      const artworkSubdirs: ReadOnlyDirectoryHandle[] = [];
+      try {
+        for await (const entry of dir.values()) {
+          if (entry.kind === 'file') {
+            if (!LOCAL_IMAGE_EXTS.test(entry.name)) continue;
+            const score = scoreFolderCoverFileName(entry.name, hint);
+            if (!best || score > best.score) {
+              best = { score, handle: entry };
+            }
+          } else if (allowSubfolderScan && ARTWORK_SUBFOLDER_RE.test(entry.name)) {
+            artworkSubdirs.push(entry);
+          }
+        }
+      } catch {
+        return best;
+      }
+
+      if (!best && artworkSubdirs.length > 0) {
+        for (const sub of artworkSubdirs) {
+          const subBest = await scanSingleDir(sub, false);
+          if (subBest && (!best || subBest.score > best.score)) {
+            best = subBest;
+          }
+        }
+      }
+      return best;
+    };
+
+    let winner = await scanSingleDir(currentDir, true);
+    if (!winner && parentOfTargetDir && MULTI_DISC_FOLDER_RE.test(currentDir.name)) {
+      winner = await scanSingleDir(parentOfTargetDir, true);
+    }
+
+    if (!winner) return null;
+
+    const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
+    if (folderPath) {
+      this.registerFolderCoverCandidate(folderPath, winner.handle.name, { handle: winner.handle });
+    }
+
+    try {
+      const file = await winner.handle.getFile();
+      return file.size > 0 ? file : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Crawls the chosen local song's folder (and artwork subfolders / disc parent / embedded tags)
+   * on demand, caches the cover thumbnail in the dedicated CloudPlay folder, and propagates
+   * the artwork to the song and its folder/album siblings immediately.
+   */
+  async crawlFolderArtworkForTrack(trackOrId: Track | string): Promise<string | null> {
+    const id = typeof trackOrId === 'string' ? trackOrId : trackOrId.id;
+    const storedTrack = this.tracks.find((t) => t.id === id) ?? (typeof trackOrId === 'string' ? null : trackOrId);
+    if (!storedTrack || storedTrack.sourceId !== 'local' || storedTrack.mediaKind === 'image') {
+      return null;
+    }
+    if (storedTrack.artworkUrl) {
+      return storedTrack.artworkUrl;
+    }
+
+    const cacheKey = getTrackArtworkCacheKey(storedTrack);
+    const folderPath = storedTrack.sourceOrigin || getParentFolderPath(storedTrack.localRelativePath);
+    const crawlKey = `${cacheKey}::${folderPath.toLowerCase()}`;
+
+    if (this.emptyFolderCrawls.has(crawlKey)) {
+      return null;
+    }
+    const existingPromise = this.inFlightFolderCrawls.get(crawlKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const run = (async (): Promise<string | null> => {
+      const dirtyRecords: PersistedLocalTrackRecord[] = [];
+      const applyAndNotify = (url: string): string => {
+        storedTrack.artworkUrl = url;
+        storedTrack.artworkCacheKey = cacheKey;
+        this.applyArtworkToSiblings(cacheKey, url, dirtyRecords);
+        // Also propagate to sibling local tracks in the exact same album & artist
+        const normAlbum = (storedTrack.album || '').trim().toLowerCase();
+        const normArtist = (storedTrack.artist || '').trim().toLowerCase();
+        if (normAlbum && normAlbum !== 'local imports' && normAlbum !== 'singles & loose tracks') {
+          for (const sib of this.tracks) {
+            if (sib.mediaKind === 'image' || sib.artworkUrl) continue;
+            if (
+              (sib.album || '').trim().toLowerCase() === normAlbum &&
+              (!normArtist || (sib.artist || '').trim().toLowerCase() === normArtist)
+            ) {
+              sib.artworkUrl = url;
+              sib.artworkCacheKey = cacheKey;
+              dirtyRecords.push({
+                id: sib.id,
+                track: { ...sib, artworkUrl: undefined },
+                handle: this.handles.get(sib.id),
+                file: this.files.get(sib.id),
+                folderKey: this.trackFolderKeys.get(sib.id),
+              });
+            }
+          }
+        }
+        if (dirtyRecords.length > 0) {
+          void savePersistedTracks(dirtyRecords);
+        }
+        this.onMetadataUpdatedCb?.();
+        return url;
+      };
+
+      // 1. Instant lookup from dedicated CloudPlay artwork cache
+      const cachedUrl = await getCloudPlayArtworkUrl(cacheKey);
+      if (cachedUrl) {
+        return applyAndNotify(cachedUrl);
+      }
+
+      const hint =
+        storedTrack.album && storedTrack.album !== 'Local Imports'
+          ? storedTrack.album
+          : storedTrack.title;
+
+      // 2. Check already-indexed folder cover files/handles and sibling imported images
+      let rawBlob: Blob | null = folderPath
+        ? await this.resolveFolderCoverBlob(folderPath, hint)
+        : null;
+
+      // 3. Live crawl of the track's folder via its persisted ReadOnlyDirectoryHandle
+      if (!rawBlob) {
+        rawBlob = await this.crawlLiveDirectoryHandleForTrack(storedTrack, hint);
+      }
+
+      // 4. Native Tauri desktop OS folder crawl when an absolute disk path is known
+      if (!rawBlob && isRunningInTauri() && storedTrack.localFilePath) {
+        const nativeDataUrl = await crawlNativeLocalFolderImage(storedTrack.localFilePath, hint);
+        if (nativeDataUrl) {
+          rawBlob = dataUrlToBlob(nativeDataUrl);
+        }
+      }
+
+      // 5. Fallback: silently extract embedded MP3/FLAC/M4A cover art from the chosen file
+      if (!rawBlob) {
+        let fileObj = this.files.get(storedTrack.id) ?? null;
+        const handle = this.handles.get(storedTrack.id);
+        if (!fileObj && handle) {
+          try {
+            if (!handle.queryPermission || (await handle.queryPermission({ mode: 'read' })) === 'granted') {
+              fileObj = await handle.getFile();
+            }
+          } catch {
+            fileObj = null;
+          }
+        }
+        if (fileObj) {
+          rawBlob = await readEmbeddedAudioArtwork(fileObj);
+        }
+      }
+
+      if (!rawBlob) {
+        this.emptyFolderCrawls.add(crawlKey);
+        return null;
+      }
+
+      const savedUrl = await saveCloudPlayArtwork(cacheKey, rawBlob);
+      if (!savedUrl) return null;
+      return applyAndNotify(savedUrl);
+    })();
+
+    this.inFlightFolderCrawls.set(crawlKey, run);
+    try {
+      return await run;
+    } finally {
+      this.inFlightFolderCrawls.delete(crawlKey);
+    }
+  }
+
+  /**
+   * Crawls local folder(s) for an image whenever a local album is selected anywhere in the app.
+   */
+  async crawlFolderArtworkForAlbum(
+    artistName: string | null | undefined,
+    albumName: string | null | undefined
+  ): Promise<string | null> {
+    const targetAlbum = (albumName || '').trim().toLowerCase();
+    if (!targetAlbum) return null;
+    const targetArtist = (artistName || '').trim().toLowerCase();
+    const isGenericArtist =
+      !targetArtist ||
+      targetArtist === 'various artists' ||
+      targetArtist === 'various' ||
+      targetArtist === 'unknown artist';
+
+    const matchesTrack = (t: Track, strictArtist: boolean) => {
+      if (t.mediaKind === 'image') return false;
+      const alb = (t.album || 'Singles & Loose Tracks').trim().toLowerCase();
+      const orig = (t.sourceOrigin || '').trim().toLowerCase();
+      const folderLeaf = orig.split('/').pop() || '';
+      const albumHit =
+        alb === targetAlbum || orig === targetAlbum || (folderLeaf.length > 0 && folderLeaf === targetAlbum);
+      if (!albumHit) return false;
+      if (!strictArtist || isGenericArtist) return true;
+      const tArtist = (t.artist || '').trim().toLowerCase();
+      return tArtist === targetArtist || tArtist.includes(targetArtist) || targetArtist.includes(tArtist);
+    };
+
+    let albumTracks = this.tracks.filter((t) => matchesTrack(t, true));
+    if (albumTracks.length === 0) {
+      albumTracks = this.tracks.filter((t) => matchesTrack(t, false));
+    }
+    if (albumTracks.length === 0) return null;
+
+    // If any track in this album already has artwork, propagate to any sibling missing artwork
+    const existingArt = albumTracks.find((t) => Boolean(t.artworkUrl));
+    if (existingArt?.artworkUrl) {
+      let updated = false;
+      for (const t of albumTracks) {
+        if (!t.artworkUrl) {
+          t.artworkUrl = existingArt.artworkUrl;
+          t.artworkCacheKey = existingArt.artworkCacheKey ?? t.artworkCacheKey;
+          updated = true;
+        }
+      }
+      if (updated) this.onMetadataUpdatedCb?.();
+      return existingArt.artworkUrl;
+    }
+
+    // Try crawling representative tracks from each distinct folder belonging to this album
+    const seenFolders = new Set<string>();
+    const candidates: Track[] = [];
+    for (const t of albumTracks) {
+      const folder = (t.sourceOrigin || getParentFolderPath(t.localRelativePath)).toLowerCase();
+      if (!seenFolders.has(folder)) {
+        seenFolders.add(folder);
+        candidates.push(t);
+      }
+    }
+    // Also include up to 2 extra tracks in case the first file had no embedded cover
+    for (const t of albumTracks) {
+      if (candidates.length >= 4) break;
+      if (!candidates.includes(t)) candidates.push(t);
+    }
+
+    for (const candidate of candidates) {
+      const foundUrl = await this.crawlFolderArtworkForTrack(candidate);
+      if (foundUrl) {
+        let updated = false;
+        for (const t of albumTracks) {
+          if (!t.artworkUrl) {
+            t.artworkUrl = foundUrl;
+            updated = true;
+          }
+        }
+        if (updated) this.onMetadataUpdatedCb?.();
+        return foundUrl;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Silently crawls local folders for albums belonging to a chosen artist that are missing cover images.
+   */
+  async crawlFolderArtworkForArtist(artistName: string, maxAlbums = 6): Promise<void> {
+    const targetArtist = artistName.trim().toLowerCase();
+    if (!targetArtist) return;
+    const albumsToCrawl = new Set<string>();
+    for (const t of this.tracks) {
+      if (t.mediaKind === 'image' || t.artworkUrl) continue;
+      if ((t.artist || '').trim().toLowerCase() !== targetArtist) continue;
+      const alb = (t.album || t.sourceOrigin || '').trim();
+      if (alb) albumsToCrawl.add(alb);
+      if (albumsToCrawl.size >= maxAlbums) break;
+    }
+    for (const alb of albumsToCrawl) {
+      await this.crawlFolderArtworkForAlbum(artistName, alb);
+    }
   }
 
   /**
@@ -412,6 +826,7 @@ export class LocalFileProvider implements MusicSourceProvider {
    * Clears in-memory local artwork URLs on music tracks after the CloudPlay cache is cleared.
    */
   clearCachedArtworkUrls(): void {
+    this.emptyFolderCrawls.clear();
     let changed = false;
     for (const t of this.tracks) {
       if (t.mediaKind === 'music' && t.artworkUrl) {
@@ -472,9 +887,21 @@ export class LocalFileProvider implements MusicSourceProvider {
         continue;
       }
 
-      // 1. Prefer folder cover image (cover.jpg, folder.jpg, front.png, etc.)
+      // 1. Prefer folder cover image (cover.jpg, folder.jpg, front.png, album-name match, etc.)
       const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
-      let rawArtBlob: Blob | null = folderPath ? await this.resolveFolderCoverBlob(folderPath) : null;
+      const hint = track.album && track.album !== 'Local Imports' ? track.album : track.title;
+      let rawArtBlob: Blob | null = folderPath
+        ? await this.resolveFolderCoverBlob(folderPath, hint)
+        : null;
+      if (!rawArtBlob) {
+        rawArtBlob = await this.crawlLiveDirectoryHandleForTrack(track, hint);
+      }
+      if (!rawArtBlob && isRunningInTauri() && track.localFilePath) {
+        const nativeDataUrl = await crawlNativeLocalFolderImage(track.localFilePath, hint);
+        if (nativeDataUrl) {
+          rawArtBlob = dataUrlToBlob(nativeDataUrl);
+        }
+      }
 
       // 2. Otherwise inspect embedded MP3/FLAC/M4A cover art silently (no prompts)
       if (!rawArtBlob) {
@@ -719,6 +1146,8 @@ export class LocalFileProvider implements MusicSourceProvider {
     this.folderHandles.clear();
     this.folderCoverFiles.clear();
     this.folderCoverHandles.clear();
+    this.emptyFolderCrawls.clear();
+    this.inFlightFolderCrawls.clear();
     this.tracks = [];
     this.trackIds.clear();
     this.fileFingerprints.clear();
@@ -888,6 +1317,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       void savePersistedTracks(toPersist);
     }
     if (added.length > 0) {
+      this.emptyFolderCrawls.clear();
       // Enrich embedded ID3 / MP4 / FLAC tags sequentially in paced batches to prevent parallel ArrayBuffer spikes
       this.enrichTracksInBackground(added);
     }
@@ -1084,6 +1514,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       void savePersistedTracks(toPersist);
     }
     if (added.length > 0) {
+      this.emptyFolderCrawls.clear();
       this.enrichTracksInBackground(added);
     }
     return deduplicateTracks(added);
@@ -1254,6 +1685,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     const target = this.tracks.find((t) => t.id === trackId);
     if (!target) return null;
     target.localFilePath = cleaned || undefined;
+    this.emptyFolderCrawls.clear();
     const handle = this.handles.get(trackId);
     const file = this.files.get(trackId);
     const folderKey = this.trackFolderKeys.get(trackId);
@@ -1324,10 +1756,18 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
+    const storedTrack = this.tracks.find((t) => t.id === track.id) ?? track;
     const handle = this.handles.get(track.id);
     if (handle) {
       await this.ensureHandleReadPermission(track.id, handle);
       const file = await handle.getFile();
+      // Folder read permission is now guaranteed; silently crawl its folder for cover art if missing
+      if (storedTrack.mediaKind !== 'image' && !storedTrack.artworkUrl) {
+        const cacheKey = getTrackArtworkCacheKey(storedTrack);
+        const folderPath = storedTrack.sourceOrigin || getParentFolderPath(storedTrack.localRelativePath);
+        this.emptyFolderCrawls.delete(`${cacheKey}::${folderPath.toLowerCase()}`);
+        void this.crawlFolderArtworkForTrack(storedTrack);
+      }
       return {
         url: URL.createObjectURL(file),
         revokeOnCleanup: true,
@@ -1335,6 +1775,9 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
     const file = this.files.get(track.id);
     if (!file) throw new Error('Local file handle expired; re-add folder to restore playback.');
+    if (storedTrack.mediaKind !== 'image' && !storedTrack.artworkUrl) {
+      void this.crawlFolderArtworkForTrack(storedTrack);
+    }
     return {
       url: URL.createObjectURL(file),
       revokeOnCleanup: true,

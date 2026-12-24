@@ -143,6 +143,13 @@ import {
 } from './storage/avatarModelVault';
 import { loadCachedMookSnapshot, MookSyncSnapshot } from './muse/mookDriveSync';
 import {
+  CachedDriveBrandLogo,
+  clearCachedDriveBrandLogo,
+  loadCachedDriveBrandLogo,
+  syncCloudPlayLogoFromDrive,
+} from './social/driveBrandLogo';
+import { CloudPlayLogo } from './components/CloudPlayLogo';
+import {
   EyeballSafeguardMode,
   STREAM_DETECTION_META,
   StreamDetectionLevel,
@@ -622,6 +629,10 @@ export default function App() {
   const [mookSnapshot, setMookSnapshot] = useState<MookSyncSnapshot | null>(() =>
     loadCachedMookSnapshot()
   );
+  const [driveBrandLogo, setDriveBrandLogo] = useState<CachedDriveBrandLogo | null>(() =>
+    loadCachedDriveBrandLogo()
+  );
+  const [driveBrandLogoSyncing, setDriveBrandLogoSyncing] = useState(false);
   const [visualMixRoomCmd, setVisualMixRoomCmd] = useState<VisualMixRoomCommand | null>(null);
 
   const handleUpdateUserAvatar = useCallback((next: UserAvatarConfig) => {
@@ -1230,6 +1241,44 @@ export default function App() {
     },
     [player]
   );
+
+  // Auto-sync the CloudPlay transparent logo from Google Drive once if a Drive token is already available
+  useEffect(() => {
+    if (driveBrandLogo) return;
+    let cancelled = false;
+    void syncCloudPlayLogoFromDrive({ promptIfMissingToken: false }).then((res) => {
+      if (!cancelled && res.logo) {
+        setDriveBrandLogo(res.logo);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [driveBrandLogo, user]);
+
+  const handleSyncDriveBrandLogo = useCallback(async () => {
+    setDriveBrandLogoSyncing(true);
+    try {
+      const res = await syncCloudPlayLogoFromDrive({
+        promptIfMissingToken: true,
+        loginHint: user?.email || undefined,
+      });
+      if (res.logo) {
+        setDriveBrandLogo(res.logo);
+        showNotice(`Loaded transparent logo "${res.logo.fileName}" from Google Drive`);
+      } else if (res.error) {
+        showNotice(res.error, 'warning');
+      }
+    } finally {
+      setDriveBrandLogoSyncing(false);
+    }
+  }, [showNotice, user?.email]);
+
+  const handleClearDriveBrandLogo = useCallback(() => {
+    clearCachedDriveBrandLogo();
+    setDriveBrandLogo(null);
+    showNotice('Reverted to built-in transparent CloudPlay logo');
+  }, [showNotice]);
 
   const handleLocateTrackOnDrive = useCallback(
     async (track: Track) => {
@@ -3177,6 +3226,22 @@ export default function App() {
     setSelectedAlbum(albumName ? albumName.trim() : null);
     setActiveTab('library');
   }, []);
+
+  // Whenever a local album or artist is selected anywhere in the app, crawl its local folder for cover artwork
+  useEffect(() => {
+    if (selectedAlbum) {
+      void localProvider.crawlFolderArtworkForAlbum(selectedArtist, selectedAlbum);
+    } else if (selectedArtist) {
+      void localProvider.crawlFolderArtworkForArtist(selectedArtist, 6);
+    }
+  }, [localProvider, selectedArtist, selectedAlbum]);
+
+  // Whenever a local song is chosen / loaded as currentTrack without artwork, crawl its local folder for an image
+  useEffect(() => {
+    const cur = queueSnap.current;
+    if (!cur || cur.sourceId !== 'local' || cur.mediaKind === 'image' || cur.artworkUrl) return;
+    void localProvider.crawlFolderArtworkForTrack(cur);
+  }, [localProvider, queueSnap.current?.id, queueSnap.current?.sourceId, queueSnap.current?.artworkUrl]);
 
   const handleOpenFazeShare = useCallback(
     (share: FazeShareDoc) => {
@@ -6111,8 +6176,17 @@ export default function App() {
             type="button"
             onClick={handleCloseFazer}
             className="group flex items-center gap-2 text-base sm:text-lg font-display font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0 hover:text-[#E08E45] transition-colors cursor-pointer min-h-[40px]"
-            title={`Click ${socialSettings.brandName} to close`}
+            title={
+              driveBrandLogo
+                ? `${socialSettings.brandName} · CloudPlay Drive logo (${driveBrandLogo.fileName}) · Click to close`
+                : `Click ${socialSettings.brandName} to close`
+            }
           >
+            <CloudPlayLogo
+              driveLogoUrl={driveBrandLogo?.dataUrl}
+              alt={driveBrandLogo?.fileName || 'CloudPlay'}
+              className="h-7 w-auto max-w-[116px] shrink-0"
+            />
             <span className="flex items-baseline gap-1.5">
               <span>{socialSettings.brandName}</span>
             </span>
@@ -7066,8 +7140,48 @@ export default function App() {
                         <div className="text-xs text-[#D1D5DB] group-hover:text-white truncate">
                           {t.title}
                         </div>
-                        <div className="text-[10px] text-[#6B7280] group-hover:text-[#9CA3AF] truncate">
-                          {t.artist} · {origin.primary}
+                        <div className="text-[10px] text-[#6B7280] group-hover:text-[#9CA3AF] truncate flex items-center gap-1 min-w-0">
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => {
+                              if (!e.shiftKey) e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                e.stopPropagation();
+                                handleQueueRowSelect(e, t, false);
+                                return;
+                              }
+                              e.stopPropagation();
+                              setMobileDrawerOpen(false);
+                              handleVisitArtist(t.artist, null);
+                            }}
+                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                            title={`Go to artist: ${t.artist}`}
+                          >
+                            {t.artist}
+                          </button>
+                          <span className="shrink-0" aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            draggable={false}
+                            onMouseDown={(e) => {
+                              if (!e.shiftKey) e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                e.stopPropagation();
+                                handleQueueRowSelect(e, t, false);
+                                return;
+                              }
+                              handleGoToTrackAlbum(t, e);
+                            }}
+                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                            title={`Open album: ${t.album || origin.primary}`}
+                          >
+                            {origin.primary}
+                          </button>
                         </div>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">
@@ -7348,9 +7462,49 @@ export default function App() {
                           {t.title}
                         </div>
                         <div className="text-[11px] text-[#6B7280] group-hover:text-[#9CA3AF] flex items-center gap-1.5 min-w-0">
-                          <span className="truncate">
-                            {t.artist} · {origin.primary}
-                          </span>
+                          <div className="truncate flex items-center gap-1 min-w-0">
+                            <button
+                              type="button"
+                              draggable={false}
+                              onMouseDown={(e) => {
+                                if (!e.shiftKey) e.stopPropagation();
+                              }}
+                              onClick={(e) => {
+                                if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                  e.stopPropagation();
+                                  handleQueueRowSelect(e, t, false);
+                                  return;
+                                }
+                                e.stopPropagation();
+                                setMobileDrawerOpen(false);
+                                handleVisitArtist(t.artist, null);
+                              }}
+                              className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                              title={`Go to artist: ${t.artist}`}
+                            >
+                              {t.artist}
+                            </button>
+                            <span className="shrink-0" aria-hidden="true">·</span>
+                            <button
+                              type="button"
+                              draggable={false}
+                              onMouseDown={(e) => {
+                                if (!e.shiftKey) e.stopPropagation();
+                              }}
+                              onClick={(e) => {
+                                if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                                  e.stopPropagation();
+                                  handleQueueRowSelect(e, t, false);
+                                  return;
+                                }
+                                handleGoToTrackAlbum(t, e);
+                              }}
+                              className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
+                              title={`Open album: ${t.album || origin.primary}`}
+                            >
+                              {origin.primary}
+                            </button>
+                          </div>
                           {(() => {
                             const badge = getTrackSourceBadge(t);
                             return (
@@ -7636,11 +7790,14 @@ export default function App() {
                 setSelectedArtist(null);
                 setSelectedAlbum(null);
               }}
-              onPlayTrack={(t, contextList) =>
+              onPlayTrack={(t, contextList) => {
+                if (t.sourceId === 'local' && t.mediaKind !== 'image' && !t.artworkUrl) {
+                  void localProvider.crawlFolderArtworkForTrack(t);
+                }
                 void (contextList && contextList.length > 0
                   ? player.playTrackInList(t, contextList)
-                  : player.playTrack(t))
-              }
+                  : player.playTrack(t));
+              }}
               onPlayAll={(list, meta) => {
                 const audioOnly = list.filter((t) => isQueueMusicTrack(t));
                 const target = audioOnly.length > 0 ? audioOnly : list;
@@ -7658,6 +7815,34 @@ export default function App() {
                 triggerQueueFlash(label, target.length);
                 showNotice(
                   `Sent ${kindLabel} to Queue (${target.length} ${target.length === 1 ? 'track' : 'tracks'}) · Playing "${target[0].title}"`
+                );
+              }}
+              onQueueTracks={(list, meta) => {
+                const audioOnly = list.filter((t) => isQueueMusicTrack(t));
+                const target = audioOnly.length > 0 ? audioOnly : list.filter((t) => t.mediaKind !== 'image');
+                if (target.length === 0) return;
+                if (meta?.mode === 'end') {
+                  for (let i = 0; i < target.length; i++) {
+                    player.queueToEnd(target[i]);
+                  }
+                } else {
+                  for (let i = target.length - 1; i >= 0; i--) {
+                    player.queueUpNext(target[i]);
+                  }
+                }
+                setQueueSnap(player.getQueueSnapshot());
+                const label = meta?.label || target[0]?.album || 'Selection';
+                const kindLabel =
+                  meta?.kind === 'album'
+                    ? `album "${label}"`
+                    : meta?.kind === 'artist'
+                      ? `${label}`
+                      : meta?.kind === 'playlist'
+                        ? `playlist "${label}"`
+                        : `"${label}"`;
+                triggerQueueFlash(label, target.length);
+                showNotice(
+                  `Queued ${kindLabel} (${target.length} ${target.length === 1 ? 'track' : 'tracks'}) ${meta?.mode === 'end' ? 'at end of queue' : 'up next'}`
                 );
               }}
               onDeletePlaylist={(id) => {
@@ -8964,6 +9149,10 @@ export default function App() {
         }}
         onCrawlLocalArtwork={() => localProvider.crawlLocalArtworkNow()}
         onClearLocalArtworkCache={() => localProvider.clearCachedArtworkUrls()}
+        driveBrandLogo={driveBrandLogo}
+        driveBrandLogoSyncing={driveBrandLogoSyncing}
+        onSyncDriveBrandLogo={() => void handleSyncDriveBrandLogo()}
+        onClearDriveBrandLogo={handleClearDriveBrandLogo}
         onNotify={(msg) => showNotice(msg)}
         onClose={() => setSettingsOpen(false)}
       />

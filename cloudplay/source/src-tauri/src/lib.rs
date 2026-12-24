@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
-use reqwest::Client;
-use serde::Serialize;
 use tokio::sync::RwLock;
 
 use auth::TokenVault;
@@ -47,10 +45,6 @@ fn glass_interactive_rects_slot() -> &'static Mutex<Vec<GlassInteractiveRect>> {
     GLASS_INTERACTIVE_RECTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-#[cfg(not(desktop))]
-fn stop_pass_through_watcher(_window: &tauri::WebviewWindow) {}
-
-#[cfg(desktop)]
 fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(false, Ordering::SeqCst);
     GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst);
@@ -58,10 +52,6 @@ fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     let _ = window.set_ignore_cursor_events(false);
 }
 
-#[cfg(not(desktop))]
-fn start_pass_through_watcher(_window: tauri::WebviewWindow) {}
-
-#[cfg(desktop)]
 fn start_pass_through_watcher(window: tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
     let gen = GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -135,7 +125,7 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
                 }
             }
 
-            #[cfg(all(not(target_os = "windows"), not(target_os = "android"), not(target_os = "ios")))]
+            #[cfg(not(target_os = "windows"))]
             {
                 let _ = was_hotkey_down;
                 if let (Ok(cursor), Ok(origin)) =
@@ -200,19 +190,6 @@ fn record_listening_history(app: AppHandle, record: HistoryRecord) -> Result<Str
     append_history_record(&app, &record)
 }
 
-#[cfg(not(desktop))]
-#[tauri::command]
-fn set_chameleon_window(
-    _window: tauri::WebviewWindow,
-    _enabled: bool,
-    _layer: String,
-    _click_through: bool,
-    _pull_fullscreen: Option<bool>,
-) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(desktop)]
 #[tauri::command]
 fn set_chameleon_window(
     window: tauri::WebviewWindow,
@@ -525,9 +502,123 @@ fn load_cloudplay_artwork(app: AppHandle, key: String) -> Result<Option<String>,
     Ok(Some(format!("data:image/jpeg;base64,{}", b64)))
 }
 
+fn score_folder_image_name(file_name: &str, hint_lower: &str) -> Option<(i32, &'static str)> {
+    let lower = file_name.to_lowercase();
+    let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".avif") {
+        "image/avif"
+    } else {
+        return None;
+    };
+    let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lower).trim();
+    let mut score = if matches!(stem, "cover" | "folder" | "front" | "albumart" | "album_art" | "album-art") {
+        100
+    } else if stem.starts_with("cover") || stem.starts_with("folder") || stem.starts_with("front") || stem.starts_with("album") || stem.starts_with("artwork") {
+        85
+    } else if stem.starts_with("art") || stem.starts_with("jacket") || stem.starts_with("sleeve") || stem.starts_with("booklet") || stem.starts_with("cd") || stem.starts_with("disc") || stem.starts_with("thumb") {
+        65
+    } else if stem.contains("cover") || stem.contains("front") || stem.contains("folder") || stem.contains("artwork") || stem.contains("album") {
+        50
+    } else {
+        20
+    };
+    if !hint_lower.is_empty() && hint_lower.len() >= 2 {
+        if stem == hint_lower {
+            score += 95;
+        } else if stem.contains(hint_lower) || hint_lower.contains(stem) && stem.len() >= 3 {
+            score += 55;
+        }
+    }
+    Some((score, mime))
+}
+
+#[tauri::command]
+fn crawl_local_folder_image(path: String, hint: Option<String>) -> Result<Option<String>, String> {
+    let cleaned = path.trim();
+    if cleaned.is_empty() || cleaned.contains(' ') {
+        return Ok(None);
+    }
+    let target = std::path::PathBuf::from(cleaned);
+    let base_dir = if target.is_dir() {
+        target
+    } else {
+        match target.parent() {
+            Some(p) if p.is_dir() => p.to_path_buf(),
+            _ => return Ok(None),
+        }
+    };
+
+    let hint_lower = hint.unwrap_or_default().trim().to_lowercase();
+    let mut dirs_to_scan: Vec<std::path::PathBuf> = vec![base_dir.clone()];
+
+    // Check common artwork subfolders inside the track/album folder
+    if let Ok(entries) = std::fs::read_dir(&base_dir) {
+        for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "artwork" | "album artwork" | "covers" | "cover" | "scans" | "images" | "art" | "booklet" | "pics" | "photos"
+                    ) {
+                        dirs_to_scan.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    // If inside a multi-disc subfolder (CD1, Disc 1, etc.), also check its immediate parent folder
+    if let Some(leaf) = base_dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) {
+        if leaf.starts_with("cd") || leaf.starts_with("disc") || leaf.starts_with("disk") || leaf.starts_with("side") {
+            if let Some(parent) = base_dir.parent() {
+                if parent.is_dir() {
+                    dirs_to_scan.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(i32, std::path::PathBuf, &'static str)> = None;
+    for dir in dirs_to_scan {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > 12 * 1024 * 1024 {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some((score, mime)) = score_folder_image_name(&name, &hint_lower) {
+                if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+                    best = Some((score, entry.path(), mime));
+                }
+            }
+        }
+    }
+
+    let Some((_, best_path, mime)) = best else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&best_path)
+        .map_err(|e| format!("Failed to read folder cover image: {e}"))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let b64 = b64_encode(&bytes);
+    Ok(Some(format!("data:{};base64,{}", mime, b64)))
+}
+
 #[tauri::command]
 fn close_app_window(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
-    #[cfg(desktop)]
     let _ = window.close();
     app.exit(0);
     Ok(())
@@ -711,13 +802,6 @@ async fn ollama_chat(
     Ok(content)
 }
 
-#[cfg(not(desktop))]
-#[tauri::command]
-fn snap_window_edge(_window: tauri::WebviewWindow, _edge: String) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(desktop)]
 #[tauri::command]
 fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
     let monitor = window
@@ -1090,6 +1174,7 @@ pub fn run() {
             get_cloudplay_artwork_dir,
             save_cloudplay_artwork,
             load_cloudplay_artwork,
+            crawl_local_folder_image,
             close_app_window,
             snap_window_edge,
             list_system_windows,

@@ -25,6 +25,8 @@ import {
 } from '../storage/cloudplayArtworkCache';
 import { STUDIO_THEMES, THEME_CONCEPT_GROUPS } from '../themes/styleAtlasThemes';
 import { isRunningInTauri, revealLocalPathInFileManager } from '../utils/tauriWindow';
+import type { CachedDriveBrandLogo } from '../social/driveBrandLogo';
+import { CloudPlayLogo } from './CloudPlayLogo';
 
 interface SettingsModalProps {
   open: boolean;
@@ -36,6 +38,10 @@ interface SettingsModalProps {
   onQueueFadeSecondsChange: (seconds: number) => void;
   onCrawlLocalArtwork?: () => Promise<{ scanned: number; cached: number; alreadyCached: number }>;
   onClearLocalArtworkCache?: () => void;
+  driveBrandLogo?: CachedDriveBrandLogo | null;
+  driveBrandLogoSyncing?: boolean;
+  onSyncDriveBrandLogo?: () => void;
+  onClearDriveBrandLogo?: () => void;
   onNotify?: (message: string) => void;
   onClose: () => void;
 }
@@ -70,6 +76,10 @@ export function SettingsModal({
   onQueueFadeSecondsChange,
   onCrawlLocalArtwork,
   onClearLocalArtworkCache,
+  driveBrandLogo,
+  driveBrandLogoSyncing = false,
+  onSyncDriveBrandLogo,
+  onClearDriveBrandLogo,
   onNotify,
   onClose,
 }: SettingsModalProps) {
@@ -488,6 +498,59 @@ export function SettingsModal({
                   {name}
                 </button>
               ))}
+            </div>
+
+            {/* CloudPlay Transparent Logo from Google Drive */}
+            <div className="mt-3 p-3 rounded-lg bg-[#0D1017] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-11 min-w-[52px] px-2.5 rounded-lg border border-white/10 bg-[#141822] flex items-center justify-center shrink-0">
+                  <CloudPlayLogo
+                    driveLogoUrl={driveBrandLogo?.dataUrl}
+                    alt={driveBrandLogo?.fileName || 'CloudPlay'}
+                    className="h-7 w-auto max-w-[110px]"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#F3F4F6]">
+                    CloudPlay Transparent Logo (Google Drive)
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF] truncate">
+                    {driveBrandLogo
+                      ? `Synced from Drive: ${driveBrandLogo.fileName}`
+                      : 'Using built-in transparent CloudPlay mark · sync your PNG/SVG from Google Drive'}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onSyncDriveBrandLogo && (
+                  <button
+                    type="button"
+                    disabled={driveBrandLogoSyncing}
+                    onClick={onSyncDriveBrandLogo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#F09D52] disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${driveBrandLogoSyncing ? 'animate-spin' : ''}`} />
+                    <span>
+                      {driveBrandLogoSyncing
+                        ? 'Syncing…'
+                        : driveBrandLogo
+                          ? 'Refresh from Drive'
+                          : 'Load from Google Drive'}
+                    </span>
+                  </button>
+                )}
+                {driveBrandLogo && onClearDriveBrandLogo && (
+                  <button
+                    type="button"
+                    onClick={onClearDriveBrandLogo}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-[#171A21] border border-white/10 text-[#9CA3AF] hover:text-white transition-colors"
+                    title="Revert to built-in transparent CloudPlay logo"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Reset</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 

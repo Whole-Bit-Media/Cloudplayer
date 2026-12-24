@@ -211,6 +211,31 @@ export async function loadNativeCloudPlayArtwork(key: string): Promise<string | 
 }
 
 /**
+ * Crawls a local file's parent folder (and common artwork subfolders / disc parent)
+ * on the native Tauri desktop runtime for the best cover image and returns it as a data URL.
+ */
+export async function crawlNativeLocalFolderImage(
+  fileOrFolderPath: string,
+  hint?: string
+): Promise<string | null> {
+  const cleaned = fileOrFolderPath.trim();
+  if (!cleaned || /[\0\r\n]/.test(cleaned)) return null;
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const res = await internals.invoke('crawl_local_folder_image', {
+      path: cleaned,
+      hint: hint?.trim() || null,
+    });
+    return typeof res === 'string' && res.startsWith('data:image/') ? res : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Applies real OS-level Chameleon transparent window behavior when running inside
  * the Tauri 2.0 desktop build:
  * - transparent frameless surface so desktop/other apps shine through
