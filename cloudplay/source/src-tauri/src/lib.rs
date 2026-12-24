@@ -200,6 +200,13 @@ fn set_chameleon_window(
     click_through: bool,
     pull_fullscreen: Option<bool>,
 ) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, enabled, layer, click_through, pull_fullscreen);
+        return Ok(());
+    }
+    #[cfg(desktop)]
+    {
     let currently_decorated = window.is_decorated().unwrap_or(!enabled);
 
     if enabled {
@@ -294,6 +301,7 @@ fn set_chameleon_window(
     }
 
     Ok(())
+    }
 }
 
 #[tauri::command]
@@ -806,6 +814,13 @@ async fn ollama_chat(
 
 #[tauri::command]
 fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, edge);
+        return Ok(());
+    }
+    #[cfg(desktop)]
+    {
     let monitor = window
         .current_monitor()
         .map_err(|e| e.to_string())?
@@ -839,6 +854,7 @@ fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), St
         target_x, target_y,
     )));
     Ok(())
+    }
 }
 
 #[derive(serde::Serialize, Clone)]
