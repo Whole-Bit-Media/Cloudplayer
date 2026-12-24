@@ -51,10 +51,21 @@ fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(false, Ordering::SeqCst);
     GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst);
     GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
+    #[cfg(desktop)]
     let _ = window.set_ignore_cursor_events(false);
+    #[cfg(not(desktop))]
+    let _ = window;
 }
 
 fn start_pass_through_watcher(window: tauri::WebviewWindow) {
+    #[cfg(not(desktop))]
+    {
+        let _ = window;
+        return;
+    }
+
+    #[cfg(desktop)]
+    {
     GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
     let gen = GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
@@ -161,6 +172,7 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
             tokio::time::sleep(Duration::from_millis(32)).await;
         }
     });
+    }
 }
 
 struct AppState {
