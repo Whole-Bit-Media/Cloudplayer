@@ -114,15 +114,16 @@ import { NoteEditorTarget } from './NoteEditorModal';
 import { getFileManagerInfo } from '../utils/tauriWindow';
 
 export type LibrarySubtab =
+  | 'music'
+  | 'playlists'
+  | 'images'
   | 'all'
   | 'recent'
   | 'podcasts'
   | 'songs'
   | 'artists'
   | 'albums'
-  | 'playlists'
   | 'video'
-  | 'images'
   | 'genre'
   | 'untitled'
   | 'notes';
@@ -140,7 +141,7 @@ function isPodcastTrack(t: Track): boolean {
 
 type ColumnSortKey = 'title' | 'artist' | 'album' | 'date';
 type ColumnSortDir = 'asc' | 'desc' | 'random';
-type SongsSortMode = 'alpha-asc' | 'alpha-desc' | 'shuffle';
+type SubtabSortMode = 'default' | 'alpha-asc' | 'alpha-desc' | 'shuffle';
 
 function makeShuffleSeed(): number {
   return ((Date.now() & 0xffffffff) ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0 || 1;
@@ -439,7 +440,7 @@ export function LibraryView({
   onLocateTrackOnDrive,
   uiLanguage = 'en',
 }: LibraryViewProps) {
-  const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'playlists');
+  const [subtab, setSubtab] = useState<LibrarySubtab>(forcedSubtab ?? 'music');
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
   const recentlyQueuedTimerRef = useRef<number | null>(null);
 
@@ -536,8 +537,8 @@ export function LibraryView({
   const [columnSortKey, setColumnSortKey] = useState<ColumnSortKey | null>(null);
   const [columnSortDir, setColumnSortDir] = useState<ColumnSortDir>('asc');
   const [columnSortSeed, setColumnSortSeed] = useState<number>(() => makeShuffleSeed());
-  const [songsSort, setSongsSort] = useState<SongsSortMode>('alpha-asc');
-  const [songsShuffleSeed, setSongsShuffleSeed] = useState<number>(() => makeShuffleSeed());
+  const [subtabSortMode, setSubtabSortMode] = useState<SubtabSortMode>('default');
+  const [subtabShuffleSeed, setSubtabShuffleSeed] = useState<number>(() => makeShuffleSeed());
   const [sonicRev, setSonicRev] = useState(0);
   const [randomizerPrefs, setRandomizerPrefs] = useState(() => loadLibraryRandomizerPrefs());
   const allowedTypes = randomizerPrefs.allowedTypes;
@@ -725,7 +726,7 @@ export function LibraryView({
 
   useEffect(() => {
     setVisibleCount(200);
-  }, [activePlaylist?.id, sourceFilter, subtab, selectedArtist, selectedAlbum, selectedGenre, columnSortKey, columnSortDir, columnSortSeed, songsSort, songsShuffleSeed]);
+  }, [activePlaylist?.id, sourceFilter, subtab, selectedArtist, selectedAlbum, selectedGenre, columnSortKey, columnSortDir, columnSortSeed, subtabSortMode, subtabShuffleSeed]);
 
   // Open search dropdown automatically whenever a search query is typed/updated; close on outside click
   useEffect(() => {
@@ -781,6 +782,11 @@ export function LibraryView({
 
   // Defensive deduplication so double recordings never appear in library grids, artist/album pages, or genre drilldowns
   const uniqueTracks = useMemo(() => deduplicateTracks(tracks), [tracks]);
+  // All added music pool (first "Music" subtab): includes every added audio track, stream, and YouTube music link (excludes still images)
+  const allAddedMusicTracks = useMemo(
+    () => deduplicateTracks(uniqueTracks.filter((t) => !isImageTrack(t))),
+    [uniqueTracks]
+  );
   // Dedicated deduplicated audio-only songs pool for the Songs category (excludes images & videos)
   const deduplicatedSongs = useMemo(
     () => deduplicateTracks(uniqueTracks.filter((t) => !isVideoTrack(t) && !isImageTrack(t))),
@@ -832,11 +838,25 @@ export function LibraryView({
         entry.fallbackArtwork = t.artworkUrl;
       }
     }
-    return Array.from(map.values()).sort((a, b) => {
+    const entries = Array.from(map.values());
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(entries, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return entries.sort((a, b) =>
+        b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true })
+      );
+    }
+    if (subtabSortMode === 'alpha-asc') {
+      return entries.sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+      );
+    }
+    return entries.sort((a, b) => {
       if (a.isSpecial !== b.isSpecial) return a.isSpecial ? 1 : -1;
-      return a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
     });
-  }, [uniqueTracks]);
+  }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
 
   // Aggregate ALL albums across current tracks for the Albums subtab
   const allAlbums = useMemo(() => {
@@ -871,8 +891,19 @@ export function LibraryView({
       entry.sources.add(t.sourceOrigin || t.sourceName);
       if (!entry.artworkUrl && t.artworkUrl) entry.artworkUrl = t.artworkUrl;
     }
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [uniqueTracks]);
+    const entries = Array.from(map.values());
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(entries, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return entries.sort((a, b) =>
+        b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true })
+      );
+    }
+    return entries.sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+    );
+  }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
 
   // Strict genre-eligible pool: excludes numbered/untitled files, unknown artists, images, and uncategorized files;
   // when True Sonic Detection is active, also respects acoustic DSP & Ambient-rescue fingerprints!
@@ -906,8 +937,22 @@ export function LibraryView({
       if (!g) continue;
       counts.set(g, (counts.get(g) ?? 0) + 1);
     }
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [genreEligibleTracks, useSonicTrueType, sonicRev]);
+    const entries = Array.from(counts.entries());
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(entries, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc') {
+      return entries.sort((a, b) =>
+        a[0].localeCompare(b[0], undefined, { sensitivity: 'base', numeric: true })
+      );
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return entries.sort((a, b) =>
+        b[0].localeCompare(a[0], undefined, { sensitivity: 'base', numeric: true })
+      );
+    }
+    return entries.sort((a, b) => b[1] - a[1]);
+  }, [genreEligibleTracks, useSonicTrueType, sonicRev, subtabSortMode, subtabShuffleSeed]);
 
   // Reset selectedGenre if that genre bucket is no longer present after refresh/filter changes
   useEffect(() => {
@@ -1292,25 +1337,15 @@ export function LibraryView({
     }
 
     let list = uniqueTracks;
-    if (subtab === 'songs') {
-      if (songsSort === 'shuffle') {
-        list = fisherYatesShuffle(deduplicatedSongs, songsShuffleSeed);
-      } else {
-        const dir = songsSort === 'alpha-desc' ? -1 : 1;
-        list = [...deduplicatedSongs].sort((a, b) => {
-          const cmp = (a.title || '').localeCompare(b.title || '', undefined, {
-            sensitivity: 'base',
-            numeric: true,
-          });
-          if (cmp !== 0) return cmp * dir;
-          return (
-            (a.artist || '').localeCompare(b.artist || '', undefined, {
-              sensitivity: 'base',
-              numeric: true,
-            }) * dir
-          );
+    if (subtab === 'music') {
+      return allAddedMusicTracks.filter((t) => {
+        if (allowedTypes.length === 0) return true;
+        return trackMatchesAllowedType(t, allowedTypes, useSonicTrueType, {
+          allowSpokenInAll: true,
         });
-      }
+      });
+    } else if (subtab === 'songs') {
+      list = deduplicatedSongs;
     } else if (subtab === 'recent') {
       list = [...uniqueTracks].sort(
         (a, b) => (b.addedAt ?? b.fileModifiedAt ?? 0) - (a.addedAt ?? a.fileModifiedAt ?? 0)
@@ -1357,6 +1392,7 @@ export function LibraryView({
     });
   }, [
     uniqueTracks,
+    allAddedMusicTracks,
     deduplicatedSongs,
     genreEligibleTracks,
     selectedArtistTracks,
@@ -1366,19 +1402,64 @@ export function LibraryView({
     selectedArtist,
     selectedAlbum,
     selectedGenre,
-    songsSort,
-    songsShuffleSeed,
     allowedTypes,
     useSonicTrueType,
     sonicRev,
   ]);
 
+  const sortTracksBySubtabMode = (
+    list: Track[],
+    mode: SubtabSortMode,
+    seed: number,
+    defaultAlphaAsc: boolean
+  ): Track[] => {
+    if (mode === 'shuffle') {
+      return fisherYatesShuffle(list, seed);
+    }
+    if (mode === 'alpha-asc' || (mode === 'default' && defaultAlphaAsc)) {
+      return [...list].sort((a, b) => {
+        const cmp = (a.title || '').localeCompare(b.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+        if (cmp !== 0) return cmp;
+        return (a.artist || '').localeCompare(b.artist || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+      });
+    }
+    if (mode === 'alpha-desc') {
+      return [...list].sort((a, b) => {
+        const cmp = (b.title || '').localeCompare(a.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+        if (cmp !== 0) return cmp;
+        return (b.artist || '').localeCompare(a.artist || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+      });
+    }
+    return list;
+  };
+
   const filteredTracks = useMemo(() => {
     if (columnSortKey) {
       return sortListByColumn(baseFilteredTracks, columnSortKey, columnSortDir, columnSortSeed);
     }
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(baseFilteredTracks, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc' || subtabSortMode === 'alpha-desc') {
+      return sortTracksBySubtabMode(baseFilteredTracks, subtabSortMode, subtabShuffleSeed, false);
+    }
     if (libraryRandomizeOn && subtab !== 'images' && subtab !== 'notes') {
       return fisherYatesShuffle(baseFilteredTracks, libraryShuffleSeed);
+    }
+    if (subtab === 'songs' && !activePlaylist && !selectedArtist && !selectedAlbum) {
+      return sortTracksBySubtabMode(baseFilteredTracks, 'alpha-asc', subtabShuffleSeed, true);
     }
     return baseFilteredTracks;
   }, [
@@ -1386,9 +1467,14 @@ export function LibraryView({
     columnSortKey,
     columnSortDir,
     columnSortSeed,
+    subtabSortMode,
+    subtabShuffleSeed,
     libraryRandomizeOn,
     libraryShuffleSeed,
     subtab,
+    activePlaylist,
+    selectedArtist,
+    selectedAlbum,
   ]);
 
   const handleColumnHeaderClick = (col: ColumnSortKey) => {
@@ -1432,12 +1518,31 @@ export function LibraryView({
   };
 
   const notesList = useMemo(() => {
-    let all = Object.values(notesMap).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    let all = Object.values(notesMap);
     if (noteFilter !== 'all') {
       all = all.filter((n) => n.targetType === noteFilter);
     }
-    return all;
-  }, [notesMap, noteFilter]);
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(all, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc') {
+      return [...all].sort((a, b) =>
+        (a.title || '').localeCompare(b.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        })
+      );
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return [...all].sort((a, b) =>
+        (b.title || '').localeCompare(a.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        })
+      );
+    }
+    return [...all].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }, [notesMap, noteFilter, subtabSortMode, subtabShuffleSeed]);
 
   const visibleTracks = filteredTracks.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredTracks.length - visibleTracks.length);
@@ -1448,7 +1553,29 @@ export function LibraryView({
   );
   const podcastCount = useMemo(() => uniqueTracks.filter((t) => isPodcastTrack(t)).length, [uniqueTracks]);
   const videoCount = useMemo(() => uniqueTracks.filter((t) => isVideoTrack(t)).length, [uniqueTracks]);
-  const imageTracks = useMemo(() => uniqueTracks.filter((t) => isImageTrack(t)), [uniqueTracks]);
+  const imageTracks = useMemo(() => {
+    const imgs = uniqueTracks.filter((t) => isImageTrack(t));
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(imgs, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc') {
+      return [...imgs].sort((a, b) =>
+        (a.title || '').localeCompare(b.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        })
+      );
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return [...imgs].sort((a, b) =>
+        (b.title || '').localeCompare(a.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        })
+      );
+    }
+    return imgs;
+  }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
   const imageCount = imageTracks.length;
   const totalNotesCount = Object.keys(notesMap).length;
 
@@ -1525,6 +1652,13 @@ export function LibraryView({
       };
     }
 
+    if (targetSubtab === 'music') {
+      return {
+        tracks: sortTracksBySubtabMode(allAddedMusicTracks, subtabSortMode, subtabShuffleSeed, false),
+        viewKind: 'audio',
+        label: 'Music',
+      };
+    }
     if (targetSubtab === 'playlists') {
       const activeTabPl =
         allPlaylists.find((p) => p.id === selectedPlaylistTabId) ?? allPlaylists[0] ?? null;
@@ -1533,26 +1667,13 @@ export function LibraryView({
           ? deduplicateTracks(activeTabPl.tracks).filter((t) => !isImageTrack(t) && !isVideoTrack(t))
           : deduplicatedSongs;
       return {
-        tracks: plTracks,
+        tracks: sortTracksBySubtabMode(plTracks, subtabSortMode, subtabShuffleSeed, false),
         viewKind: 'audio',
         label: activeTabPl ? `Playlist · ${activeTabPl.name}` : 'Playlists',
       };
     }
     if (targetSubtab === 'songs') {
-      const dir = songsSort === 'alpha-desc' ? -1 : 1;
-      const sorted = [...deduplicatedSongs].sort((a, b) => {
-        const cmp = (a.title || '').localeCompare(b.title || '', undefined, {
-          sensitivity: 'base',
-          numeric: true,
-        });
-        if (cmp !== 0) return cmp * dir;
-        return (
-          (a.artist || '').localeCompare(b.artist || '', undefined, {
-            sensitivity: 'base',
-            numeric: true,
-          }) * dir
-        );
-      });
+      const sorted = sortTracksBySubtabMode(deduplicatedSongs, subtabSortMode, subtabShuffleSeed, true);
       return { tracks: sorted, viewKind: 'audio', label: 'Songs' };
     }
     if (targetSubtab === 'recent') {
@@ -1693,6 +1814,10 @@ export function LibraryView({
     const nextSeed = makeShuffleSeed();
     setLibraryRandomizeOn(nextRandomized);
     setLibraryShuffleSeed(nextSeed);
+    setSubtabSortMode(nextRandomized ? 'shuffle' : 'default');
+    if (nextRandomized) {
+      setSubtabShuffleSeed(nextSeed);
+    }
     if (columnSortKey) {
       setColumnSortKey(null);
     }
@@ -1702,6 +1827,45 @@ export function LibraryView({
       seed: nextSeed,
       silent: false,
     });
+  };
+
+  const handleSelectSubtabSortMode = (mode: 'alpha-asc' | 'alpha-desc' | 'shuffle') => {
+    const nextSeed = mode === 'shuffle' ? makeShuffleSeed() : subtabShuffleSeed;
+    setColumnSortKey(null);
+    setSubtabSortMode(mode);
+    if (mode === 'shuffle') {
+      setSubtabShuffleSeed(nextSeed);
+      setLibraryRandomizeOn(true);
+      setLibraryShuffleSeed(nextSeed);
+    } else {
+      setLibraryRandomizeOn(false);
+    }
+
+    if (subtab === 'images' || subtab === 'notes') {
+      const label = mode === 'alpha-asc' ? 'A–Z' : mode === 'alpha-desc' ? 'Z–A' : 'Shuffled';
+      onNotify?.(`${subtab === 'images' ? 'Images' : 'Notes'} · ${label}`);
+      return;
+    }
+
+    const baseList =
+      subtab === 'playlists' && !selectedArtist && !selectedAlbum && !activePlaylist
+        ? activeTabPlaylist && activeTabPlaylist.tracks.length > 0
+          ? activeTabPlaylist.tracks
+          : allAddedMusicTracks
+        : baseFilteredTracks;
+    const ordered = sortTracksBySubtabMode(baseList, mode, nextSeed, false);
+    const playable =
+      subtab === 'video'
+        ? ordered.filter((t) => isVideoTrack(t))
+        : ordered.filter((t) => !isImageTrack(t));
+    const modeLabel = mode === 'alpha-asc' ? 'A–Z' : mode === 'alpha-desc' ? 'Z–A' : 'Shuffled';
+    if (playable.length > 0 && onApplyLibraryOrder && mode === 'shuffle') {
+      onApplyLibraryOrder(playable, true, `Shuffled · ${playable.length} tracks`);
+    } else if (playable.length > 0 && onApplyOrderedQueue) {
+      onApplyOrderedQueue(playable, `${modeLabel} · ${playable.length} tracks`);
+    } else {
+      onNotify?.(`Sorted ${modeLabel}`);
+    }
   };
 
   const handleToggleAllowedType = (clickedType: SonicTrackType) => {
@@ -1830,6 +1994,10 @@ export function LibraryView({
     const counts: Record<SonicTrackType, number> = {
       all: 0,
       ambient: 0,
+      'new-age': 0,
+      electronica: 0,
+      techno: 0,
+      house: 0,
       electronic: 0,
       chill: 0,
       hiphop: 0,
@@ -1937,19 +2105,43 @@ export function LibraryView({
   };
 
   const subtabs: Array<{ id: LibrarySubtab; label: string; count?: number }> = [
+    { id: 'music', label: translateUi(uiLanguage, 'library.music'), count: allAddedMusicTracks.length },
     { id: 'playlists', label: translateUi(uiLanguage, 'library.playlists'), count: allPlaylists.length },
+    { id: 'images', label: translateUi(uiLanguage, 'nav.images'), count: imageCount },
     { id: 'recent', label: translateUi(uiLanguage, 'library.recentlyAdded'), count: uniqueTracks.length },
-    { id: 'podcasts', label: translateUi(uiLanguage, 'library.podcasts'), count: podcastCount },
     { id: 'songs', label: translateUi(uiLanguage, 'library.songs'), count: deduplicatedSongs.length },
     { id: 'artists', label: translateUi(uiLanguage, 'library.artists'), count: artistEntries.length },
     { id: 'albums', label: translateUi(uiLanguage, 'library.albums'), count: allAlbums.length },
     { id: 'video', label: translateUi(uiLanguage, 'library.videos'), count: videoCount },
-    { id: 'images', label: translateUi(uiLanguage, 'nav.images'), count: imageCount },
+    { id: 'podcasts', label: translateUi(uiLanguage, 'library.podcasts'), count: podcastCount },
     { id: 'genre', label: translateUi(uiLanguage, 'library.genres'), count: genreEntries.length },
     { id: 'untitled', label: translateUi(uiLanguage, 'library.untitledVarious'), count: untitledVariousCount },
     { id: 'all', label: translateUi(uiLanguage, 'library.all'), count: uniqueTracks.length },
     { id: 'notes', label: translateUi(uiLanguage, 'library.notes'), count: totalNotesCount },
   ];
+
+  const displayedPlaylists = useMemo(() => {
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(allPlaylists, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc') {
+      return [...allPlaylists].sort((a, b) =>
+        (a.name || '').localeCompare(b.name || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        })
+      );
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return [...allPlaylists].sort((a, b) =>
+        (b.name || '').localeCompare(a.name || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        })
+      );
+    }
+    return allPlaylists;
+  }, [allPlaylists, subtabSortMode, subtabShuffleSeed]);
 
   const activeTabPlaylist =
     allPlaylists.find((p) => p.id === selectedPlaylistTabId) ?? allPlaylists[0] ?? null;
@@ -1958,17 +2150,31 @@ export function LibraryView({
     if (!activeTabPlaylist) return [];
     // Always display every track stored in the user's playlist so body matches the header count 1-to-1
     const base = activeTabPlaylist.tracks;
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(base, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc' || subtabSortMode === 'alpha-desc') {
+      return sortTracksBySubtabMode(base, subtabSortMode, subtabShuffleSeed, false);
+    }
     return libraryRandomizeOn ? fisherYatesShuffle(base, libraryShuffleSeed) : base;
   }, [
     activeTabPlaylist,
+    subtabSortMode,
+    subtabShuffleSeed,
     libraryRandomizeOn,
     libraryShuffleSeed,
   ]);
 
-  const playableCatalogTracks = useMemo(
-    () => uniqueTracks.filter((t) => !isImageTrack(t)),
-    [uniqueTracks]
-  );
+  const playableCatalogTracks = useMemo(() => {
+    const base = uniqueTracks.filter((t) => !isImageTrack(t));
+    if (subtabSortMode === 'shuffle') {
+      return fisherYatesShuffle(base, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'alpha-asc' || subtabSortMode === 'alpha-desc') {
+      return sortTracksBySubtabMode(base, subtabSortMode, subtabShuffleSeed, false);
+    }
+    return base;
+  }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
 
   // Ordered lookup of all selectable tracks currently visible across active view, playlists & search
   const selectableTrackLookup = useMemo(() => {
@@ -2072,7 +2278,7 @@ export function LibraryView({
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
     };
-  }, [selectedTrackIds, selectionLoopIds, subtab, activePlaylist?.id, selectedPlaylistTabId, visibleCount, filteredTracks.length, songsSort, songsShuffleSeed]);
+  }, [selectedTrackIds, selectionLoopIds, subtab, activePlaylist?.id, selectedPlaylistTabId, visibleCount, filteredTracks.length, subtabSortMode, subtabShuffleSeed]);
 
   // Auto-scrolling rubber-band & sweep multi-selection (Shift+Drag ONLY so normal clicks are never mistaken for drags)
   const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -3647,8 +3853,7 @@ export function LibraryView({
                   <>
                     <Play className="w-3.5 h-3.5 fill-current" />
                     <span>
-                      {libraryRandomizeOn ||
-                      (subtab === 'songs' && !activePlaylist && !selectedArtist && songsSort === 'shuffle')
+                      {libraryRandomizeOn || subtabSortMode === 'shuffle'
                         ? 'Play Shuffled'
                         : 'Play All'}
                     </span>
@@ -3873,76 +4078,142 @@ export function LibraryView({
         </div>
       )}
 
-      {/* Songs sort & shuffle bar when Songs subtab is selected */}
-      {subtab === 'songs' && !activePlaylist && !selectedArtist && (
-        <div className="px-3 sm:px-5 py-2 border-b border-white/[0.05] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              className="flex items-center gap-0.5 bg-[#12141A] p-0.5 rounded-md border border-white/[0.08]"
-              role="group"
-              aria-label="Songs sort order"
+      {/* Universal A–Z, Z–A, and Shuffle order bar across ALL subtabs */}
+      <div className="px-3 sm:px-5 py-1.5 border-b border-white/[0.05] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="flex items-center gap-0.5 bg-[#12141A] p-0.5 rounded-md border border-white/[0.08]"
+            role="group"
+            aria-label="Subtab sort order"
+          >
+            <button
+              type="button"
+              onClick={() => handleSelectSubtabSortMode('alpha-asc')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                subtabSortMode === 'alpha-asc' ||
+                (subtabSortMode === 'default' && (subtab === 'songs' || subtab === 'artists' || subtab === 'albums'))
+                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.04]'
+              }`}
+              title="Sort A–Z"
+              aria-pressed={
+                subtabSortMode === 'alpha-asc' ||
+                (subtabSortMode === 'default' && (subtab === 'songs' || subtab === 'artists' || subtab === 'albums'))
+              }
             >
-              <button
-                type="button"
-                onClick={() =>
-                  setSongsSort((prev) => (prev === 'alpha-asc' ? 'alpha-desc' : 'alpha-asc'))
-                }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium bg-[#E08E45] text-[#0B0C0E] font-semibold transition-colors whitespace-nowrap"
-                title={
-                  songsSort === 'alpha-asc'
-                    ? 'Sorted A–Z (click to reverse to Z–A)'
-                    : 'Sorted Z–A (click to sort A–Z)'
-                }
-              >
-                {songsSort === 'alpha-desc' ? (
-                  <ArrowUpZA className="w-3.5 h-3.5" />
-                ) : (
-                  <ArrowDownAZ className="w-3.5 h-3.5" />
-                )}
-                <span>{songsSort === 'alpha-desc' ? 'Alphabetical (Z–A)' : 'Alphabetical (A–Z)'}</span>
-              </button>
-            </div>
-
-            <span className="text-[11px] font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
-              {filteredTracks.length.toLocaleString()} {filteredTracks.length === 1 ? 'song' : 'songs'}
-              {' · '}
-              {songsSort === 'alpha-desc' ? 'Z–A' : 'A–Z'}
-            </span>
+              <ArrowDownAZ className="w-3.5 h-3.5" />
+              <span>A–Z</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectSubtabSortMode('alpha-desc')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                subtabSortMode === 'alpha-desc'
+                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.04]'
+              }`}
+              title="Sort Z–A"
+              aria-pressed={subtabSortMode === 'alpha-desc'}
+            >
+              <ArrowUpZA className="w-3.5 h-3.5" />
+              <span>Z–A</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectSubtabSortMode('shuffle')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                subtabSortMode === 'shuffle' || (subtabSortMode === 'default' && libraryRandomizeOn)
+                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.04]'
+              }`}
+              title="Shuffle this view (click again to reshuffle)"
+              aria-pressed={subtabSortMode === 'shuffle' || (subtabSortMode === 'default' && libraryRandomizeOn)}
+            >
+              <Shuffle className="w-3.5 h-3.5" />
+              <span>Shuffle</span>
+            </button>
           </div>
 
-          {filteredTracks.length > 0 && (
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  triggerPlayAllWithFeedback(filteredTracks, 'songs-bar-play', {
-                    label: 'Songs',
-                    kind: 'list',
-                  })
-                }
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-all whitespace-nowrap ${
-                  recentlyQueuedKey === 'songs-bar-play'
-                    ? 'bg-emerald-400 text-[#0B0C0E] ring-2 ring-emerald-300/50'
-                    : 'bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]'
-                }`}
-                title={`Play songs in ${songsSort === 'alpha-desc' ? 'Z–A' : 'A–Z'} order`}
-              >
-                {recentlyQueuedKey === 'songs-bar-play' ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Queued</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>Play</span>
-                  </>
-                )}
-              </button>
-            </div>
-          )}
+          <span className="text-[11px] font-mono tabular-nums text-[#6B7280] whitespace-nowrap">
+            {showArtistGrid
+              ? `${artistEntries.length.toLocaleString()} ${artistEntries.length === 1 ? 'artist' : 'artists'}`
+              : showAlbumGrid
+                ? `${allAlbums.length.toLocaleString()} ${allAlbums.length === 1 ? 'album' : 'albums'}`
+                : showPlaylistGrid
+                  ? `${displayedPlaylists.length.toLocaleString()} ${displayedPlaylists.length === 1 ? 'playlist' : 'playlists'} · ${playableCatalogTracks.length.toLocaleString()} tracks`
+                  : showImagesGrid
+                    ? `${imageTracks.length.toLocaleString()} ${imageTracks.length === 1 ? 'image' : 'images'}`
+                    : showNotesView
+                      ? `${notesList.length.toLocaleString()} ${notesList.length === 1 ? 'note' : 'notes'}`
+                      : `${filteredTracks.length.toLocaleString()} ${filteredTracks.length === 1 ? 'track' : 'tracks'}`}
+            {' · '}
+            {subtabSortMode === 'shuffle' || (subtabSortMode === 'default' && libraryRandomizeOn)
+              ? 'Shuffled'
+              : subtabSortMode === 'alpha-desc'
+                ? 'Z–A'
+                : subtabSortMode === 'alpha-asc' ||
+                    (subtabSortMode === 'default' &&
+                      (subtab === 'songs' || subtab === 'artists' || subtab === 'albums'))
+                  ? 'A–Z'
+                  : subtab === 'recent'
+                    ? 'Newest'
+                    : 'Default'}
+          </span>
         </div>
-      )}
+
+        {!showImagesGrid && !showNotesView && (filteredTracks.length > 0 || (showPlaylistGrid && playableCatalogTracks.length > 0)) && (
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const listToPlay = showPlaylistGrid
+                  ? activeTabPlaylistTracks.length > 0
+                    ? activeTabPlaylistTracks
+                    : playableCatalogTracks
+                  : filteredTracks;
+                triggerPlayAllWithFeedback(listToPlay, 'subtab-bar-play', {
+                  label:
+                    selectedAlbum ||
+                    selectedArtist ||
+                    activePlaylist?.name ||
+                    (subtab === 'music' ? 'Music' : subtab),
+                  kind: selectedAlbum
+                    ? 'album'
+                    : selectedArtist
+                      ? 'artist'
+                      : activePlaylist
+                        ? 'playlist'
+                        : 'list',
+                });
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-all whitespace-nowrap ${
+                recentlyQueuedKey === 'subtab-bar-play'
+                  ? 'bg-emerald-400 text-[#0B0C0E] ring-2 ring-emerald-300/50'
+                  : 'bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59]'
+              }`}
+              title={`Play in ${
+                subtabSortMode === 'shuffle'
+                  ? 'shuffled'
+                  : subtabSortMode === 'alpha-desc'
+                    ? 'Z–A'
+                    : 'A–Z'
+              } order`}
+            >
+              {recentlyQueuedKey === 'subtab-bar-play' ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Queued</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>{subtabSortMode === 'shuffle' ? 'Play Shuffled' : 'Play'}</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* Genre filter row when Genre subtab is selected */}
       {subtab === 'genre' && !activePlaylist && !selectedArtist && (
@@ -5074,7 +5345,7 @@ export function LibraryView({
               <>
               <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-3 border-b border-white/[0.07] pb-3">
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
-                {allPlaylists.map((pl) => {
+                {displayedPlaylists.map((pl) => {
                   const isTabActive = activeTabPlaylist?.id === pl.id;
                   const isDragTarget = dragOverPlaylistId === pl.id;
                   const isQueueBound = activeQueuePlaylistId === pl.id;

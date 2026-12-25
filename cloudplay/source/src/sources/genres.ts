@@ -24,7 +24,11 @@ export const CANONICAL_GENRES = [
   'Metal',
   'Pop',
   'Electronic & Dance',
+  'Electronica',
+  'Techno',
+  'House',
   'Ambient',
+  'New Age',
   'Lo-Fi & Chill',
   'Funk & Disco',
   'Folk & Country',
@@ -54,7 +58,7 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   7: 'Hip-Hop & Rap', // Hip-Hop
   8: 'Jazz & Blues', // Jazz
   9: 'Metal', // Metal
-  10: 'Ambient', // New Age
+  10: 'New Age', // New Age
   11: 'Pop', // Oldies
   12: null, // Other
   13: 'Pop', // Pop
@@ -62,14 +66,14 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   15: 'Hip-Hop & Rap', // Rap
   16: 'Reggae & Dub', // Reggae
   17: 'Rock', // Rock
-  18: 'Electronic & Dance', // Techno
+  18: 'Techno', // Techno
   19: 'Electronic & Dance', // Industrial
   20: 'Alternative & Indie', // Alternative
   21: 'Reggae & Dub', // Ska
   22: 'Metal', // Death Metal
   23: null, // Pranks
   24: 'Soundtrack & Score', // Soundtrack
-  25: 'Electronic & Dance', // Euro-Techno
+  25: 'Techno', // Euro-Techno
   26: 'Ambient', // Ambient
   27: 'Lo-Fi & Chill', // Trip-Hop
   28: 'Pop', // Vocal
@@ -78,8 +82,8 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   31: 'Electronic & Dance', // Trance
   32: 'Classical', // Classical
   33: null, // Instrumental (too ambiguous across genres)
-  34: 'Electronic & Dance', // Acid
-  35: 'Electronic & Dance', // House
+  34: 'Techno', // Acid
+  35: 'House', // House
   36: 'Soundtrack & Score', // Game
   37: null, // Sound Clip
   38: 'Gospel & Spiritual', // Gospel
@@ -89,17 +93,17 @@ const ID3V1_GENRE_MAP: Record<number, CanonicalGenre | null> = {
   42: 'R&B & Soul', // Soul
   43: 'Rock', // Punk
   44: 'Ambient', // Space
-  45: 'Ambient', // Meditative
+  45: 'New Age', // Meditative
   46: 'Pop', // Instrumental Pop
   47: 'Rock', // Instrumental Rock
   48: 'Latin & World', // Ethnic
   49: 'Alternative & Indie', // Gothic
   50: 'Alternative & Indie', // Darkwave
-  51: 'Electronic & Dance', // Techno-Industrial
-  52: 'Electronic & Dance', // Electronic
+  51: 'Techno', // Techno-Industrial
+  52: 'Electronica', // Electronic
   53: 'Folk & Country', // Pop-Folk
   54: 'Electronic & Dance', // Eurodance
-  55: 'Ambient', // Dream
+  55: 'New Age', // Dream
   56: 'Rock', // Southern Rock
   57: 'Spoken & Podcast', // Comedy
   58: null, // Cult
@@ -338,14 +342,34 @@ const CANONICAL_GENRE_EXACT_RULES: Array<[RegExp, CanonicalGenre]> = [
     /^(?:rock|classic\s+rock|hard\s+rock|soft\s+rock|rock\s*(?:&|and|n)\s*roll|punk(?:\s+rock)?|pop[\s-]?punk|grunge|psychedelic\s+rock|psych\s+rock|progressive\s+rock|prog\s+rock|garage\s+rock|southern\s+rock|arena\s+rock|glam\s+rock|folk[\s-]?rock|surf\s+rock|stoner\s+rock|art\s+rock|heartland\s+rock|rock\s+music|rock[\s/&]+pop)$/i,
     'Rock',
   ],
-  // Electronic & Dance
+  // Techno (strictly separated from Ambient, House, and Electronica)
   [
-    /^(?:electronic(?:\s+music)?|electronic\s*&\s*dance|electronica|edm|dance(?:\s+music)?|dance[\s/&]+electronic|house(?:\s+music)?|deep\s+house|tech\s+house|progressive\s+house|afro\s+house|electro\s+house|tropical\s+house|future\s+house|acid\s+house|techno|minimal\s+techno|detroit\s+techno|trance|psytrance|dubstep|drum\s*(?:&|and|n)\s*bass|dnb|jungle|idm|electro|synthwave|retrowave|vaporwave|chillstep|future\s+bass|breakbeat|breaks|uk\s+garage|2[\s-]?step|club(?:\s+music)?|rave|hardstyle|industrial|big\s+beat|glitch|bass\s+music|jersey\s+club|eurodance)$/i,
+    /^(?:techno(?:\s+music)?|minimal\s+techno|detroit\s+techno|dub\s+techno|acid\s+techno|ambient\s+techno|hard\s+techno|industrial\s+techno|melodic\s+techno|hypnotic\s+techno|berlin\s+techno|deep\s+techno|raw\s+techno|euro[\s-]?techno|techno[\s-]?industrial|schranz)$/i,
+    'Techno',
+  ],
+  // House (strictly separated from Techno, Ambient, and New Age)
+  [
+    /^(?:house(?:\s+music)?|deep\s+house|tech\s+house|progressive\s+house|afro\s+house|electro\s+house|tropical\s+house|future\s+house|acid\s+house|ambient\s+house|chicago\s+house|organic\s+house|melodic\s+house|micro[\s-]?house|minimal\s+house|soulful\s+house|french\s+house|vocal\s+house|lo[\s-]?fi\s+house|garage\s+house|balearic(?:\s+house)?)$/i,
+    'House',
+  ],
+  // Electronica (sequenced synth, IDM, breakbeat, ambient electronic)
+  [
+    /^(?:electronica|electronic(?:\s+music)?|ambient\s+electronic|ambient\s+dub|idm|intelligent\s+dance\s+music|electro|synthwave|retrowave|vaporwave|chillstep|future\s+bass|breakbeat|breaks|big\s+beat|glitch|braindance|leftfield|psybient|psymbient|psychill|indietronica|folktronica|berlin\s+school|kosmische)$/i,
+    'Electronica',
+  ],
+  // Electronic & Dance (general EDM, trance, DnB, club, dubstep)
+  [
+    /^(?:electronic\s*&\s*dance|edm|dance(?:\s+music)?|dance[\s/&]+electronic|trance|psytrance|dubstep|drum\s*(?:&|and|n)\s*bass|dnb|jungle|uk\s+garage|2[\s-]?step|club(?:\s+music)?|rave|hardstyle|industrial|bass\s+music|jersey\s+club|eurodance|acid)$/i,
     'Electronic & Dance',
   ],
-  // Ambient (standalone category)
+  // New Age (melodic/harmonic healing, spa, meditation, acoustic-atmospheric — strictly separated from Ambient & House)
   [
-    /^(?:ambient(?:\s+music|\s+electronic|\s+dub|\s+techno)?|dark\s+ambient|drone(?:\s+music)?|space(?:\s+music|\s+ambient)?|new\s+age|meditation|meditative|atmospheric|minimalism|soundscape|soundscapes|illbient|psymbient|abstract|sleep(?:\s+music)?|ambient\s*&\s*drone)$/i,
+    /^(?:new[\s-]?age(?:\s+music)?|meditation(?:\s+music)?|meditative|healing(?:\s+music)?|spa(?:\s+music)?|reiki|chakra|yoga(?:\s+music)?|relaxation(?:\s+music)?|mindfulness|wellness|celtic\s+new\s+age|sound\s+bath|singing\s+bowls|zen(?:\s+music)?|therapeutic|nature\s+music)$/i,
+    'New Age',
+  ],
+  // Ambient (true beatless/drone atmospheric — standalone category)
+  [
+    /^(?:ambient(?:\s+music)?|dark\s+ambient|drone(?:\s+music)?|space(?:\s+music|\s+ambient)?|atmospheric|minimalism|soundscape|soundscapes|illbient|abstract|sleep(?:\s+music)?|ambient\s*&\s*drone|lowercase|isolationist|tape\s+loops?)$/i,
     'Ambient',
   ],
   // Lo-Fi & Chill

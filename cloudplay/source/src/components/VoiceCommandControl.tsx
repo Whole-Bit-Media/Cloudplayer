@@ -303,7 +303,7 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
             </div>
           ) : (
             <span className="text-[#9CA3AF] truncate">
-              Say “play…”, “search for…”, “fade out”, “fade in”, “skip”, “back”, “fwd”
+              Say “play album…”, “title track…”, “shuffle”, “loop”, “genre techno”, “exclude”, “snap left”, “glass mode”
             </span>
           )}
         </div>

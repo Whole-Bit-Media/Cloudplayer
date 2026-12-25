@@ -541,3 +541,184 @@ export function findBestVoicePlaylistMatch(
   }
   return best;
 }
+
+export interface VoiceAlbumMatchResult {
+  album: string;
+  artist: string;
+  tracks: Track[];
+  score: number;
+  matchedQuery: string;
+}
+
+/**
+ * Matches spoken album names (e.g. "play entire album Selected Ambient Works",
+ * "play full album Dark Side of the Moon", "queue album Discovery") and returns
+ * every playable track on the best-matching album in natural order.
+ */
+export function findBestVoiceAlbumMatch(
+  tracks: Track[],
+  queries: string[]
+): VoiceAlbumMatchResult | null {
+  const uniqueQueries: string[] = [];
+  const seenQ = new Set<string>();
+  for (const rawQ of queries) {
+    const cleaned = cleanSpokenSongQuery(rawQ)
+      .replace(/^(?:the\s+)?(?:entire|whole|full|complete)\s+album\s+/i, '')
+      .replace(/^album\s+/i, '')
+      .replace(/\s+album$/i, '')
+      .trim();
+    const key = cleaned.toLowerCase();
+    if (cleaned && !seenQ.has(key)) {
+      seenQ.add(key);
+      uniqueQueries.push(cleaned);
+    }
+  }
+  if (uniqueQueries.length === 0 || tracks.length === 0) return null;
+
+  const albumMap = new Map<string, { album: string; artist: string; tracks: Track[] }>();
+  for (const t of tracks) {
+    if (t.mediaKind === 'image') continue;
+    const alb = (t.album || '').trim();
+    if (!alb || /^(singles\s*&\s*loose\s*tracks|local\s*imports|unknown\s*album|listening\s*history)$/i.test(alb)) {
+      continue;
+    }
+    const key = alb.toLowerCase();
+    let entry = albumMap.get(key);
+    if (!entry) {
+      entry = { album: alb, artist: (t.artist || 'Unknown Artist').trim(), tracks: [] };
+      albumMap.set(key, entry);
+    }
+    entry.tracks.push(t);
+  }
+
+  let best: VoiceAlbumMatchResult | null = null;
+  for (const entry of albumMap.values()) {
+    const albumF = buildIndexedField(entry.album);
+    const artistF = buildIndexedField(entry.artist);
+    if (!albumF.spoken) continue;
+
+    for (let qi = 0; qi < uniqueQueries.length; qi++) {
+      const q = uniqueQueries[qi];
+      const bySplit = q.match(/^(.+?)\s+by\s+(.+)$/i);
+      const qAlbumPart = bySplit ? bySplit[1].trim() : q;
+      const qArtistPart = bySplit ? bySplit[2].trim() : '';
+
+      const normAlb = normalizeSpokenForms(normalizeSearchText(qAlbumPart));
+      if (!normAlb) continue;
+      const compactAlb = normAlb.replace(/\s+/g, '');
+      const phonAlb = phoneticKey(compactAlb);
+
+      let score = 0;
+      if (albumF.spoken === normAlb || albumF.compact === compactAlb) {
+        score = 220;
+      } else if (phonAlb.length >= 3 && albumF.phoneticCompact === phonAlb) {
+        score = 175;
+      } else if (
+        compactAlb.length >= 4 &&
+        albumF.compact.length >= 4 &&
+        levenshtein(compactAlb, albumF.compact, 2) <= (compactAlb.length >= 8 ? 2 : 1)
+      ) {
+        score = 160;
+      } else if (normAlb.length >= 3 && albumF.spoken.includes(normAlb)) {
+        score = 135;
+      } else {
+        const qTokens = normAlb.split(/\s+/).filter((t) => t.length > 1);
+        if (qTokens.length > 0) {
+          let hits = 0;
+          for (const qt of qTokens) {
+            const qp = phoneticKey(qt);
+            if (
+              albumF.tokens.some(
+                (at) =>
+                  at === qt ||
+                  at.startsWith(qt) ||
+                  (qp.length >= 2 && phoneticKey(at) === qp)
+              )
+            ) {
+              hits += 1;
+            }
+          }
+          const ratio = hits / qTokens.length;
+          if (ratio >= 0.6) {
+            score = Math.round(95 + ratio * 55);
+          }
+        }
+      }
+
+      if (score > 0 && qArtistPart) {
+        const normArt = normalizeSpokenForms(normalizeSearchText(qArtistPart));
+        if (normArt && (artistF.spoken.includes(normArt) || normArt.includes(artistF.spoken))) {
+          score += 45;
+        }
+      }
+
+      // Bonus for multi-track albums and primary speech alternative
+      if (score > 0) {
+        if (entry.tracks.length > 1) score += 8;
+        if (qi === 0) score += 3;
+      }
+
+      if (score >= 95 && (!best || score > best.score)) {
+        best = {
+          album: entry.album,
+          artist: entry.artist,
+          tracks: entry.tracks,
+          score,
+          matchedQuery: q,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Strictly finds the best single/title track match (emphasizing exact/fuzzy song title
+ * over album name, so "play title track <name>" plays only that song rather than the album).
+ */
+export function findBestVoiceTitleTrackMatch(
+  tracks: Track[],
+  queries: string[]
+): VoiceTrackMatchResult | null {
+  const cleanedQueries = queries
+    .map((q) =>
+      cleanSpokenSongQuery(q)
+        .replace(/^(?:the\s+)?(?:title\s+track|single\s+track|track\s+only|song\s+only|only)\s+/i, '')
+        .replace(/\s+(?:title\s+track|track\s+only|song\s+only|only)$/i, '')
+        .trim()
+    )
+    .filter(Boolean);
+
+  if (cleanedQueries.length === 0 || tracks.length === 0) return null;
+
+  const candidates = findBestVoiceTrackMatches(tracks, cleanedQueries, 20);
+  if (candidates.length === 0) return null;
+
+  // Prefer tracks whose TITLE itself directly matches the query (not just matching via album name)
+  let best = candidates[0];
+  let bestAdj = -1;
+  for (const cand of candidates) {
+    const titleF = buildIndexedField(cand.track.title || '');
+    const albumF = buildIndexedField(cand.track.album || '');
+    let adj = cand.score;
+    for (const q of cleanedQueries) {
+      const norm = normalizeSpokenForms(normalizeSearchText(q));
+      if (!norm) continue;
+      if (titleF.spoken === norm || titleF.compact === norm.replace(/\s+/g, '')) {
+        adj += 90;
+      } else if (titleF.spoken.includes(norm)) {
+        adj += 45;
+      }
+      if (titleF.spoken === albumF.spoken && titleF.spoken.includes(norm)) {
+        adj += 20; // Genuine title track of the album
+      }
+    }
+    if (adj > bestAdj) {
+      bestAdj = adj;
+      best = cand;
+    }
+  }
+  return best;
+}
+

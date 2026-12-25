@@ -1,4 +1,5 @@
 import { IAudioEngine } from './audio/types';
+import { resolveTrackSonicClassification, SonicTrackType } from './audio/sonicClassifier';
 import { YouTubeDeckController } from './audio/youtubeDeck';
 import { PlayMode, PlayQueue, QueueSnapshot, RepeatMode } from './queue/queue';
 import { isQueueMusicTrack, isTrackImage, isTrackVideo } from './sources/genres';
@@ -61,6 +62,9 @@ export class CloudPlayer {
   private queuePersistenceReady = false;
   private lastQueuePersistAt = 0;
   private wasAudioPlaying = false;
+  private excludedTrackIds = new Set<string>();
+  private excludedArtistKeys = new Set<string>();
+  private excludedSonicTypes = new Set<SonicTrackType>();
 
   constructor(
     readonly audio: IAudioEngine,
@@ -323,6 +327,123 @@ export class CloudPlayer {
     return res.removedCount;
   }
 
+  private normalizeExclusionKey(value?: string): string {
+    return (value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  isTrackExcludedFromQueue(track: Track): boolean {
+    if (this.excludedTrackIds.has(track.id)) return true;
+    if (this.excludedArtistKeys.size > 0) {
+      const ak = this.normalizeExclusionKey(track.artist);
+      if (ak && this.excludedArtistKeys.has(ak)) return true;
+    }
+    if (this.excludedSonicTypes.size > 0) {
+      const cls = resolveTrackSonicClassification(track, true);
+      if (this.excludedSonicTypes.has(cls.type)) return true;
+    }
+    return false;
+  }
+
+  async excludeTrackFromQueue(
+    trackId: string,
+    options?: { advanceIfCurrent?: boolean }
+  ): Promise<{ excluded: boolean; skippedToNext: boolean }> {
+    if (!trackId) return { excluded: false, skippedToNext: false };
+    this.excludedTrackIds.add(trackId);
+    const snap = this.queue.getSnapshot();
+    const isCurrent = snap.current?.id === trackId;
+
+    // Purge from upNext/manualQueue/selectionLoop immediately
+    this.queue.removeTracksByIds([trackId], { includeCurrent: false });
+
+    let skippedToNext = false;
+    if (isCurrent && options?.advanceIfCurrent !== false) {
+      if (this.queue.hasNext({ isAutoAdvance: false, suppressLoop: this.jamLoopLocked })) {
+        await this.next(false);
+        skippedToNext = true;
+      } else {
+        this.queue.removeTrackById(trackId);
+        this.stopPlayback();
+      }
+    }
+    this.syncDeckLoopState();
+    this.persistQueueState(true);
+    this.notify();
+    return { excluded: true, skippedToNext };
+  }
+
+  excludeArtistFromQueue(artistQuery: string): { artistLabel: string; removedCount: number } {
+    const needle = this.normalizeExclusionKey(artistQuery);
+    if (!needle) return { artistLabel: artistQuery, removedCount: 0 };
+
+    // Resolve exact artist name(s) matching the query in catalog or queue
+    const matchedKeys = new Set<string>([needle]);
+    let resolvedLabel = artistQuery.trim();
+    const snap = this.queue.getSnapshot();
+    const pool = [...this.allTracks, ...snap.upNext, ...(snap.current ? [snap.current] : [])];
+    for (const t of pool) {
+      const ak = this.normalizeExclusionKey(t.artist);
+      if (ak && (ak === needle || ak.includes(needle) || needle.includes(ak))) {
+        matchedKeys.add(ak);
+        if (resolvedLabel.toLowerCase() === needle) {
+          resolvedLabel = t.artist;
+        }
+      }
+    }
+    for (const k of matchedKeys) {
+      this.excludedArtistKeys.add(k);
+    }
+
+    const idsToRemove = [
+      ...snap.upNext,
+      ...snap.manualQueue,
+    ]
+      .filter((t) => matchedKeys.has(this.normalizeExclusionKey(t.artist)))
+      .map((t) => t.id);
+
+    const removedCount = this.removeTracksFromQueue(idsToRemove, { includeCurrent: false });
+    this.notify();
+    return { artistLabel: resolvedLabel, removedCount };
+  }
+
+  excludeGenreFromQueue(sonicType: SonicTrackType): { removedCount: number } {
+    if (sonicType === 'all') return { removedCount: 0 };
+    this.excludedSonicTypes.add(sonicType);
+    const snap = this.queue.getSnapshot();
+    const idsToRemove = [...snap.upNext, ...snap.manualQueue]
+      .filter((t) => resolveTrackSonicClassification(t, true).type === sonicType)
+      .map((t) => t.id);
+    const removedCount = this.removeTracksFromQueue(idsToRemove, { includeCurrent: false });
+    this.notify();
+    return { removedCount };
+  }
+
+  excludeMatchingTracksFromQueue(tracks: Track[]): number {
+    if (tracks.length === 0) return 0;
+    const ids = tracks.map((t) => t.id);
+    for (const id of ids) {
+      this.excludedTrackIds.add(id);
+    }
+    const removed = this.removeTracksFromQueue(ids, { includeCurrent: false });
+    this.notify();
+    return removed;
+  }
+
+  clearQueueExclusions(): number {
+    const count =
+      this.excludedTrackIds.size + this.excludedArtistKeys.size + this.excludedSonicTypes.size;
+    if (count === 0) return 0;
+    this.excludedTrackIds.clear();
+    this.excludedArtistKeys.clear();
+    this.excludedSonicTypes.clear();
+    this.notify();
+    return count;
+  }
+
+  getQueueExclusionCount(): number {
+    return this.excludedTrackIds.size + this.excludedArtistKeys.size + this.excludedSonicTypes.size;
+  }
+
   persistQueueState(force = false): void {
     if (!this.queuePersistenceReady) return;
     const now = performance.now();
@@ -376,9 +497,10 @@ export class CloudPlayer {
   getActivePool(): Track[] {
     const cur = this.queue.getSnapshot().current;
     const isVideoSession = Boolean(cur && this.isAnyVideoTrack(cur) && this.isPrimaryVideoActive());
-    const playable = isVideoSession
+    const playable = (isVideoSession
       ? this.allTracks.filter((t) => isTrackVideo(t))
-      : this.allTracks.filter((t) => isQueueMusicTrack(t));
+      : this.allTracks.filter((t) => isQueueMusicTrack(t))
+    ).filter((t) => !this.isTrackExcludedFromQueue(t));
     if (this.queue.getMode() === 'sources') {
       return playable.filter((t) => this.enabledSourceIds.has(t.sourceId));
     }

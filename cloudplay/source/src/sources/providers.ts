@@ -266,6 +266,9 @@ export class LocalFileProvider implements MusicSourceProvider {
   private enrichmentGen = 0;
   private inFlightFolderCrawls = new Map<string, Promise<string | null>>();
   private emptyFolderCrawls = new Set<string>();
+  private periodicCrawlTimer: number | null = null;
+  private periodicCrawlKickoffTimer: number | null = null;
+  private periodicCrawlRunning = false;
 
   private cacheImageObjectUrl(id: string, url: string): string {
     const existing = this.imageObjectUrls.get(id);
@@ -947,6 +950,75 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   /**
+   * Starts a gentle periodic background crawler that discovers local folder & embedded
+   * imagery in small batches (strictly zero-prompt) so album art fills in automatically
+   * even when the user hasn't searched or opened an album yet.
+   */
+  startPeriodicArtworkCrawler(intervalMs = 45_000): void {
+    if (typeof window === 'undefined') return;
+    if (this.periodicCrawlKickoffTimer === null) {
+      this.periodicCrawlKickoffTimer = window.setTimeout(() => {
+        this.periodicCrawlKickoffTimer = null;
+        void this.runPeriodicArtworkBatch(8);
+      }, 6500);
+    }
+    if (this.periodicCrawlTimer !== null) return;
+    this.periodicCrawlTimer = window.setInterval(() => {
+      void this.runPeriodicArtworkBatch(8);
+    }, Math.max(15_000, intervalMs));
+  }
+
+  stopPeriodicArtworkCrawler(): void {
+    if (typeof window === 'undefined') return;
+    if (this.periodicCrawlKickoffTimer !== null) {
+      window.clearTimeout(this.periodicCrawlKickoffTimer);
+      this.periodicCrawlKickoffTimer = null;
+    }
+    if (this.periodicCrawlTimer !== null) {
+      window.clearInterval(this.periodicCrawlTimer);
+      this.periodicCrawlTimer = null;
+    }
+  }
+
+  private async runPeriodicArtworkBatch(maxFoldersPerTick = 8): Promise<number> {
+    if (this.periodicCrawlRunning) return 0;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return 0;
+    if (this.tracks.length === 0) return 0;
+
+    // Gather up to `maxFoldersPerTick` distinct un-imaged local music folders/albums not yet marked empty
+    const targets: Track[] = [];
+    const seenCrawlKeys = new Set<string>();
+    for (const track of this.tracks) {
+      if (track.sourceId !== 'local' || track.mediaKind === 'image' || track.artworkUrl) continue;
+      const cacheKey = getTrackArtworkCacheKey(track);
+      const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
+      const crawlKey = `${cacheKey}::${folderPath.toLowerCase()}`;
+      if (seenCrawlKeys.has(crawlKey) || this.emptyFolderCrawls.has(crawlKey)) continue;
+      seenCrawlKeys.add(crawlKey);
+      targets.push(track);
+      if (targets.length >= maxFoldersPerTick) break;
+    }
+
+    if (targets.length === 0) return 0;
+
+    this.periodicCrawlRunning = true;
+    let found = 0;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') break;
+        const url = await this.crawlFolderArtworkForTrack(targets[i]);
+        if (url) found += 1;
+        if (i + 1 < targets.length) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 28));
+        }
+      }
+    } finally {
+      this.periodicCrawlRunning = false;
+    }
+    return found;
+  }
+
+  /**
    * Non-blocking background pass that reads embedded ID3/MP4/FLAC tags AND silently crawls
    * embedded + folder cover artwork from local audio files/handles (never prompting for
    * permissions), caching thumbnails into the dedicated CloudPlay folder for instant retrieval.
@@ -1136,6 +1208,7 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   disconnect(): void {
+    this.stopPeriodicArtworkCrawler();
     for (const url of this.imageObjectUrls.values()) {
       URL.revokeObjectURL(url);
     }
@@ -1236,6 +1309,8 @@ export class LocalFileProvider implements MusicSourceProvider {
       void this.hydrateCachedArtworkUrls();
       // 2. Silently crawl any remaining un-cached local artwork & tags in paced batches
       this.enrichTracksInBackground([...this.tracks]);
+      // 3. Keep a gentle periodic artwork crawler running so imagery fills in automatically over time
+      this.startPeriodicArtworkCrawler();
     }
 
     return { trackCount: restored, folderCount: folders.length };
@@ -1320,6 +1395,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       this.emptyFolderCrawls.clear();
       // Enrich embedded ID3 / MP4 / FLAC tags sequentially in paced batches to prevent parallel ArrayBuffer spikes
       this.enrichTracksInBackground(added);
+      this.startPeriodicArtworkCrawler();
     }
     return { added, skippedDuplicates };
   }
@@ -1428,7 +1504,9 @@ export class LocalFileProvider implements MusicSourceProvider {
       void savePersistedTracks(toPersist);
     }
     if (added.length > 0) {
+      this.emptyFolderCrawls.clear();
       this.enrichTracksInBackground(added);
+      this.startPeriodicArtworkCrawler();
     }
     return { added, skippedDuplicates };
   }
@@ -1516,6 +1594,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     if (added.length > 0) {
       this.emptyFolderCrawls.clear();
       this.enrichTracksInBackground(added);
+      this.startPeriodicArtworkCrawler();
     }
     return deduplicateTracks(added);
   }
@@ -1545,6 +1624,9 @@ export class LocalFileProvider implements MusicSourceProvider {
         if (next !== 'granted') {
           throw new Error('Read permission was declined for this local music folder.');
         }
+        // Newly granted folder permission unlocks sibling artwork crawling on the next periodic sweep!
+        this.emptyFolderCrawls.clear();
+        this.startPeriodicArtworkCrawler();
       }
     }
   }

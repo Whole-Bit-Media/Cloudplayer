@@ -73,6 +73,7 @@ export type UiTranslationKey =
   | 'lang.translatedTag'
   | 'lang.translating'
   | 'lang.showOriginal'
+  | 'library.music'
   | 'library.songs'
   | 'library.albums'
   | 'library.artists'
@@ -137,6 +138,7 @@ const EN: TranslationDict = {
   'lang.translatedTag': 'Translated',
   'lang.translating': 'Translating…',
   'lang.showOriginal': 'Original',
+  'library.music': 'Music',
   'library.songs': 'Songs',
   'library.albums': 'Albums',
   'library.artists': 'Artists',
@@ -204,6 +206,7 @@ const ES: TranslationDict = {
   'library.albums': 'Álbumes',
   'library.artists': 'Artistas',
   'library.genres': 'Géneros',
+  'library.music': 'Música',
   'library.playlists': 'Listas',
   'library.videos': 'Videos',
   'library.recentlyAdded': 'Recientes',
@@ -267,6 +270,7 @@ const FR: TranslationDict = {
   'library.albums': 'Albums',
   'library.artists': 'Artistes',
   'library.genres': 'Genres',
+  'library.music': 'Musique',
   'library.playlists': 'Playlists',
   'library.videos': 'Vidéos',
   'library.recentlyAdded': 'Ajouts Récents',
@@ -330,6 +334,7 @@ const DE: TranslationDict = {
   'library.albums': 'Alben',
   'library.artists': 'Künstler',
   'library.genres': 'Genres',
+  'library.music': 'Musik',
   'library.playlists': 'Playlists',
   'library.videos': 'Videos',
   'library.recentlyAdded': 'Zuletzt Hinzugefügt',
@@ -393,6 +398,7 @@ const PT: TranslationDict = {
   'library.albums': 'Álbuns',
   'library.artists': 'Artistas',
   'library.genres': 'Gêneros',
+  'library.music': 'Música',
   'library.playlists': 'Playlists',
   'library.videos': 'Vídeos',
   'library.recentlyAdded': 'Recentes',
@@ -456,6 +462,7 @@ const JA: TranslationDict = {
   'library.albums': 'アルバム',
   'library.artists': 'アーティスト',
   'library.genres': 'ジャンル',
+  'library.music': '音楽',
   'library.playlists': 'プレイリスト',
   'library.videos': '動画',
   'library.recentlyAdded': '最近の追加',
@@ -519,6 +526,7 @@ const KO: TranslationDict = {
   'library.albums': '앨범',
   'library.artists': '아티스트',
   'library.genres': '장르',
+  'library.music': '음악',
   'library.playlists': '플레이리스트',
   'library.videos': '동영상',
   'library.recentlyAdded': '최근 추가됨',
@@ -582,6 +590,7 @@ const ZH: TranslationDict = {
   'library.albums': '专辑',
   'library.artists': '艺人',
   'library.genres': '流派',
+  'library.music': '音乐',
   'library.playlists': '歌单',
   'library.videos': '视频',
   'library.recentlyAdded': '最近添加',
@@ -645,6 +654,7 @@ const IT: TranslationDict = {
   'library.albums': 'Album',
   'library.artists': 'Artisti',
   'library.genres': 'Generi',
+  'library.music': 'Musica',
   'library.playlists': 'Playlist',
   'library.videos': 'Video',
   'library.recentlyAdded': 'Aggiunti di Recente',
@@ -708,6 +718,7 @@ const AR: TranslationDict = {
   'library.albums': 'الألبومات',
   'library.artists': 'الفنانون',
   'library.genres': 'الأنواع',
+  'library.music': 'الموسيقى',
   'library.playlists': 'قوائم التشغيل',
   'library.videos': 'الفيديو',
   'library.recentlyAdded': 'أُضيف مؤخراً',

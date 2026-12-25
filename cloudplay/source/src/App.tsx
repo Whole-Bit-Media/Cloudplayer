@@ -67,6 +67,7 @@ import {
   formatAllowedTypesLabel,
   LiveSonicSampler,
   loadLibraryRandomizerPrefs,
+  matchSpokenGenreToSonicType,
   saveLibraryRandomizerPrefs,
   SONIC_TYPE_OPTIONS,
   SonicTrackType,
@@ -116,7 +117,9 @@ import {
   type VoiceCommandAction,
 } from './voice/voiceCommands';
 import {
+  findBestVoiceAlbumMatch,
   findBestVoicePlaylistMatch,
+  findBestVoiceTitleTrackMatch,
   findBestVoiceTrackMatches,
 } from './voice/voiceMatch';
 import {
@@ -160,6 +163,7 @@ import { YouTubeDock } from './components/YouTubeDock';
 import {
   getFileManagerInfo,
   revealLocalPathInFileManager,
+  snapNativeWindowEdge,
   WindowSnapEdge,
 } from './utils/tauriWindow';
 import { parseAndMatchPlaylist } from './importer/playlistParser';
@@ -5028,20 +5032,40 @@ export default function App() {
     catalog,
     savedPlaylists,
     queueUpNext: queueSnap.upNext,
+    queueMode: queueSnap.mode,
+    repeatMode: queueSnap.repeatMode,
     timePos,
     audioSnap,
     sourceFilterId,
+    selectedArtist,
+    selectedAlbum,
+    socialSettings,
+    compactChameleon,
+    sidebarRandomizerPrefs,
+    applySonicPrefs: null as
+      | ((nextAllowedTypes: SpecificSonicTrackType[], nextUseSonic: boolean) => void)
+      | null,
+    enterReducedChameleon: null as (() => void) | null,
+    exitChameleonToFullUi: null as (() => void) | null,
   });
   voiceStateRef.current = {
+    ...voiceStateRef.current,
     currentTrack,
     effectivePlaying,
     displayedTracks,
     catalog,
     savedPlaylists,
     queueUpNext: queueSnap.upNext,
+    queueMode: queueSnap.mode,
+    repeatMode: queueSnap.repeatMode,
     timePos,
     audioSnap,
     sourceFilterId,
+    selectedArtist,
+    selectedAlbum,
+    socialSettings,
+    compactChameleon,
+    sidebarRandomizerPrefs,
   };
 
   const isAutoplayBlockedErr = (err: unknown): boolean => {
@@ -5343,9 +5367,393 @@ export default function App() {
           showNotice(`Voice: Volume ${Math.round(nextVol * 100)}%`, 'info');
           break;
         }
+        case 'set_shuffle': {
+          const targetMode: PlayMode =
+            action.mode === 'on'
+              ? 'random'
+              : action.mode === 'off'
+                ? 'playlist'
+                : action.mode === 'sources'
+                  ? 'sources'
+                  : st.queueMode === 'random'
+                    ? 'playlist'
+                    : 'random';
+          player.setMode(targetMode);
+          const modeLabel =
+            targetMode === 'random'
+              ? 'Shuffle ON'
+              : targetMode === 'sources'
+                ? 'All Sources Shuffle'
+                : 'Shuffle OFF (In Order)';
+          showNotice(`Voice: ${modeLabel}`, 'info');
+          break;
+        }
+        case 'set_loop': {
+          if (action.mode === 'off') {
+            handleSetRepeatMode('off');
+            showNotice('Voice: Loop OFF', 'info');
+          } else if (action.mode === 'one') {
+            handleSetRepeatMode('one');
+            showNotice('Voice: Loop One (current track)', 'info');
+          } else if (action.mode === 'all') {
+            handleSetRepeatMode('all');
+            showNotice('Voice: Loop All', 'info');
+          } else if (action.mode === 'forever') {
+            if (st.repeatMode === 'off') handleSetRepeatMode('all');
+            handleSetLoopCount(0);
+            showNotice('Voice: Loop Forever (∞)', 'info');
+          } else if (action.mode === 'count') {
+            const count = Math.max(1, Math.min(99, action.count ?? 2));
+            if (st.repeatMode === 'off') handleSetRepeatMode('all');
+            handleSetLoopCount(count);
+            showNotice(`Voice: Loop ${count}×`, 'info');
+          } else {
+            const nextMode: RepeatMode =
+              st.repeatMode === 'off' ? 'all' : st.repeatMode === 'all' ? 'one' : 'off';
+            handleSetRepeatMode(nextMode);
+            showNotice(
+              `Voice: Loop ${nextMode === 'off' ? 'OFF' : nextMode === 'one' ? 'One' : 'All'}`,
+              'info'
+            );
+          }
+          break;
+        }
+        case 'set_genre': {
+          if (!action.genreQuery) {
+            st.applySonicPrefs?.([], true);
+            showNotice('Voice: Genre filter cleared — All Music', 'info');
+            break;
+          }
+          const matched = matchSpokenGenreToSonicType(action.genreQuery);
+          if (!matched) {
+            showNotice(`Voice: Didn't recognize genre "${action.genreQuery}". Try Ambient, New Age, Electronica, Techno, or House.`, 'warning');
+            break;
+          }
+          if (matched.type === 'all') {
+            st.applySonicPrefs?.([], true);
+            showNotice('Voice: Genre filter cleared — All Music', 'info');
+          } else {
+            st.applySonicPrefs?.([matched.type], true);
+            showNotice(`Voice: Genre set to ${matched.label} (True Sonic Detection ON)`, 'info');
+          }
+          break;
+        }
+        case 'play_album':
+        case 'queue_album': {
+          const playableCatalog = st.catalog.filter((t) => t.mediaKind !== 'image');
+          let albumTracks: Track[] = [];
+          let albumTitle = '';
+          let albumArtist = '';
+
+          if (action.query && action.query.trim()) {
+            const queries =
+              action.alternatives && action.alternatives.length > 0
+                ? action.alternatives
+                : [action.query];
+            const albMatch = findBestVoiceAlbumMatch(playableCatalog, queries);
+            if (albMatch) {
+              albumTracks = albMatch.tracks;
+              albumTitle = albMatch.album;
+              albumArtist = albMatch.artist;
+            }
+          } else {
+            const refAlbum = (st.selectedAlbum || st.currentTrack?.album || '').trim();
+            if (refAlbum && !/^(singles\s*&\s*loose\s*tracks|local\s*imports|unknown\s*album)$/i.test(refAlbum)) {
+              const lowerAlb = refAlbum.toLowerCase();
+              albumTracks = playableCatalog.filter(
+                (t) => (t.album || '').trim().toLowerCase() === lowerAlb
+              );
+              albumTitle = refAlbum;
+              albumArtist = albumTracks[0]?.artist || st.currentTrack?.artist || 'Unknown Artist';
+            }
+          }
+
+          if (albumTracks.length === 0) {
+            showNotice(
+              action.query
+                ? `Voice: Could not find album "${action.query}".`
+                : 'Voice: No active album found to play in full.',
+              'warning'
+            );
+            break;
+          }
+
+          if (action.type === 'queue_album') {
+            for (let i = albumTracks.length - 1; i >= 0; i--) {
+              player.queueUpNext(albumTracks[i]);
+            }
+            showNotice(
+              `Voice: Queued entire album "${albumTitle}" (${albumTracks.length} tracks)`,
+              'info'
+            );
+          } else {
+            handleVisitArtist(albumArtist, albumTitle);
+            showNotice(
+              `Voice: Playing entire album "${albumTitle}" (${albumTracks.length} tracks)`,
+              'info'
+            );
+            void player.playTrackList(albumTracks, 0, { rethrowAutoplayError: true }).catch((err) => {
+              if (isAutoplayBlockedErr(err)) {
+                setVoiceBlockedPrompt({
+                  label: `Tap to play album "${albumTitle}"`,
+                  onRetry: () => {
+                    engine.unlockFromUserGesture?.();
+                    setVoiceBlockedPrompt(null);
+                    void player.playTrackList(albumTracks, 0);
+                  },
+                });
+              }
+            });
+          }
+          break;
+        }
+        case 'play_title_track': {
+          const playableCatalog = st.catalog.filter((t) => t.mediaKind !== 'image');
+          let chosen: Track | null = null;
+
+          if (action.query && action.query.trim()) {
+            const queries =
+              action.alternatives && action.alternatives.length > 0
+                ? action.alternatives
+                : [action.query];
+            const titleMatch = findBestVoiceTitleTrackMatch(playableCatalog, queries);
+            chosen = titleMatch?.track ?? null;
+          } else {
+            const refAlbum = (st.selectedAlbum || st.currentTrack?.album || '').trim();
+            if (refAlbum) {
+              const lowerAlb = refAlbum.toLowerCase();
+              const sameAlbum = playableCatalog.filter(
+                (t) => (t.album || '').trim().toLowerCase() === lowerAlb
+              );
+              chosen =
+                sameAlbum.find((t) => (t.title || '').trim().toLowerCase() === lowerAlb) ??
+                sameAlbum.find((t) => (t.title || '').toLowerCase().includes(lowerAlb)) ??
+                st.currentTrack ??
+                sameAlbum[0] ??
+                null;
+            } else {
+              chosen = st.currentTrack;
+            }
+          }
+
+          if (!chosen) {
+            showNotice(
+              action.query
+                ? `Voice: Could not find title track "${action.query}".`
+                : 'Voice: No active album title track found.',
+              'warning'
+            );
+            break;
+          }
+          // Play strictly this single/title track without replacing the queue with the full album
+          player.queue.bumpAndPlayNow(chosen);
+          triggerPlayTrack(chosen, 'Voice: Playing title track only —');
+          break;
+        }
+        case 'exclude_queue': {
+          if (action.scope === 'clear_exclusions') {
+            const cleared = player.clearQueueExclusions();
+            showNotice(
+              cleared > 0
+                ? `Voice: Cleared ${cleared} queue exclusion ${cleared === 1 ? 'rule' : 'rules'}`
+                : 'Voice: No active queue exclusions to clear',
+              'info'
+            );
+            break;
+          }
+          if (action.scope === 'clear_queue') {
+            player.clearQueue();
+            showNotice('Voice: Cleared upcoming queue', 'info');
+            break;
+          }
+          if (action.scope === 'current') {
+            if (!st.currentTrack) {
+              showNotice('Voice: No active track to exclude from queue.', 'warning');
+              break;
+            }
+            const excludedTitle = st.currentTrack.title;
+            void player.excludeTrackFromQueue(st.currentTrack.id, { advanceIfCurrent: true }).then(() => {
+              showNotice(`Voice: Excluded "${excludedTitle}" from queue`, 'info');
+            });
+            break;
+          }
+          if (action.scope === 'artist') {
+            const targetArtist = (action.target || st.currentTrack?.artist || '').trim();
+            if (!targetArtist) {
+              showNotice('Voice: Specify an artist or play a track to exclude its artist.', 'warning');
+              break;
+            }
+            const { artistLabel, removedCount } = player.excludeArtistFromQueue(targetArtist);
+            if (
+              st.currentTrack &&
+              st.currentTrack.artist.trim().toLowerCase().includes(targetArtist.toLowerCase())
+            ) {
+              void player.next(false);
+            }
+            showNotice(
+              `Voice: Excluded artist "${artistLabel}" from queue (${removedCount} removed)`,
+              'info'
+            );
+            break;
+          }
+          if (action.scope === 'genre' && action.target) {
+            const genreHit = matchSpokenGenreToSonicType(action.target);
+            if (genreHit && genreHit.type !== 'all') {
+              const { removedCount } = player.excludeGenreFromQueue(genreHit.type);
+              showNotice(
+                `Voice: Excluded ${genreHit.label} from queue (${removedCount} removed)`,
+                'info'
+              );
+            } else {
+              showNotice(`Voice: Unrecognized genre "${action.target}" to exclude.`, 'warning');
+            }
+            break;
+          }
+          if (action.scope === 'query' && action.target) {
+            const genreHit = matchSpokenGenreToSonicType(action.target);
+            if (genreHit && genreHit.type !== 'all') {
+              const { removedCount } = player.excludeGenreFromQueue(genreHit.type);
+              showNotice(
+                `Voice: Excluded ${genreHit.label} from queue (${removedCount} removed)`,
+                'info'
+              );
+              break;
+            }
+            const trackHits = findBestVoiceTrackMatches(st.catalog, [action.target], 5);
+            if (trackHits.length > 0) {
+              const top = trackHits[0].track;
+              void player.excludeTrackFromQueue(top.id, { advanceIfCurrent: true }).then(() => {
+                showNotice(`Voice: Excluded "${top.title}" from queue`, 'info');
+              });
+            } else {
+              const { artistLabel, removedCount } = player.excludeArtistFromQueue(action.target);
+              showNotice(
+                `Voice: Excluded "${artistLabel}" from queue (${removedCount} removed)`,
+                'info'
+              );
+            }
+          }
+          break;
+        }
+        case 'ui_mode': {
+          switch (action.mode) {
+            case 'split':
+              setLibraryViewLayout('split');
+              try {
+                localStorage.setItem('fazer_library_layout_v1', 'split');
+              } catch {
+                // Ignore storage quota errors
+              }
+              setActiveTab('library');
+              showNotice('Voice: Split Library layout', 'info');
+              break;
+            case 'classic':
+              setLibraryViewLayout('classic');
+              try {
+                localStorage.setItem('fazer_library_layout_v1', 'classic');
+              } catch {
+                // Ignore storage quota errors
+              }
+              setActiveTab('library');
+              showNotice('Voice: Classic Library layout', 'info');
+              break;
+            case 'glass_on':
+              handleUpdateSocialSettings({
+                chameleonEnabled: true,
+                chameleonClickThrough: true,
+              });
+              showNotice('Voice: Chameleon Glass ON (Click-Through enabled)', 'info');
+              break;
+            case 'glass_off':
+            case 'full_ui':
+            case 'dual_hud_off':
+              st.exitChameleonToFullUi?.();
+              showNotice('Voice: Returned to Full UI', 'info');
+              break;
+            case 'compact':
+            case 'dual_hud_on':
+              st.enterReducedChameleon?.();
+              showNotice('Voice: Compact Dual HUD ON', 'info');
+              break;
+            case 'dual_hud_toggle':
+              if (st.compactChameleon) {
+                st.exitChameleonToFullUi?.();
+                showNotice('Voice: Dual HUD OFF (Full UI)', 'info');
+              } else {
+                st.enterReducedChameleon?.();
+                showNotice('Voice: Dual HUD ON', 'info');
+              }
+              break;
+            case 'click_through_on':
+              handleUpdateSocialSettings({ chameleonClickThrough: true });
+              showNotice('Voice: Click-Through ON', 'info');
+              break;
+            case 'click_through_off':
+              handleUpdateSocialSettings({ chameleonClickThrough: false });
+              showNotice('Voice: Click-Through OFF', 'info');
+              break;
+            case 'work':
+              handleUpdateSocialSettings({ workPlayMode: 'work' });
+              showNotice('Voice: Work Mode', 'info');
+              break;
+            case 'play':
+              handleUpdateSocialSettings({ workPlayMode: 'play' });
+              showNotice('Voice: Play Mode', 'info');
+              break;
+            case 'tab_library':
+              setActiveTab('library');
+              showNotice('Voice: Opened Library', 'info');
+              break;
+            case 'tab_visualizer':
+              setActiveTab('visualizer');
+              showNotice('Voice: Opened Visualizer', 'info');
+              break;
+            case 'tab_sources':
+              setActiveTab('sources');
+              showNotice('Voice: Opened Sources', 'info');
+              break;
+            case 'tab_jams':
+              setActiveTab('jams');
+              showNotice('Voice: Opened Jams & Social', 'info');
+              break;
+            case 'tab_images':
+              setActiveTab('images');
+              showNotice('Voice: Opened Images', 'info');
+              break;
+            case 'tab_dossier':
+              setActiveTab('dossier');
+              showNotice('Voice: Opened Dossier', 'info');
+              break;
+            case 'settings':
+              setSettingsOpen(true);
+              showNotice('Voice: Opened Settings', 'info');
+              break;
+          }
+          break;
+        }
+        case 'snap_window': {
+          const targetEdge: WindowSnapEdge = action.edge;
+          setSnapEdge(targetEdge);
+          void snapNativeWindowEdge(targetEdge);
+          showNotice(
+            targetEdge === 'none'
+              ? 'Voice: Window unsnapped (centered)'
+              : `Voice: Snapped window to ${targetEdge} edge`,
+            'info'
+          );
+          break;
+        }
       }
     },
-    [engine, player, showNotice]
+    [
+      engine,
+      player,
+      showNotice,
+      handleSetRepeatMode,
+      handleSetLoopCount,
+      handleVisitArtist,
+      handleUpdateSocialSettings,
+    ]
   );
 
   const voiceCommands = useVoiceCommandListener({
@@ -5544,6 +5952,8 @@ export default function App() {
       chameleonCompact: false,
     });
   }, [handleUpdateSocialSettings]);
+  voiceStateRef.current.enterReducedChameleon = handleEnterReducedChameleon;
+  voiceStateRef.current.exitChameleonToFullUi = handleExitChameleonToFullUi;
 
   const handleGoToTrackAlbum = useCallback(
     (track: Track | null | undefined, e?: React.MouseEvent) => {
@@ -5930,6 +6340,7 @@ export default function App() {
     },
     [getFilteredAudioPool, player, queueSnap.current, queueSnap.mode, showNotice, tasteProfile]
   );
+  voiceStateRef.current.applySonicPrefs = applySonicPrefsAndRebuildQueue;
 
   const handleToggleSidebarAllowedType = useCallback(
     (clicked: SonicTrackType) => {

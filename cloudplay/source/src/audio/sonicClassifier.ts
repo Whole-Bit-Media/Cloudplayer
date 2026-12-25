@@ -9,6 +9,10 @@ import { Track } from '../sources/types';
 export type SonicTrackType =
   | 'all'
   | 'ambient'
+  | 'new-age'
+  | 'electronica'
+  | 'techno'
+  | 'house'
   | 'electronic'
   | 'chill'
   | 'hiphop'
@@ -37,14 +41,42 @@ export const SONIC_TYPE_OPTIONS: SonicTypeOption[] = [
     id: 'ambient',
     label: 'Ambient & Drone',
     shortLabel: 'Ambient',
-    description: 'Sustained pads, low transient flux, beatless or atmospheric — undisturbed cues',
+    description: 'Beatless pads, drones, dark/space ambient, minimal atmospheric soundscapes',
     canonicalGenre: 'Ambient',
+  },
+  {
+    id: 'new-age',
+    label: 'New Age & Meditative',
+    shortLabel: 'New Age',
+    description: 'Harmonic piano, harp, flute, chimes, healing, spa, celtic & meditative music',
+    canonicalGenre: 'New Age',
+  },
+  {
+    id: 'electronica',
+    label: 'Electronica & IDM',
+    shortLabel: 'Electronica',
+    description: 'Sequenced synths, IDM, breakbeat, synthwave, ambient electronic & downtempo',
+    canonicalGenre: 'Electronica',
+  },
+  {
+    id: 'techno',
+    label: 'Techno',
+    shortLabel: 'Techno',
+    description: 'Driving 126–152 BPM pulse, tight kick, Detroit, minimal, acid & dub techno',
+    canonicalGenre: 'Techno',
+  },
+  {
+    id: 'house',
+    label: 'House',
+    shortLabel: 'House',
+    description: 'Groovy 114–128 BPM 4-on-the-floor bassline, deep, tech, soulful & ambient house',
+    canonicalGenre: 'House',
   },
   {
     id: 'electronic',
     label: 'Electronic & Dance',
     shortLabel: 'Electronic',
-    description: 'Beat-driven club, house, techno, synth, IDM, DnB (strong periodic pulse)',
+    description: 'EDM, trance, drum & bass, dubstep, UK garage & general club dance',
     canonicalGenre: 'Electronic & Dance',
   },
   {
@@ -110,6 +142,12 @@ export interface TrackSonicProfile {
   onsetDensity: number;
   /** Autocorrelation rhythmic beat lock 0..1 (Ambient < 0.30, Beat-driven > 0.50) */
   beatRegularity: number;
+  /** Estimated tempo in BPM from autocorrelation peak lag (0 when beatless) */
+  estimatedBpm?: number;
+  /** 40–140 Hz kick-band transient pulse depth 0..1 (Ambient/New Age < 0.24, Techno/House > 0.34) */
+  kickModulation?: number;
+  /** Tonal/melodic harmonic purity 0..1 (New Age / acoustic piano/flute > 0.58) */
+  harmonicPurity?: number;
   /** Brightness in Hz (rough spectral centroid) */
   spectralCentroidHz: number;
   /** Harmonic smoothness vs noise crunch 0..1 */
@@ -121,7 +159,7 @@ export interface TrackSonicProfile {
   updatedAt: number;
 }
 
-const SONIC_PROFILES_STORAGE_KEY = 'fazer_sonic_profiles_v1';
+const SONIC_PROFILES_STORAGE_KEY = 'fazer_sonic_profiles_v2';
 const RANDOMIZER_PREFS_STORAGE_KEY = 'fazer_library_randomizer_prefs_v1';
 
 export type SpecificSonicTrackType = Exclude<SonicTrackType, 'all'>;
@@ -328,26 +366,59 @@ export function saveLibraryRandomizerPrefs(
 }
 
 /**
- * Curated acoustic artist priors for clearly Ambient / Drone / Atmospheric artists
- * that ID3 databases, iTunes, Bandcamp, and Discogs frequently mislabel as "Electronica" or "Electronic".
+ * Strictly separated acoustic artist & structural priors so true Ambient, New Age,
+ * Electronica, Techno, and House are NEVER lumped together even if every file
+ * in a folder carries an "Ambient" or "Electronic" ID3 tag.
  */
 const KNOWN_AMBIENT_ARTISTS_RE =
-  /\b(brian\s+eno|stars\s+of\s+the\s+lid|tim\s+hecker|william\s+basinski|hiroshi\s+yoshimura|steve\s+roach|biosphere|harold\s+budd|loscil|grouper|julianna\s+barwick|chihei\s+hatakeyama|hammock|eluvium|rafael\s+anton\s+irisarri|celer|christina\s+vantzou|midori\s+takada|susumu\s+yokota|akira\s+rabelais|lawrence\s+english|kara[\s-]?lis\s+coverdale|abul\s+mogard|kali\s+malone|sarah\s+davachi|caterina\s+barbieri|kmru|huerco\s+s\.?|carbon\s+based\s+lifeforms|solar\s+fields|robert\s+rich|jon\s+hassell|klaus\s+schulze|tangerine\s+dream|vangelis|ryuichi\s+sakamoto|nils\s+frahm|max\s+richter|olafur\s+arnalds|ólafur\s+arnalds|johann\s+johannsson|jóhann\s+jóhannsson|a\s+winged\s+victory\s+for\s+the\s+sullen|bvdub|ben\s+frost|fennesz|alva\s+noto|ryoji\s+ikeda|gas\b|wolfgang\s+voigt|global\s+communication|future\s+sound\s+of\s+london|the\s+orb|higher\s+intelligence\s+agency|deepchord|echospace|cv313|rod\s+modell|stephen\s+hitchell|yagya|vidna\s+obmana|oöphoi|alio\s+die|jeff\s+greinke|pauline\s+oliveros|eliane\s+radigue|éliane\s+radigue|maryanne\s+amacher|morton\s+feldman|arvo\s+pärt|arvo\s+part|kaitlyn\s+aurelia\s+smith|visible\s+cloaks|green-house|morta\s+garson|mort\s+garson|inoyamaland|haruomi\s+hosono|satoshi\s+ashikawa|takashi\s+kokubo|meitei|h\s+takahashi|yutaka\s+hirose|su\s+tissue|malibu\b|ulla\s+straus|perila|roméo\s+poirier|romeo\s+poirier|jan\s+jelinek|vladislav\s+delay|luomo|mika\s+vainio|pan\s+sonic|pole\b|monolake|rhythm\s*&\s*sound|basic\s+channel|porter\s+ricks|lush\s+life|sigur\s+rós|sigur\s+ros|jonsi\s*&\s*alex|aphex\s+twin.*ambient|selected\s+ambient\s+works)\b/i;
+  /\b(brian\s+eno|roger\s+eno|stars\s+of\s+the\s+lid|tim\s+hecker|william\s+basinski|hiroshi\s+yoshimura|steve\s+roach|biosphere|harold\s+budd|loscil|grouper|julianna\s+barwick|chihei\s+hatakeyama|hammock|eluvium|rafael\s+anton\s+irisarri|celer|christina\s+vantzou|midori\s+takada|akira\s+rabelais|lawrence\s+english|kara[\s-]?lis\s+coverdale|abul\s+mogard|kali\s+malone|sarah\s+davachi|kmru|huerco\s+s\.?|robert\s+rich|jon\s+hassell|ryuichi\s+sakamoto|nils\s+frahm|max\s+richter|olafur\s+arnalds|ólafur\s+arnalds|johann\s+johannsson|jóhann\s+jóhannsson|a\s+winged\s+victory\s+for\s+the\s+sullen|bvdub|ben\s+frost|fennesz|alva\s+noto|ryoji\s+ikeda|gas\b|wolfgang\s+voigt|vidna\s+obmana|oöphoi|alio\s+die|jeff\s+greinke|pauline\s+oliveros|eliane\s+radigue|éliane\s+radigue|maryanne\s+amacher|morton\s+feldman|arvo\s+pärt|arvo\s+part|visible\s+cloaks|inoyamaland|satoshi\s+ashikawa|takashi\s+kokubo|meitei|h\s+takahashi|yutaka\s+hirose|malibu\b|ulla\s+straus|perila|roméo\s+poirier|romeo\s+poirier|lustmord|atrium\s+carceri|cryo\s+chamber|laraaji|thom\s+brennan|mathias\s+grassow|tetsu\s+inoue|pete\s+namlook|benoit\s+pioulard|taylor\s+deupree|goldmund|marcus\s+fischer|sigur\s+rós|sigur\s+ros|jonsi\s*&\s*alex|selected\s+ambient\s+works\s*(?:vol\.?\s*)?(?:ii|2))\b/i;
 
 const AMBIENT_STRUCTURAL_HINTS_RE =
-  /\b(ambient|drone|soundscape|meditation|meditative|sleep\s+music|deep\s+sleep|disintegration\s+loops|tape\s+loops?|nocturne|reverie|stillness|drift|ethereal|atmospheric|field\s+recording|generative|music\s+for\s+airports|selected\s+ambient|substrata|microsound|lowercase|minimalist|space\s+music|astral|solitude|tranquil|contemplative|wind\s+chimes|rain\s+sounds|binaural|432\s*hz|528\s*hz)\b/i;
+  /\b(dark\s+ambient|drone|soundscape|disintegration\s+loops|tape\s+loops?|nocturne|reverie|stillness|drift|ethereal|atmospheric|field\s+recording|generative|music\s+for\s+airports|substrata|microsound|lowercase|minimalist|space\s+ambient|space\s+music|isolationist|deep\s+listening|sleep\s+music|deep\s+sleep)\b/i;
+
+const KNOWN_NEW_AGE_ARTISTS_RE =
+  /\b(enya|yanni|kitaro|vangelis|george\s+winston|deuter|karunesh|steven\s+halpern|suzanne\s+ciani|andreas\s+vollenweider|david\s+arkenstone|secret\s+garden|loreena\s+mckennitt|kevin\s+kern|paul\s+winter|ray\s+lynch|patrick\s+o'?hearn|michael\s+stearns|constance\s+demby|windham\s+hill|liquid\s+mind|snatam\s+kaur|deva\s+premal|anugama|gandalf|medwyn\s+goodall|aeoliah|dan\s+gibson|solitudes|tim\s+janis|david\s+lanz|jim\s+brickman|ludovico\s+einaudi|yiruma|marconi\s+union|kitarō|ernesto\s+cortazar|omar\s+akram|peter\s+kater|r\.?\s*carlos\s+nakai|deva\s+premal|manose|sacred\s+earth|parijat|llewellyn|jonn\s+serrie|merlin'?s\s+magic|paul\s+collier|michel\s+pepe|michel\s+pépé)\b/i;
+
+const NEW_AGE_STRUCTURAL_HINTS_RE =
+  /\b(new[\s-]?age|meditation|meditative|chakra|reiki|healing(?:\s+music|\s+frequency)?|spa(?:\s+music)?|yoga(?:\s+music)?|wind\s+chimes|singing\s+bowls?|tibetan\s+bowls?|crystal\s+bowls?|binaural|432\s*hz|528\s*hz|solfeggio|zen(?:\s+garden|\s+music)?|celtic\s+harp|native\s+(?:american\s+)?flute|pan\s+flute|panpipe|sound\s+bath|guided\s+relaxation|mindfulness|tai\s+chi|feng\s+shui|angelic|sacred\s+flute|ocean\s+waves|forest\s+rain|rain\s+sounds|birdsong|nature\s+sounds|ayurveda|kundalini|mantra|relaxation\s+music|wellness)\b/i;
+
+const KNOWN_TECHNO_ARTISTS_RE =
+  /\b(carl\s+cox|jeff\s+mills|richie\s+hawtin|plastikman|derrick\s+may|juan\s+atkins|kevin\s+saunderson|robert\s+hood|surgeon|regis\b|blawan|ben\s+klock|marcel\s+dettmann|charlotte\s+de\s+witte|amelie\s+lens|nina\s+kraviz|helena\s+hauff|adam\s+beyer|chris\s+liebing|luke\s+slater|dave\s+clarke|rødhåd|rodhad|dax\s+j|paula\s+temple|rebekah\b|i\s+hate\s+models|kobosil|basic\s+channel|maurizio\b|rhythm\s*&\s*sound|monolake|deepchord|echospace|rod\s+modell|stephen\s+hitchell|cv313|yagya|porter\s+ricks|pole\b|vainqueur|shed\b|modeselektor|tale\s+of\s+us|maceo\s+plex|stephan\s+bodzin|extrawelt|paul\s+kalkbrenner|boris\s+brejcha|sven\s+väth|sven\s+vath|ellen\s+allien|pan[\s-]?pot|dubfire|shifted\b|kangding\s+ray|rrose|function\b|oscar\s+mulero|laurent\s+garnier|pan\s+sonic|mika\s+vainio|vladislav\s+delay|karenn|perc\b|ansome|fjader|fjaak|spfdj|klangkuenstler|nico\s+moreno|indira\s+paganotto|999999999|reign|vitalic|gesaffelstein)\b/i;
+
+const TECHNO_STRUCTURAL_HINTS_RE =
+  /\b(techno|dub\s+techno|ambient\s+techno|minimal\s+techno|detroit\s+techno|acid\s+techno|hard\s+techno|industrial\s+techno|melodic\s+techno|berlin\s+techno|hypnotic\s+techno|deep\s+techno|raw\s+techno|tb[\s-]?303|tr[\s-]?909|303\s+acid|warehouse\s+mix|schranz|rave\s+mix)\b/i;
+
+const KNOWN_HOUSE_ARTISTS_RE =
+  /\b(frankie\s+knuckles|larry\s+heard|mr\.?\s+fingers|marshall\s+jefferson|kerri\s+chandler|moodymann|theo\s+parrish|ron\s+trent|joe\s+claussell|françois\s+k|francois\s+k|louie\s+vega|masters\s+at\s+work|armand\s+van\s+helden|todd\s+terry|marc\s+kinchen|disclosure|peggy\s+gou|fred\s+again|bicep|ross\s+from\s+friends|mall\s+grab|dj\s+seinfeld|chaos\s+in\s+the\s+cbd|folamour|purple\s+disco\s+machine|daft\s+punk|cassius|stardust|kaytranada|black\s+coffee|keinemusik|&me\b|rampa\b|adam\s+port|solomun|dixon\b|âme\b|innervisions|defected|anjunadeep|ben\s+böhmer|ben\s+bohmer|lane\s+8|rufus\s+du\s+sol|rüfüs\s+du\s+sol|zhu\b|chris\s+lake|dom\s+dolla|john\s+summit|honey\s+dijon|jamie\s+jones|hot\s+since\s+82|maya\s+jane\s+coles|dusky\b|st\s+germain|the\s+orb|luomo|motor\s+city\s+drum\s+ensemble|floating\s+points.*club|dj\s+koze|peggy\s+gou|channel\s+tres|sg\s+lewis|barry\s+can'?t\s+swim|salute\b|interplanetary\s+criminal|dennis\s+ferrer|green\s+velvet|claude\s+vonstroke|fisher\b)\b/i;
+
+const HOUSE_STRUCTURAL_HINTS_RE =
+  /\b(house\s+music|deep\s+house|tech\s+house|progressive\s+house|acid\s+house|ambient\s+house|afro\s+house|organic\s+house|melodic\s+house|chicago\s+house|french\s+house|soulful\s+house|vocal\s+house|lo[\s-]?fi\s+house|micro[\s-]?house|minimal\s+house|garage\s+house|balearic|club\s+mix|extended\s+club|12["”']?\s*(?:inch\s+)?mix|dub\s+mix|house\s+mix)\b/i;
+
+const KNOWN_ELECTRONICA_ARTISTS_RE =
+  /\b(aphex\s+twin|autechre|boards\s+of\s+canada|squarepusher|plaid\b|µ[\s-]?ziq|u[\s-]?ziq|clark\b|luke\s+vibert|four\s+tet|caribou|daphni|floating\s+points|bonobo|tycho|ulrich\s+schnauss|jon\s+hopkins|rival\s+consoles|max\s+cooper|amon\s+tobin|flying\s+lotus|orbital|underworld|chemical\s+brothers|leftfield|röyskopp|royksopp|kraftwerk|jean[\s-]?michel\s+jarre|tangerine\s+dream|klaus\s+schulze|future\s+sound\s+of\s+london|fsol|global\s+communication|higher\s+intelligence\s+agency|shpongle|ott\b|tipper\b|carbon\s+based\s+lifeforms|solar\s+fields|aes\s+dana|h\.?u\.?v\.?a\.?\s+network|emancipator|kiasmos|moderat|apparat|jamie\s+xx|flume|odesza|madeon|porter\s+robinson|com\s+truise|kavinsky|perturbator|carpenter\s+brut|oneohtrix\s+point\s+never|caterina\s+barbieri|burial|overmono|kelly\s+lee\s+owens|tourist\b|maribou\s+state|christian\s+löffler|christian\s+loffler|parra\s+for\s+cuva|susumu\s+yokota|jan\s+jelinek|mort\s+garson|kaitlyn\s+aurelia\s+smith|haruomi\s+hosono|the\s+flashbulb|venetian\s+snares|bogdan\s+raczynski|telefon\s+tel\s+aviv|lusine|kettel|secède|secede|bluetech|entheogenic|asura|cell\b|sync24|vibrasphere)\b/i;
+
+const ELECTRONICA_STRUCTURAL_HINTS_RE =
+  /\b(electronica|ambient\s+electronic|ambient\s+dub|idm|breakbeat|breaks|synthwave|retrowave|vaporwave|glitch|braindance|leftfield|psybient|psymbient|psychill|arpeggio|sequencer|modular\s+synth|berlin\s+school|kosmische|indietronica|folktronica|electro[\s-]?pop|downtempo\s+electronic|vip\s+mix|club\s+edit|remix)\b/i;
 
 const KNOWN_CHILL_DOWNTEMPO_ARTISTS_RE =
-  /\b(boards\s+of\s+canada|tycho|bonobo|emancipator|nujabes|j\s+dilla|khruangbin|air\b|zero\s+7|massive\s+attack|portishead|thievery\s+corporation|nightmares\s+on\s+wax|kruder\s*&\s*dorfmeister|four\s+tet|floating\s+points|caribou|bibio|ulrich\s+schnauss|marconi\s+union|tricky|morcheeba|rjd2|blockhead|gramatik|little\s+people|wax\s+tailor|nosaj\s+thing|teebs|flying\s+lotus|shlohmo|lapalux|mount\s+kimbie|burial|jamie\s+xx|toro\s+y\s+moi|washed\s+out|neon\s+indian|chilledcow|lofi\s+girl|kupla|idealism|jhove|jinsang|eevee)\b/i;
+  /\b(nujabes|j\s+dilla|khruangbin|air\b|zero\s+7|massive\s+attack|portishead|thievery\s+corporation|nightmares\s+on\s+wax|kruder\s*&\s*dorfmeister|bibio|tricky|morcheeba|rjd2|blockhead|gramatik|little\s+people|wax\s+tailor|nosaj\s+thing|teebs|shlohmo|lapalux|mount\s+kimbie|toro\s+y\s+moi|washed\s+out|neon\s+indian|chilledcow|lofi\s+girl|kupla|idealism|jhove|jinsang|eevee)\b/i;
 
 const KNOWN_ELECTRONIC_DANCE_ARTISTS_RE =
-  /\b(daft\s+punk|chemical\s+brothers|prodigy|underworld|orbital|deadmau5|skrillex|calvin\s+harris|tiësto|tiesto|armin\s+van\s+buuren|disclosure|fred\s+again|bicep|peggy\s+gou|charlotte\s+de\s+witte|amelie\s+lens|carl\s+cox|richie\s+hawtin|jeff\s+mills|derrick\s+may|juan\s+atkins|kevin\s+saunderson|justice\b|gesaffelstein|eric\s+prydz|above\s*&\s*beyond|flume|odesza|porter\s+robinson|madeon|kaytranada|overmono|joy\s+orbison|four\s+tet.*club|nia\s+archives|pendulum|chase\s*&\s*status|sub\s+focus|noisia|goldie|ltj\s+bukem|calibre|photek)\b/i;
+  /\b(prodigy|deadmau5|skrillex|calvin\s+harris|tiësto|tiesto|armin\s+van\s+buuren|justice\b|eric\s+prydz|above\s*&\s*beyond|joy\s+orbison|nia\s+archives|pendulum|chase\s*&\s*status|sub\s+focus|noisia|goldie|ltj\s+bukem|calibre|photek|martin\s+garrix|avicii|marshmello|illenium|excision|rexx|subtronics|paul\s+van\s+dyk|ferry\s+corsten|infected\s+mushroom)\b/i;
 
 export function canonicalGenreToSonicType(genre: CanonicalGenre | null): Exclude<SonicTrackType, 'all'> | null {
   if (!genre) return null;
   switch (genre) {
     case 'Ambient':
       return 'ambient';
+    case 'New Age':
+      return 'new-age';
+    case 'Electronica':
+      return 'electronica';
+    case 'Techno':
+      return 'techno';
+    case 'House':
+      return 'house';
     case 'Electronic & Dance':
       return 'electronic';
     case 'Lo-Fi & Chill':
@@ -382,6 +453,14 @@ export function sonicTypeToCanonicalGenre(type: Exclude<SonicTrackType, 'all'>):
   switch (type) {
     case 'ambient':
       return 'Ambient';
+    case 'new-age':
+      return 'New Age';
+    case 'electronica':
+      return 'Electronica';
+    case 'techno':
+      return 'Techno';
+    case 'house':
+      return 'House';
     case 'electronic':
       return 'Electronic & Dance';
     case 'chill':
@@ -401,6 +480,42 @@ export function sonicTypeToCanonicalGenre(type: Exclude<SonicTrackType, 'all'>):
   }
 }
 
+/**
+ * Matches a spoken voice genre phrase (e.g. "ambient", "new age", "techno", "deep house",
+ * "electronica", "all genres") to a SonicTrackType option.
+ */
+export function matchSpokenGenreToSonicType(
+  rawPhrase: string
+): { type: SonicTrackType; label: string } | null {
+  const q = rawPhrase.trim().toLowerCase().replace(/[^a-z0-9\s&-]/g, ' ').replace(/\s+/g, ' ');
+  if (!q) return null;
+  if (/^(all|any|everything|all\s+music|all\s+genres?|clear|reset|none|off)$/i.test(q)) {
+    return { type: 'all', label: 'All Music' };
+  }
+  const rules: Array<[RegExp, SpecificSonicTrackType]> = [
+    [/\b(new\s*age|meditation|meditative|healing|spa|reiki|chakra|zen|wellness)\b/i, 'new-age'],
+    [/\b(techno|dub\s*techno|minimal\s*techno|detroit\s*techno|acid\s*techno)\b/i, 'techno'],
+    [/\b(house|deep\s*house|tech\s*house|progressive\s*house|afro\s*house|acid\s*house|balearic)\b/i, 'house'],
+    [/\b(electronica|idm|synthwave|retrowave|vaporwave|breakbeat|breaks|glitch|psybient|electro)\b/i, 'electronica'],
+    [/\b(ambient|ambience|drone|soundscape|dark\s*ambient|space\s*ambient|atmospheric|sleep)\b/i, 'ambient'],
+    [/\b(electronic|edm|dance|trance|dubstep|drum\s*and\s*bass|dnb|jungle|club|rave)\b/i, 'electronic'],
+    [/\b(lo\s*fi|lofi|chill|chillout|downtempo|trip\s*hop|lounge)\b/i, 'chill'],
+    [/\b(hip\s*hop|rap|trap|boom\s*bap|beats)\b/i, 'hiphop'],
+    [/\b(r\s*&?\s*b|rnb|soul|jazz|blues|funk|disco)\b/i, 'rnb-jazz'],
+    [/\b(rock|indie|alternative|metal|punk|shoegaze|grunge)\b/i, 'rock-indie'],
+    [/\b(classical|acoustic|folk|country|piano|orchestra|soundtrack|score)\b/i, 'acoustic-classical'],
+    [/\b(pop|reggae|dub|latin|world|afrobeats|gospel|spiritual)\b/i, 'pop-world'],
+    [/\b(spoken|podcast|podcasts|audiobook|talk|comedy|lecture)\b/i, 'spoken'],
+  ];
+  for (const [re, type] of rules) {
+    if (re.test(q)) {
+      const opt = SONIC_TYPE_OPTIONS.find((o) => o.id === type);
+      return { type, label: opt?.shortLabel ?? type };
+    }
+  }
+  return null;
+}
+
 function isPodcastLike(track: Track): boolean {
   const src = String(track.sourceId || '').toLowerCase();
   if (src.includes('podcast') || src.includes('rss')) return true;
@@ -411,11 +526,71 @@ function isPodcastLike(track: Track): boolean {
 }
 
 /**
+ * Inspects non-genre cues (artist, album, title, folder path, raw genre sub-terms)
+ * to discern Techno vs House vs Electronica vs New Age vs pure Ambient even when
+ * the ID3 genre tag lazily says "Ambient" or "Electronic".
+ */
+function inferElectronicAmbientPrior(
+  track: Track
+): { type: SpecificSonicTrackType; confidence: number } | null {
+  const rawGenre = (track.genre || '').trim();
+  const folderHint = (track.sourceOrigin || track.localRelativePath || '').replace(/[\\/._-]+/g, ' ');
+  const artistAlbum = `${track.artist || ''} ${track.album || ''}`.trim();
+  const fullContext = `${track.artist || ''} ${track.album || ''} ${track.title || ''} ${rawGenre} ${folderHint}`.trim();
+
+  // Check specific rhythmic/electronic & New Age signals BEFORE accepting a broad "Ambient" tag!
+  if (KNOWN_TECHNO_ARTISTS_RE.test(artistAlbum) || TECHNO_STRUCTURAL_HINTS_RE.test(fullContext)) {
+    return { type: 'techno', confidence: 0.9 };
+  }
+
+  if (KNOWN_HOUSE_ARTISTS_RE.test(artistAlbum) || HOUSE_STRUCTURAL_HINTS_RE.test(fullContext)) {
+    return { type: 'house', confidence: 0.9 };
+  }
+
+  if (KNOWN_NEW_AGE_ARTISTS_RE.test(artistAlbum) || NEW_AGE_STRUCTURAL_HINTS_RE.test(fullContext)) {
+    return { type: 'new-age', confidence: 0.9 };
+  }
+
+  // Pure beatless Ambient artists (checked before generic Electronica so e.g. Selected Ambient Works Vol II stays Ambient)
+  if (KNOWN_AMBIENT_ARTISTS_RE.test(artistAlbum) || KNOWN_AMBIENT_ARTISTS_RE.test(fullContext)) {
+    // Unless the specific track title explicitly marks a club/techno/house remix!
+    if (TECHNO_STRUCTURAL_HINTS_RE.test(track.title || '')) {
+      return { type: 'techno', confidence: 0.85 };
+    }
+    if (HOUSE_STRUCTURAL_HINTS_RE.test(track.title || '')) {
+      return { type: 'house', confidence: 0.85 };
+    }
+    return { type: 'ambient', confidence: 0.92 };
+  }
+
+  if (KNOWN_ELECTRONICA_ARTISTS_RE.test(artistAlbum) || ELECTRONICA_STRUCTURAL_HINTS_RE.test(fullContext)) {
+    return { type: 'electronica', confidence: 0.88 };
+  }
+
+  if (KNOWN_CHILL_DOWNTEMPO_ARTISTS_RE.test(artistAlbum)) {
+    return { type: 'chill', confidence: 0.88 };
+  }
+
+  if (KNOWN_ELECTRONIC_DANCE_ARTISTS_RE.test(artistAlbum)) {
+    return { type: 'electronic', confidence: 0.88 };
+  }
+
+  // Pure Ambient structural cues (beatless/drone/soundscape/sleep)
+  if (AMBIENT_STRUCTURAL_HINTS_RE.test(artistAlbum) || AMBIENT_STRUCTURAL_HINTS_RE.test(folderHint)) {
+    return { type: 'ambient', confidence: 0.84 };
+  }
+
+  return null;
+}
+
+/**
  * Classifies a track's true Sonic Type WITHOUT blindly trusting flawed category tags.
  * Priority:
  *  1. Verified Web Audio DSP / Live FFT acoustic fingerprint (100% label-free!)
- *  2. Acoustic artist & structural priors (rescues ambient/downtempo mistagged as Electronica)
- *  3. Clean canonical genre fallback (when no audio fingerprint exists yet)
+ *  2. Spoken / podcast guard
+ *  3. Separated Techno / House / New Age / Electronica / Ambient priors (overrides mislabeled "Ambient" tags!)
+ *  4. Tempo (BPM) override when a track is generically tagged "Ambient" but carries a club BPM
+ *  5. Clean canonical genre fallback
  */
 export function resolveTrackSonicClassification(
   track: Track,
@@ -463,26 +638,26 @@ export function resolveTrackSonicClassification(
     };
   }
 
-  // 3. Acoustic artist & structural priors — rescues Ambient & Chill artists mislabeled as "Electronica"
-  const artistAlbum = `${track.artist || ''} ${track.album || ''}`.trim();
-  const artistAlbumTitle = `${track.artist || ''} ${track.album || ''} ${track.title || ''}`.trim();
-
-  if (KNOWN_AMBIENT_ARTISTS_RE.test(artistAlbum) || KNOWN_AMBIENT_ARTISTS_RE.test(artistAlbumTitle)) {
+  // 3. Acoustic artist & structural priors — rescues Techno, House, New Age, Electronica, and true Ambient
+  //    even when every file in the user's folder is tagged "Ambient" or "Electronic"!
+  const prior = inferElectronicAmbientPrior(track);
+  if (prior) {
     return {
-      type: 'ambient',
-      canonicalGenre: 'Ambient',
+      type: prior.type,
+      canonicalGenre: sonicTypeToCanonicalGenre(prior.type),
       source: 'sonic-prior',
-      confidence: 0.92,
+      confidence: prior.confidence,
     };
   }
 
-  // Long, beatless-titled or atmospheric tracks tagged loosely as Electronic/Other -> Ambient
-  const isLongAtmospheric =
+  // 4. Long, beatless-titled or atmospheric tracks tagged loosely as Electronic/Other -> Ambient
+  const artistAlbumTitle = `${track.artist || ''} ${track.album || ''} ${track.title || ''}`.trim();
+  if (
     typeof track.durationSec === 'number' &&
     track.durationSec >= 380 &&
-    (tagGenre === 'Electronic & Dance' || tagGenre === null) &&
-    AMBIENT_STRUCTURAL_HINTS_RE.test(artistAlbumTitle);
-  if (isLongAtmospheric || AMBIENT_STRUCTURAL_HINTS_RE.test(artistAlbum)) {
+    (tagGenre === 'Electronic & Dance' || tagGenre === 'Electronica' || tagGenre === null) &&
+    AMBIENT_STRUCTURAL_HINTS_RE.test(artistAlbumTitle)
+  ) {
     return {
       type: 'ambient',
       canonicalGenre: 'Ambient',
@@ -491,25 +666,43 @@ export function resolveTrackSonicClassification(
     };
   }
 
-  if (KNOWN_CHILL_DOWNTEMPO_ARTISTS_RE.test(artistAlbum)) {
-    return {
-      type: 'chill',
-      canonicalGenre: 'Lo-Fi & Chill',
-      source: 'sonic-prior',
-      confidence: 0.88,
-    };
+  // 5. BPM metadata rescue: if a track is tagged "Ambient" or "Electronic" with explicit club BPM
+  const rawTrackBpm = (track as Track & { bpm?: number }).bpm;
+  const titleBpmMatch = `${track.title || ''} ${track.genre || ''}`.match(/\b(8\d|9\d|1\d\d|200)\s*bpm\b/i);
+  const bpm =
+    typeof rawTrackBpm === 'number' && Number.isFinite(rawTrackBpm)
+      ? rawTrackBpm
+      : titleBpmMatch
+        ? Number(titleBpmMatch[1])
+        : 0;
+  if (bpm >= 85 && (tagType === 'ambient' || tagType === 'electronic' || tagType === null)) {
+    if (bpm >= 127 && bpm <= 155) {
+      return {
+        type: 'techno',
+        canonicalGenre: 'Techno',
+        source: 'sonic-prior',
+        confidence: 0.78,
+      };
+    }
+    if (bpm >= 114 && bpm < 127) {
+      return {
+        type: 'house',
+        canonicalGenre: 'House',
+        source: 'sonic-prior',
+        confidence: 0.78,
+      };
+    }
+    if (bpm >= 88 && bpm < 114 && tagType === 'ambient') {
+      return {
+        type: 'electronica',
+        canonicalGenre: 'Electronica',
+        source: 'sonic-prior',
+        confidence: 0.72,
+      };
+    }
   }
 
-  if (KNOWN_ELECTRONIC_DANCE_ARTISTS_RE.test(artistAlbum)) {
-    return {
-      type: 'electronic',
-      canonicalGenre: 'Electronic & Dance',
-      source: 'sonic-prior',
-      confidence: 0.88,
-    };
-  }
-
-  // 4. Clean canonical genre tag fallback
+  // 6. Clean canonical genre tag fallback
   if (tagType && tagGenre) {
     return {
       type: tagType,
@@ -530,7 +723,7 @@ export function resolveTrackSonicClassification(
 
 /**
  * Returns the resolved CanonicalGenre respecting acoustic DSP fingerprints and
- * Ambient-rescue priors (used by the Genre tab when True Sonic Mode is active).
+ * Ambient/New Age/Electronica/Techno/House separation priors.
  */
 export function getTrackEffectiveGenre(track: Track, useSonicTrueType = true): CanonicalGenre | null {
   if (isTrackImage(track) || isTrackVideo(track)) return null;
@@ -570,15 +763,22 @@ export function trackMatchesAllowedType(
 
 /**
  * Maps real acoustic DSP features (onset flux density, rhythmic beat regularity,
- * spectral centroid, spectral flatness, and sub-bass/mid/treble balance) to a
- * label-free Sonic Track Type.
+ * estimated BPM, 40–140Hz kick modulation depth, harmonic purity, spectral centroid,
+ * spectral flatness, and sub-bass/mid/treble balance) to a label-free Sonic Track Type.
  *
- * Unlike naive waveform comparison, this analyzes frequency-domain texture + rhythmic
- * envelope stability — accurately separating Ambient/Drone from beat-driven Electronica.
+ * Explicitly separates:
+ *  - True Ambient / Drone (beatless, low kick modulation, sustained warm/dark pads)
+ *  - New Age (beatless/gentle, high harmonic purity, mid-bright melodic piano/flute/chimes, low sub-bass)
+ *  - Techno (steady 4-on-the-floor kick pulse, driving 126–155 BPM or crisp mechanical transients)
+ *  - House (steady 4-on-the-floor groovy kick pulse, 114–127 BPM, warm low-mid groove)
+ *  - Electronica (sequenced/arpeggiated/breakbeat/IDM electronic rhythm & synth transients)
  */
 export function classifyFromAcousticFeatures(features: {
   onsetDensity: number;
   beatRegularity: number;
+  estimatedBpm?: number;
+  kickModulation?: number;
+  harmonicPurity?: number;
   spectralCentroidHz: number;
   spectralFlatness: number;
   bassRatio: number;
@@ -595,6 +795,8 @@ export function classifyFromAcousticFeatures(features: {
   const {
     onsetDensity,
     beatRegularity,
+    estimatedBpm = 0,
+    kickModulation = 0,
     spectralCentroidHz,
     spectralFlatness,
     bassRatio,
@@ -605,89 +807,205 @@ export function classifyFromAcousticFeatures(features: {
     track,
   } = features;
 
+  const harmonicPurity =
+    typeof features.harmonicPurity === 'number'
+      ? features.harmonicPurity
+      : Math.max(0, Math.min(1, (1 - spectralFlatness) * (0.55 + midRatio * 0.45)));
+
+  const prior = track ? inferElectronicAmbientPrior(track) : null;
+
   // 1. Spoken Word / Podcast: narrow vocal mid-band dominance, speech pauses, very low sub-bass & highs
   if (
     midRatio > 0.64 &&
     bassRatio < 0.17 &&
     trebleRatio < 0.16 &&
     silenceRatio > 0.14 &&
-    beatRegularity < 0.34
+    beatRegularity < 0.34 &&
+    kickModulation < 0.2
   ) {
-    return { trueType: 'spoken', canonicalGenre: 'Spoken & Podcast', confidence: 0.8 };
+    return { trueType: 'spoken', canonicalGenre: 'Spoken & Podcast', confidence: 0.82 };
   }
 
-  // 2. Ambient & Drone: smooth energy envelope, very low sharp onset density, weak/no periodic beat lock
-  const ambientScore =
-    (onsetDensity < 0.55 ? 0.45 : onsetDensity < 0.9 ? 0.2 : 0) +
-    (beatRegularity < 0.3 ? 0.35 : beatRegularity < 0.42 ? 0.15 : 0) +
-    (crestFactor < 3.6 ? 0.15 : 0) +
-    (spectralFlatness < 0.35 ? 0.1 : 0);
+  // 2. Beatless / Non-Percussive Territory: True Ambient vs New Age vs Acoustic/Classical
+  const beatlessScore =
+    (onsetDensity < 0.58 ? 0.38 : onsetDensity < 0.92 ? 0.16 : 0) +
+    (beatRegularity < 0.3 ? 0.32 : beatRegularity < 0.4 ? 0.12 : 0) +
+    (kickModulation < 0.24 ? 0.24 : kickModulation < 0.34 ? 0.1 : 0) +
+    (crestFactor < 3.8 ? 0.08 : 0);
 
-  if (ambientScore >= 0.72) {
-    // Distinguish pure Acoustic/Classical (warm harmonic acoustic timbre, low sub-bass, high mid purity)
-    // vs Ambient/Drone (sustained pads/drones with warm low-end bloom)
+  if (beatlessScore >= 0.7) {
+    // If artist/title strongly signals New Age AND audio is genuinely beatless -> New Age
+    if (prior?.type === 'new-age') {
+      return {
+        trueType: 'new-age',
+        canonicalGenre: 'New Age',
+        confidence: Math.min(0.94, 0.62 + beatlessScore * 0.3),
+      };
+    }
+
+    // Pure Acoustic / Classical: very clean harmonicity, crisp dynamic peaks (high crest), very low sub-bass
     if (
-      bassRatio < 0.2 &&
-      spectralFlatness < 0.18 &&
+      bassRatio < 0.19 &&
+      spectralFlatness < 0.17 &&
       spectralCentroidHz > 750 &&
       spectralCentroidHz < 2400 &&
-      crestFactor > 3.2
+      crestFactor > 3.9
     ) {
       return {
         trueType: 'acoustic-classical',
         canonicalGenre: 'Classical',
-        confidence: Math.min(0.88, 0.55 + ambientScore * 0.3),
+        confidence: Math.min(0.88, 0.56 + beatlessScore * 0.3),
       };
     }
+
+    // New Age vs True Ambient acoustic split:
+    // New Age has brighter melodic mid/upper-mid harmonic purity (piano, harp, flute, chimes, airy pads)
+    // with low sub-bass rumble (< 0.24) and gentle tonal clarity (harmonicPurity >= 0.56).
+    // True Ambient has deeper low-end/drone bloom OR darker/smoother sustained pad texture.
+    const looksNewAge =
+      prior?.type !== 'ambient' &&
+      bassRatio < 0.24 &&
+      harmonicPurity >= 0.58 &&
+      spectralCentroidHz >= 820 &&
+      spectralCentroidHz <= 2850 &&
+      spectralFlatness < 0.24 &&
+      crestFactor >= 2.35;
+
+    if (looksNewAge) {
+      return {
+        trueType: 'new-age',
+        canonicalGenre: 'New Age',
+        confidence: Math.min(0.88, 0.56 + beatlessScore * 0.28),
+      };
+    }
+
     return {
       trueType: 'ambient',
       canonicalGenre: 'Ambient',
-      confidence: Math.min(0.95, 0.55 + ambientScore * 0.4),
+      confidence: Math.min(0.95, 0.58 + beatlessScore * 0.36),
     };
   }
 
-  // 3. Electronic & Dance: strong periodic beat regularity + sharp percussive onset density + synthetic highs/sub
-  if (
-    beatRegularity >= 0.48 &&
-    onsetDensity >= 1.45 &&
-    (bassRatio >= 0.28 || trebleRatio >= 0.24)
-  ) {
-    // Separate Hip-Hop (heavier sub-bass, darker highs, slightly lower onset rate) vs Electronic/Dance
-    if (bassRatio >= 0.42 && trebleRatio < 0.22 && onsetDensity < 2.2) {
-      return { trueType: 'hiphop', canonicalGenre: 'Hip-Hop & Rap', confidence: 0.76 };
+  // 3. Steady 4-on-the-Floor Club / Driving Kick Territory: Techno vs House vs Hip-Hop vs Electronic & Dance
+  const strongFourOnFloor =
+    beatRegularity >= 0.42 &&
+    (kickModulation >= 0.3 || (onsetDensity >= 1.35 && bassRatio >= 0.26));
+
+  if (strongFourOnFloor) {
+    // Hip-Hop guard: heavier sub-bass, slower tempo (< 108 BPM), darker highs
+    if (
+      bassRatio >= 0.42 &&
+      trebleRatio < 0.22 &&
+      ((estimatedBpm > 0 && estimatedBpm < 108) || onsetDensity < 1.9)
+    ) {
+      return { trueType: 'hiphop', canonicalGenre: 'Hip-Hop & Rap', confidence: 0.78 };
     }
+
+    // Explicit House vs Techno tie-break from tempo, brightness, and kick tightness
+    const isTechnoTempo = estimatedBpm >= 128 && estimatedBpm <= 160;
+    const isHouseTempo = estimatedBpm >= 112 && estimatedBpm <= 127;
+
+    if (prior?.type === 'techno' || (isTechnoTempo && prior?.type !== 'house')) {
+      return {
+        trueType: 'techno',
+        canonicalGenre: 'Techno',
+        confidence: Math.min(0.93, 0.64 + beatRegularity * 0.26),
+      };
+    }
+
+    if (prior?.type === 'house' || isHouseTempo) {
+      return {
+        trueType: 'house',
+        canonicalGenre: 'House',
+        confidence: Math.min(0.93, 0.64 + beatRegularity * 0.26),
+      };
+    }
+
+    // When BPM wasn't cleanly resolved (e.g., short live FFT), separate Techno (sharper highs / higher flatness / faster onsets)
+    // vs House (warmer mid-bass groove, cleaner chord harmonics)
+    if (onsetDensity >= 2.05 || (trebleRatio >= 0.27 && spectralFlatness >= 0.26)) {
+      return {
+        trueType: 'techno',
+        canonicalGenre: 'Techno',
+        confidence: Math.min(0.88, 0.6 + beatRegularity * 0.24),
+      };
+    }
+
+    if (bassRatio >= 0.28 && midRatio >= 0.3 && spectralCentroidHz < 2250) {
+      return {
+        trueType: 'house',
+        canonicalGenre: 'House',
+        confidence: Math.min(0.88, 0.6 + beatRegularity * 0.24),
+      };
+    }
+
     return {
       trueType: 'electronic',
       canonicalGenre: 'Electronic & Dance',
-      confidence: Math.min(0.92, 0.62 + beatRegularity * 0.28),
+      confidence: Math.min(0.9, 0.6 + beatRegularity * 0.25),
     };
   }
 
-  // 4. Rock / Indie / Metal: dense mid-high energy + higher spectral flatness (guitars/cymbals)
+  // 4. Rhythmic / Sequenced Electronica (breaks, IDM, synthwave, arpeggiated electronic — NOT beatless Ambient!)
+  if (
+    (onsetDensity >= 0.85 || beatRegularity >= 0.34 || kickModulation >= 0.26) &&
+    (prior?.type === 'electronica' ||
+      prior?.type === 'techno' ||
+      prior?.type === 'house' ||
+      (spectralFlatness < 0.36 && (trebleRatio >= 0.2 || bassRatio >= 0.26)))
+  ) {
+    if (prior?.type === 'techno' && beatRegularity >= 0.35) {
+      return { trueType: 'techno', canonicalGenre: 'Techno', confidence: 0.8 };
+    }
+    if (prior?.type === 'house' && beatRegularity >= 0.35) {
+      return { trueType: 'house', canonicalGenre: 'House', confidence: 0.8 };
+    }
+    // Check if it's actually Rock/Metal before claiming Electronica
+    if (!(spectralFlatness >= 0.38 && midRatio >= 0.38 && onsetDensity >= 1.2)) {
+      return {
+        trueType: 'electronica',
+        canonicalGenre: 'Electronica',
+        confidence: Math.min(0.86, 0.58 + Math.max(beatRegularity, kickModulation) * 0.26),
+      };
+    }
+  }
+
+  // 5. Rock / Indie / Metal: dense mid-high energy + higher spectral flatness (guitars/cymbals)
   if (spectralFlatness >= 0.36 && midRatio >= 0.36 && onsetDensity >= 1.1) {
     return { trueType: 'rock-indie', canonicalGenre: 'Rock', confidence: 0.74 };
   }
 
-  // 5. Hip-Hop & Beats: prominent low-end thump + moderate-strong pulse
+  // 6. Hip-Hop & Beats: prominent low-end thump + moderate-strong pulse
   if (bassRatio >= 0.4 && beatRegularity >= 0.36) {
     return { trueType: 'hiphop', canonicalGenre: 'Hip-Hop & Rap', confidence: 0.72 };
   }
 
-  // 6. Lo-Fi, Chill & Downtempo: gentle beat pulse, warm rolled-off treble, moderate onset density
+  // 7. Lo-Fi, Chill & Downtempo: gentle beat pulse, warm rolled-off treble, moderate onset density
   if (onsetDensity >= 0.5 && onsetDensity <= 1.55 && trebleRatio < 0.24) {
     return { trueType: 'chill', canonicalGenre: 'Lo-Fi & Chill', confidence: 0.72 };
   }
 
-  // 7. Acoustic / Folk / Classical: clean tonal harmonicity, lower sub-bass
+  // 8. Acoustic / Folk / Classical vs New Age: clean tonal harmonicity, lower sub-bass
   if (bassRatio < 0.24 && spectralFlatness < 0.26) {
+    if (prior?.type === 'new-age' || (crestFactor < 3.4 && harmonicPurity >= 0.6)) {
+      return { trueType: 'new-age', canonicalGenre: 'New Age', confidence: 0.7 };
+    }
     return { trueType: 'acoustic-classical', canonicalGenre: 'Classical', confidence: 0.68 };
   }
 
-  // 8. Warm vocal/mid balance -> R&B/Soul/Jazz or Pop fallback
+  // 9. Prior / Tag fallback (never blindly revert rhythmic audio back to Ambient!)
+  if (prior && (prior.type !== 'ambient' || onsetDensity < 0.9)) {
+    return {
+      trueType: prior.type,
+      canonicalGenre: sonicTypeToCanonicalGenre(prior.type),
+      confidence: 0.66,
+    };
+  }
+
   if (track) {
     const cleanTag = getTrackCleanGenre(track);
     const tagType = canonicalGenreToSonicType(cleanTag);
-    if (tagType && tagType !== 'electronic') {
+    if (tagType && tagType !== 'electronic' && !(tagType === 'ambient' && onsetDensity >= 0.95)) {
       return {
         trueType: tagType,
         canonicalGenre: cleanTag ?? sonicTypeToCanonicalGenre(tagType),
@@ -727,6 +1045,7 @@ export function analyzeAudioBufferSonicProfile(
   const numFrames = Math.max(8, Math.floor((sliceLen - frameSize) / hopSize));
 
   const frameEnergies = new Float32Array(numFrames);
+  const frameKick = new Float32Array(numFrames);
   const frameBass = new Float32Array(numFrames);
   const frameMid = new Float32Array(numFrames);
   const frameTreble = new Float32Array(numFrames);
@@ -736,20 +1055,23 @@ export function analyzeAudioBufferSonicProfile(
   let sumSqTotal = 0;
   let silentFrames = 0;
 
-  // Simple 1-pole crossover filters to measure Bass (<220Hz), Mid (220Hz-2.5kHz), Treble (>2.5kHz)
-  // without blocking the main thread with massive FFTs
+  // 1-pole crossover filters: Kick (<135Hz), Bass (<220Hz), Mid (220Hz-2.5kHz), Treble (>2.5kHz)
   const dt = 1 / sr;
+  const rcKick = 1 / (2 * Math.PI * 135);
+  const alphaKick = dt / (rcKick + dt);
   const rcLow = 1 / (2 * Math.PI * 220);
   const alphaLow = dt / (rcLow + dt);
   const rcMid = 1 / (2 * Math.PI * 2500);
   const alphaMid = dt / (rcMid + dt);
 
+  let lpKick = 0;
   let lpLow = 0;
   let lpMid = 0;
 
   for (let f = 0; f < numFrames; f++) {
     const base = startSample + f * hopSize;
     let eSum = 0;
+    let kSum = 0;
     let bSum = 0;
     let mSum = 0;
     let tSum = 0;
@@ -763,12 +1085,14 @@ export function analyzeAudioBufferSonicProfile(
       if (absS > peakAbs) peakAbs = absS;
       eSum += sample * sample;
 
+      lpKick += alphaKick * (sample - lpKick);
       lpLow += alphaLow * (sample - lpLow);
       lpMid += alphaMid * (sample - lpMid);
       const low = lpLow;
       const mid = lpMid - lpLow;
       const high = sample - lpMid;
 
+      kSum += lpKick * lpKick;
       bSum += low * low;
       mSum += mid * mid;
       tSum += high * high;
@@ -781,6 +1105,7 @@ export function analyzeAudioBufferSonicProfile(
 
     const rms = Math.sqrt(eSum / frameSize);
     frameEnergies[f] = rms;
+    frameKick[f] = Math.sqrt(kSum / frameSize);
     frameBass[f] = Math.sqrt(bSum / frameSize);
     frameMid[f] = Math.sqrt(mSum / frameSize);
     frameTreble[f] = Math.sqrt(tSum / frameSize);
@@ -794,11 +1119,13 @@ export function analyzeAudioBufferSonicProfile(
   const silenceRatio = silentFrames / numFrames;
 
   // Spectral band energy ratios
+  let sumK = 0;
   let sumB = 0;
   let sumM = 0;
   let sumT = 0;
   let sumZcr = 0;
   for (let f = 0; f < numFrames; f++) {
+    sumK += frameKick[f];
     sumB += frameBass[f];
     sumM += frameMid[f];
     sumT += frameTreble[f];
@@ -811,6 +1138,19 @@ export function analyzeAudioBufferSonicProfile(
   const avgZcr = sumZcr / numFrames;
   const spectralCentroidHz = Math.round(avgZcr * (sr * 0.5));
   const spectralFlatness = Math.min(1, avgZcr * 2.8);
+  const harmonicPurity = Math.max(0, Math.min(1, (1 - spectralFlatness) * (0.55 + midRatio * 0.45)));
+
+  // Kick-band (40–135Hz) transient pulse modulation depth (distinguishes 4-on-the-floor kick from smooth sub drones)
+  const meanKick = sumK / numFrames;
+  let kickDeltaSum = 0;
+  for (let f = 1; f < numFrames; f++) {
+    const dk = frameKick[f] - frameKick[f - 1];
+    if (dk > 0) kickDeltaSum += dk;
+  }
+  const kickModulation =
+    meanKick > 0.004
+      ? Math.max(0, Math.min(1, (kickDeltaSum / Math.max(1, numFrames - 1)) / (meanKick * 0.52)))
+      : 0;
 
   // Positive onset flux envelope (measures sharp transient hits like kick/snare/hi-hat)
   const flux = new Float32Array(numFrames);
@@ -818,7 +1158,7 @@ export function analyzeAudioBufferSonicProfile(
   for (let f = 1; f < numFrames; f++) {
     const diff =
       Math.max(0, frameEnergies[f] - frameEnergies[f - 1]) +
-      Math.max(0, frameBass[f] - frameBass[f - 1]) * 1.4;
+      Math.max(0, frameKick[f] - frameKick[f - 1]) * 1.5;
     flux[f] = diff;
     fluxSum += diff;
   }
@@ -848,7 +1188,7 @@ export function analyzeAudioBufferSonicProfile(
   const analyzedSec = (numFrames * hopSize) / sr;
   const onsetDensity = onsetCount / Math.max(1, analyzedSec);
 
-  // Beat regularity via normalized autocorrelation of the onset flux over 65-165 BPM lags
+  // Beat regularity & estimated BPM via normalized autocorrelation of onset flux over 65–165 BPM lags
   const fps = sr / hopSize;
   const minLag = Math.max(2, Math.floor((60 / 165) * fps));
   const maxLag = Math.min(Math.floor(numFrames / 2), Math.ceil((60 / 65) * fps));
@@ -858,6 +1198,7 @@ export function analyzeAudioBufferSonicProfile(
     zeroLagEnergy += v * v;
   }
   let bestCorr = 0;
+  let bestLag = 0;
   if (zeroLagEnergy > 1e-8) {
     for (let lag = minLag; lag <= maxLag; lag++) {
       let corr = 0;
@@ -865,14 +1206,25 @@ export function analyzeAudioBufferSonicProfile(
         corr += (flux[f] - meanFlux) * (flux[f + lag] - meanFlux);
       }
       const norm = corr / zeroLagEnergy;
-      if (norm > bestCorr) bestCorr = norm;
+      if (norm > bestCorr) {
+        bestCorr = norm;
+        bestLag = lag;
+      }
     }
   }
   const beatRegularity = Math.max(0, Math.min(1, bestCorr));
+  let estimatedBpm = bestLag > 0 && beatRegularity >= 0.3 ? Math.round((60 * fps) / bestLag) : 0;
+  // Normalize half-time detections on strong kick-driven tracks into danceable 100–155 BPM range
+  if (estimatedBpm > 0 && estimatedBpm < 82 && kickModulation >= 0.34) {
+    estimatedBpm *= 2;
+  }
 
   const classified = classifyFromAcousticFeatures({
     onsetDensity,
     beatRegularity,
+    estimatedBpm,
+    kickModulation,
+    harmonicPurity,
     spectralCentroidHz,
     spectralFlatness,
     bassRatio,
@@ -891,6 +1243,9 @@ export function analyzeAudioBufferSonicProfile(
     source: 'dsp-audio',
     onsetDensity: Number(onsetDensity.toFixed(2)),
     beatRegularity: Number(beatRegularity.toFixed(2)),
+    estimatedBpm,
+    kickModulation: Number(kickModulation.toFixed(2)),
+    harmonicPurity: Number(harmonicPurity.toFixed(2)),
     spectralCentroidHz,
     spectralFlatness: Number(spectralFlatness.toFixed(2)),
     bassRatio: Number(bassRatio.toFixed(2)),
@@ -942,6 +1297,7 @@ export async function scanTrackAudioUrlSonicProfile(
 export class LiveSonicSampler {
   private trackId: string | null = null;
   private frames: Array<{
+    kick: number;
     bass: number;
     mid: number;
     treble: number;
@@ -985,9 +1341,11 @@ export class LiveSonicSampler {
 
     const nyquist = sampleRate / 2;
     const hzPerBin = nyquist / bins;
+    const kickEnd = Math.min(bins - 1, Math.max(1, Math.round(140 / hzPerBin)));
     const bassEnd = Math.min(bins - 1, Math.max(2, Math.round(220 / hzPerBin)));
     const midEnd = Math.min(bins - 1, Math.max(bassEnd + 2, Math.round(2500 / hzPerBin)));
 
+    let kSum = 0;
     let bSum = 0;
     let mSum = 0;
     let tSum = 0;
@@ -1005,6 +1363,7 @@ export class LiveSonicSampler {
       magSum += m;
       logMagSum += Math.log(m + 1e-4);
       weightedHz += m * i * hzPerBin;
+      if (i <= kickEnd) kSum += m;
       if (i <= bassEnd) bSum += m;
       else if (i <= midEnd) mSum += m;
       else tSum += m;
@@ -1020,6 +1379,7 @@ export class LiveSonicSampler {
     const centroidHz = magSum > 0.01 ? weightedHz / magSum : 1000;
 
     this.frames.push({
+      kick: kSum / Math.max(1, kickEnd),
       bass: bSum / totalBands,
       mid: mSum / totalBands,
       treble: tSum / totalBands,
@@ -1034,6 +1394,8 @@ export class LiveSonicSampler {
     this.finalizedForTrack = true;
 
     const n = this.frames.length;
+    let kickAvg = 0;
+    let kickDeltaSum = 0;
     let bassAvg = 0;
     let midAvg = 0;
     let trebleAvg = 0;
@@ -1043,7 +1405,13 @@ export class LiveSonicSampler {
     let rmsMax = 0;
     let rmsAvg = 0;
 
-    for (const fr of this.frames) {
+    for (let i = 0; i < n; i++) {
+      const fr = this.frames[i];
+      kickAvg += fr.kick;
+      if (i > 0) {
+        const dk = fr.kick - this.frames[i - 1].kick;
+        if (dk > 0) kickDeltaSum += dk;
+      }
       bassAvg += fr.bass;
       midAvg += fr.mid;
       trebleAvg += fr.treble;
@@ -1053,6 +1421,7 @@ export class LiveSonicSampler {
       rmsAvg += fr.rms;
       if (fr.rms > rmsMax) rmsMax = fr.rms;
     }
+    kickAvg /= n;
     bassAvg /= n;
     midAvg /= n;
     trebleAvg /= n;
@@ -1060,6 +1429,12 @@ export class LiveSonicSampler {
     flatnessAvg /= n;
     fluxAvg /= n;
     rmsAvg /= n;
+
+    const kickModulation =
+      kickAvg > 0.02
+        ? Math.max(0, Math.min(1, (kickDeltaSum / Math.max(1, n - 1)) / (kickAvg * 0.45)))
+        : 0;
+    const harmonicPurity = Math.max(0, Math.min(1, (1 - flatnessAvg) * (0.55 + midAvg * 0.45)));
 
     let fluxVar = 0;
     for (const fr of this.frames) {
@@ -1089,25 +1464,36 @@ export class LiveSonicSampler {
       zeroE += v * v;
     }
     let bestCorr = 0;
+    let bestLag = 0;
     if (zeroE > 1e-8) {
       for (let lag = 3; lag <= 8; lag++) {
         let c = 0;
         for (let i = 0; i < n - lag; i++) {
           c += (this.frames[i].flux - fluxAvg) * (this.frames[i + lag].flux - fluxAvg);
         }
-        bestCorr = Math.max(bestCorr, c / zeroE);
+        const norm = c / zeroE;
+        if (norm > bestCorr) {
+          bestCorr = norm;
+          bestLag = lag;
+        }
       }
     }
+    const beatRegularity = Math.max(0, Math.min(1, bestCorr));
+    const estimatedBpm =
+      bestLag > 0 && beatRegularity >= 0.35 ? Math.round(60 / (bestLag * 0.12)) : 0;
 
     const classified = classifyFromAcousticFeatures({
       onsetDensity,
-      beatRegularity: Math.max(0, Math.min(1, bestCorr)),
+      beatRegularity,
+      estimatedBpm,
+      kickModulation,
+      harmonicPurity,
       spectralCentroidHz: Math.round(centroidAvg),
       spectralFlatness: flatnessAvg,
       bassRatio: bassAvg,
       midRatio: midAvg,
       trebleRatio: trebleAvg,
-      crestFactor: Math.min(10, rmsMax / Math.max(0.01, rmsAvg) * 2.2),
+      crestFactor: Math.min(10, (rmsMax / Math.max(0.01, rmsAvg)) * 2.2),
       silenceRatio: 0,
       track,
     });
@@ -1119,7 +1505,10 @@ export class LiveSonicSampler {
       confidence: Math.min(0.84, classified.confidence),
       source: 'live-fft',
       onsetDensity: Number(onsetDensity.toFixed(2)),
-      beatRegularity: Number(Math.max(0, Math.min(1, bestCorr)).toFixed(2)),
+      beatRegularity: Number(beatRegularity.toFixed(2)),
+      estimatedBpm,
+      kickModulation: Number(kickModulation.toFixed(2)),
+      harmonicPurity: Number(harmonicPurity.toFixed(2)),
       spectralCentroidHz: Math.round(centroidAvg),
       spectralFlatness: Number(flatnessAvg.toFixed(2)),
       bassRatio: Number(bassAvg.toFixed(2)),

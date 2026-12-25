@@ -811,6 +811,10 @@ const NON_DANCE_KEYWORDS_RE =
 
 const SONIC_LABEL_MAP: Record<SpecificSonicTrackType, string> = {
   ambient: 'Ambient & Drone',
+  'new-age': 'New Age & Meditative',
+  electronica: 'Electronica & IDM',
+  techno: 'Techno',
+  house: 'House',
   electronic: 'Electronic & Dance',
   chill: 'Lo-Fi / Chill',
   hiphop: 'Hip-Hop & Rap',
@@ -822,12 +826,16 @@ const SONIC_LABEL_MAP: Record<SpecificSonicTrackType, string> = {
 };
 
 const DEFAULT_BPM_BY_SONIC: Record<SpecificSonicTrackType, number> = {
+  techno: 132,
+  house: 122,
+  electronica: 114,
   electronic: 124,
   hiphop: 94,
   'pop-world': 114,
   'rnb-jazz': 102,
   'rock-indie': 120,
   chill: 84,
+  'new-age': 68,
   ambient: 64,
   'acoustic-classical': 74,
   spoken: 68,
@@ -857,6 +865,18 @@ export function classifyTrackForDance(input: {
     if (resolved.profile) {
       beatRegularity = resolved.profile.beatRegularity;
     }
+  } else if (/\btechno\b/i.test(genreText)) {
+    sonicType = 'techno';
+    beatRegularity = 0.78;
+  } else if (/\bhouse\b/i.test(genreText)) {
+    sonicType = 'house';
+    beatRegularity = 0.76;
+  } else if (/\b(electronica|idm|synthwave|breakbeat)\b/i.test(genreText)) {
+    sonicType = 'electronica';
+    beatRegularity = 0.58;
+  } else if (/\b(new[\s-]?age|meditation|healing|reiki|spa|chakra)\b/i.test(genreText)) {
+    sonicType = 'new-age';
+    beatRegularity = 0.18;
   } else if (NON_DANCE_KEYWORDS_RE.test(genreText)) {
     sonicType = /\b(podcast|spoken|lecture|interview|audiobook)\b/i.test(genreText)
       ? 'spoken'
