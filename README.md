@@ -98,7 +98,7 @@ npm run tauri build
 Found a bug or playback issue in CloudPlay? Submit a report through our **Bug Report Kiosk** — every submission is logged directly to our public tracking sheet:
 
 - **Google Sheet Log:** [CloudPlay Bug Reports (Google Sheet)](https://docs.google.com/spreadsheets/d/1MfhK-UYD6u6mrxnUZ4PP-dGiyyEY43-kE81ajT2dJXw/edit?resourcekey=&gid=1505370326#gid=1505370326)
-- **Bug Report Form:** [CloudPlay Bug Report Kiosk](https://docs.google.com/forms/d/1BZ8CCvHhFH6UqqkRsVKwN1fLClDpsbFlE1KsPo0Z1rw/viewform) *(also embedded on [Wholebitmedia — CloudPlay](https://sites.google.com/view/wholebitmedia/cloudplay))*
+- **Bug Report Form:** [CloudPlay Bug Report Kiosk](https://docs.google.com/forms/d/e/1FAIpQLSfJTHC0CVyB9sgu1YHGloWJwwhAUl15jAr8GiYGm5Zh05dCZw/viewform?usp=header) *(also embedded on [Wholebitmedia — CloudPlay](https://sites.google.com/view/wholebitmedia/cloudplay))*
 - **Direct Response Email:** `wholebitmedia@gmail.com`
 - **GitHub Issues:** [Whole-Bit-Media/Cloudplayer Issues](https://github.com/Whole-Bit-Media/Cloudplayer/issues)
 
