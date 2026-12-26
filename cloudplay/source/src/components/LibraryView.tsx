@@ -40,6 +40,7 @@ import {
   Shuffle,
   Sparkles,
   StickyNote,
+  Tag,
   Trash2,
   User,
   Users,
@@ -48,11 +49,14 @@ import {
 } from 'lucide-react';
 import {
   formatAllowedTypesLabel,
+  getAlbumGenreOverride,
   getTrackEffectiveGenre,
+  getTrackManualGenreOverride,
   loadAllSonicProfiles,
   loadLibraryRandomizerPrefs,
   saveLibraryRandomizerPrefs,
   scanTrackAudioUrlSonicProfile,
+  setAlbumGenreOverride,
   SONIC_TYPE_OPTIONS,
   SonicTrackType,
   SpecificSonicTrackType,
@@ -82,6 +86,8 @@ import {
   PublicProfileDoc,
 } from '../social/types';
 import {
+  CANONICAL_GENRES,
+  CanonicalGenre,
   getTrackCleanGenre,
   hasUnknownOrGenericArtist,
   isGenreDrilldownEligible,
@@ -341,7 +347,8 @@ export function getTrackOriginLabel(t: Track): { primary: string; secondary: str
       secondary: 'YouTube',
     };
   }
-  const cleanGenre = getTrackCleanGenre(t);
+  const manualGenre = getTrackManualGenreOverride(t);
+  const cleanGenre = manualGenre ?? getTrackCleanGenre(t);
   return {
     primary: (t.album || 'Singles & Loose Tracks').trim(),
     secondary: cleanGenre ?? t.sourceName,
@@ -568,6 +575,8 @@ export function LibraryView({
   const [searchDropdownOpen, setSearchDropdownOpen] = useState(false);
   const [searchHighlightIdx, setSearchHighlightIdx] = useState(0);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const [albumGenreMenuOpen, setAlbumGenreMenuOpen] = useState(false);
+  const albumGenreMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Shift Multi-Select + Marquee Drag Rectangle + Right-Click Selection Context Menu
   const [shiftHeld, setShiftHeld] = useState(false);
@@ -756,6 +765,28 @@ export function LibraryView({
     return () => window.removeEventListener('mousedown', onDocDown);
   }, [searchDropdownOpen]);
 
+  useEffect(() => {
+    if (!albumGenreMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (albumGenreMenuRef.current && target && albumGenreMenuRef.current.contains(target)) return;
+      setAlbumGenreMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAlbumGenreMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [albumGenreMenuOpen]);
+
+  useEffect(() => {
+    setAlbumGenreMenuOpen(false);
+  }, [selectedArtist, selectedAlbum]);
+
   // Reset sub-filters when switching to a specific playlist from sidebar
   useEffect(() => {
     if (activePlaylist) {
@@ -913,7 +944,8 @@ export function LibraryView({
       (t) =>
         !isImageTrack(t) &&
         !isVideoTrack(t) &&
-        (isGenreDrilldownEligible(t) ||
+        (Boolean(getTrackManualGenreOverride(t)) ||
+          isGenreDrilldownEligible(t) ||
           (useSonicTrueType &&
             !isUntitledOrNumberedTrack(t) &&
             Boolean(getTrackEffectiveGenre(t, true))))
@@ -2789,6 +2821,61 @@ export function LibraryView({
     return null;
   }, [selectedAlbum, artistAlbums, allAlbums, baseFilteredTracks]);
 
+  const selectedAlbumGenreInfo = useMemo(() => {
+    void sonicRev;
+    if (!selectedAlbum) {
+      return { assigned: null as CanonicalGenre | null, effective: null as CanonicalGenre | null };
+    }
+    const albumTracksList =
+      selectedAlbumEntry?.tracks && selectedAlbumEntry.tracks.length > 0
+        ? selectedAlbumEntry.tracks
+        : baseFilteredTracks;
+    const inferredArtist = selectedArtist || albumTracksList[0]?.artist || null;
+    const assigned =
+      getAlbumGenreOverride(inferredArtist, selectedAlbum) ??
+      albumTracksList.map((t) => getTrackManualGenreOverride(t)).find((g): g is CanonicalGenre => Boolean(g)) ??
+      null;
+    if (assigned) {
+      return { assigned, effective: assigned };
+    }
+    const counts = new Map<CanonicalGenre, number>();
+    for (const t of albumTracksList) {
+      const g = getTrackEffectiveGenre(t, useSonicTrueType);
+      if (g) counts.set(g, (counts.get(g) ?? 0) + 1);
+    }
+    let best: CanonicalGenre | null = null;
+    let bestCount = 0;
+    for (const [g, count] of counts.entries()) {
+      if (count > bestCount) {
+        best = g;
+        bestCount = count;
+      }
+    }
+    return { assigned: null, effective: best };
+  }, [selectedAlbum, selectedArtist, selectedAlbumEntry, baseFilteredTracks, useSonicTrueType, sonicRev]);
+
+  const handleAssignSelectedAlbumGenre = (genre: CanonicalGenre | null) => {
+    if (!selectedAlbum) return;
+    const albumTracksList =
+      selectedAlbumEntry?.tracks && selectedAlbumEntry.tracks.length > 0
+        ? selectedAlbumEntry.tracks
+        : filteredTracks;
+    const uniqueAlbumTracks = deduplicateTracks([...albumTracksList, ...filteredTracks]);
+    const targetArtist = selectedArtist || uniqueAlbumTracks[0]?.artist || null;
+    setAlbumGenreOverride(targetArtist, selectedAlbum, genre, uniqueAlbumTracks);
+    setAlbumGenreMenuOpen(false);
+    setSonicRev((r) => r + 1);
+    if (genre) {
+      onNotify?.(
+        `Assigned genre "${genre}" to "${selectedAlbum}" (${uniqueAlbumTracks.length} ${
+          uniqueAlbumTracks.length === 1 ? 'track' : 'tracks'
+        })`
+      );
+    } else {
+      onNotify?.(`Reset genre for "${selectedAlbum}" to auto-detect`);
+    }
+  };
+
   const onlineRoster = useMemo(() => {
     return publicProfiles
       .filter((p) => isProfileOnline(p))
@@ -4588,6 +4675,26 @@ export function LibraryView({
                     <span className="font-mono tabular-nums text-[#E5E7EB]">
                       {filteredTracks.length} {filteredTracks.length === 1 ? 'track' : 'tracks'}
                     </span>
+                    {selectedAlbumGenreInfo.effective && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
+                            selectedAlbumGenreInfo.assigned
+                              ? 'bg-[#E08E45]/15 border-[#E08E45]/45 text-[#F5CFA0]'
+                              : 'bg-white/[0.05] border-white/10 text-[#D1D5DB]'
+                          }`}
+                          title={
+                            selectedAlbumGenreInfo.assigned
+                              ? 'Manually assigned album genre'
+                              : 'Detected album genre'
+                          }
+                        >
+                          <Tag className="w-2.5 h-2.5" />
+                          <span>{selectedAlbumGenreInfo.effective}</span>
+                        </span>
+                      </>
+                    )}
                   </div>
                   <h2 className="text-2xl font-display font-bold text-[#F3F4F6] truncate">
                     {selectedAlbum}
@@ -4653,6 +4760,79 @@ export function LibraryView({
                         </button>
                       </>
                     )}
+                    <div ref={albumGenreMenuRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setAlbumGenreMenuOpen((v) => !v)}
+                        aria-expanded={albumGenreMenuOpen}
+                        aria-haspopup="listbox"
+                        className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                          selectedAlbumGenreInfo.assigned
+                            ? 'bg-[#E08E45]/18 border-[#E08E45]/55 text-[#F5CFA0] hover:bg-[#E08E45]/25'
+                            : 'bg-[#181B22] border-white/12 text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/55'
+                        }`}
+                        title="Assign a genre to this album and all of its tracks"
+                      >
+                        <Tag className="w-3.5 h-3.5 text-[#E08E45]" />
+                        <span>
+                          {selectedAlbumGenreInfo.assigned
+                            ? `Genre: ${selectedAlbumGenreInfo.assigned}`
+                            : selectedAlbumGenreInfo.effective
+                              ? `Assign Genre (${selectedAlbumGenreInfo.effective})`
+                              : 'Assign Genre'}
+                        </span>
+                        <ChevronDown className="w-3.5 h-3.5 opacity-75" />
+                      </button>
+                      {albumGenreMenuOpen && (
+                        <div
+                          role="listbox"
+                          aria-label="Assign album genre"
+                          className="absolute left-0 top-full mt-1.5 z-40 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl bg-[#14171F] border border-white/15 shadow-2xl p-2.5 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 px-1 pb-1.5 border-b border-white/[0.08]">
+                            <span className="text-[11px] font-semibold text-[#E5E7EB]">
+                              Assign Genre to Album
+                            </span>
+                            {selectedAlbumGenreInfo.assigned && (
+                              <button
+                                type="button"
+                                onClick={() => handleAssignSelectedAlbumGenre(null)}
+                                className="text-[11px] text-[#9CA3AF] hover:text-[#E08E45] transition-colors cursor-pointer"
+                              >
+                                Reset to Auto
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1 max-h-64 overflow-y-auto pr-0.5">
+                            {CANONICAL_GENRES.map((genre) => {
+                              const isAssigned = selectedAlbumGenreInfo.assigned === genre;
+                              const isDetected =
+                                !selectedAlbumGenreInfo.assigned &&
+                                selectedAlbumGenreInfo.effective === genre;
+                              return (
+                                <button
+                                  key={genre}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isAssigned}
+                                  onClick={() => handleAssignSelectedAlbumGenre(genre)}
+                                  className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors cursor-pointer ${
+                                    isAssigned
+                                      ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                                      : isDetected
+                                        ? 'bg-white/[0.08] text-[#F3F4F6] border border-white/15'
+                                        : 'text-[#D1D5DB] hover:bg-white/[0.06] hover:text-white'
+                                  }`}
+                                >
+                                  <span className="truncate">{genre}</span>
+                                  {isAssigned && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     {selectedArtist && (
                       <button
                         type="button"
@@ -5126,6 +5306,7 @@ export function LibraryView({
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
                 {allAlbums.map((alb) => {
                   const albNote = notesMap[makeAlbumNoteKey(alb.artist, alb.name)];
+                  const albAssignedGenre = getAlbumGenreOverride(alb.artist, alb.name);
                   const playKey = `album-grid-play:${alb.key}`;
                   const queueKey = `album-grid-queue:${alb.key}`;
                   return (
@@ -5154,6 +5335,11 @@ export function LibraryView({
                             <Disc3 className="w-10 h-10 text-white/60" />
                           </div>
                         )}
+                        {albAssignedGenre && (
+                          <div className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/75 border border-[#E08E45]/50 text-[10px] font-medium text-[#F5CFA0] backdrop-blur-sm max-w-[60%] truncate">
+                            {albAssignedGenre}
+                          </div>
+                        )}
                         <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity px-2 py-0.5 rounded bg-black/75 border border-white/15 text-[10px] font-medium text-white backdrop-blur-sm">
                           View Tracks
                         </div>
@@ -5170,7 +5356,7 @@ export function LibraryView({
                       <div className="px-2.5 pt-2 pb-1 flex items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0F1116]">
                         <div className="min-w-0 text-[10px] font-mono tabular-nums text-[#9CA3AF] truncate">
                           {alb.tracks.length} {alb.tracks.length === 1 ? 'track' : 'tracks'} ·{' '}
-                          {Array.from(alb.sources)[0]}
+                          {albAssignedGenre ?? Array.from(alb.sources)[0]}
                         </div>
                         <button
                           type="button"

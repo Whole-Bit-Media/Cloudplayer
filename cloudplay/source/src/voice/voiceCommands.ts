@@ -765,9 +765,12 @@ export interface UseVoiceCommandListenerOptions {
   onStatusNotice?: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
 }
 
+export type VoiceMicEngineMode = 'browser' | 'cloud';
+
 export interface VoiceCommandListenerState {
   supported: boolean;
   listening: boolean;
+  engineMode: VoiceMicEngineMode;
   interimTranscript: string;
   lastTranscript: string;
   lastMatchedLabel: string;
@@ -785,14 +788,65 @@ export interface VoiceCommandListenerState {
 
 const VOICE_DUCK_STORAGE_KEY = 'cloudplay_voice_duck_v1';
 
+function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  return '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
+}
+
+function canUseCloudMicFallback(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  return (
+    typeof navigator.mediaDevices?.getUserMedia === 'function' &&
+    typeof MediaRecorder !== 'undefined'
+  );
+}
+
+function pickSupportedRecorderMime(): string {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return 'audio/webm';
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+    'audio/ogg',
+  ];
+  for (const mime of candidates) {
+    try {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    } catch {
+      // ignore
+    }
+  }
+  return '';
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read audio clip'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function useVoiceCommandListener({
   language,
   onCommand,
   onBeforeStart,
   onStatusNotice,
 }: UseVoiceCommandListenerOptions): VoiceCommandListenerState {
-  const supported = Boolean(getSpeechRecognitionCtor());
+  const supported = Boolean(getSpeechRecognitionCtor() || canUseCloudMicFallback());
+  const defaultPreferCloud = !getSpeechRecognitionCtor() || isTauriRuntime();
   const [listening, setListening] = useState(false);
+  const [engineMode, setEngineMode] = useState<VoiceMicEngineMode>(() =>
+    defaultPreferCloud ? 'cloud' : 'browser'
+  );
   const [interimTranscript, setInterimTranscript] = useState('');
   const [lastTranscript, setLastTranscript] = useState('');
   const [lastMatchedLabel, setLastMatchedLabel] = useState('');
@@ -821,21 +875,41 @@ export function useVoiceCommandListener({
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const shouldListenRef = useRef(false);
+  const preferCloudMicRef = useRef<boolean>(defaultPreferCloud);
+  const browserNetworkFailCountRef = useRef(0);
   const restartTimerRef = useRef<number | null>(null);
   const interimTimerRef = useRef<number | null>(null);
   const executedResultIndicesRef = useRef<Set<number>>(new Set());
   const lastDispatchRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const languageRef = useRef(language);
   const onCommandRef = useRef(onCommand);
   const onBeforeStartRef = useRef(onBeforeStart);
   const onStatusNoticeRef = useRef(onStatusNotice);
+  languageRef.current = language;
   onCommandRef.current = onCommand;
   onBeforeStartRef.current = onBeforeStart;
   onStatusNoticeRef.current = onStatusNotice;
+
+  // Cloud Mic fallback refs (getUserMedia + Web Audio VAD + MediaRecorder -> /api/voice/transcribe)
+  const cloudStreamRef = useRef<MediaStream | null>(null);
+  const cloudAudioCtxRef = useRef<AudioContext | null>(null);
+  const cloudVadTimerRef = useRef<number | null>(null);
+  const cloudRecorderRef = useRef<MediaRecorder | null>(null);
+  const cloudFetchAbortRef = useRef<AbortController | null>(null);
+  const cloudTranscribingRef = useRef(false);
+  const cloudSessionIdRef = useRef(0);
 
   const clearInterimTimer = useCallback(() => {
     if (interimTimerRef.current !== null) {
       window.clearTimeout(interimTimerRef.current);
       interimTimerRef.current = null;
+    }
+  }, []);
+
+  const clearRestartTimer = useCallback(() => {
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
     }
   }, []);
 
@@ -858,18 +932,52 @@ export function useVoiceCommandListener({
     onCommandRef.current(action, rawTranscript);
   }, []);
 
-  const clearRestartTimer = useCallback(() => {
-    if (restartTimerRef.current !== null) {
-      window.clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = null;
+  const stopCloudMicResources = useCallback(() => {
+    cloudSessionIdRef.current += 1;
+    if (cloudVadTimerRef.current !== null) {
+      window.clearInterval(cloudVadTimerRef.current);
+      cloudVadTimerRef.current = null;
+    }
+    if (cloudFetchAbortRef.current) {
+      try {
+        cloudFetchAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      cloudFetchAbortRef.current = null;
+    }
+    cloudTranscribingRef.current = false;
+    const rec = cloudRecorderRef.current;
+    cloudRecorderRef.current = null;
+    if (rec) {
+      rec.ondataavailable = null;
+      rec.onstop = null;
+      rec.onerror = null;
+      try {
+        if (rec.state !== 'inactive') rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    const ctx = cloudAudioCtxRef.current;
+    cloudAudioCtxRef.current = null;
+    if (ctx) {
+      void ctx.close().catch(() => {});
+    }
+    const stream = cloudStreamRef.current;
+    cloudStreamRef.current = null;
+    if (stream) {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      });
     }
   }, []);
 
-  const stopListening = useCallback(() => {
-    shouldListenRef.current = false;
-    clearRestartTimer();
-    clearInterimTimer();
-    executedResultIndicesRef.current.clear();
+  const stopBrowserRecognition = useCallback(() => {
     const rec = recognitionRef.current;
     recognitionRef.current = null;
     if (rec) {
@@ -887,13 +995,325 @@ export function useVoiceCommandListener({
         }
       }
     }
+  }, []);
+
+  const stopListening = useCallback(() => {
+    shouldListenRef.current = false;
+    clearRestartTimer();
+    clearInterimTimer();
+    executedResultIndicesRef.current.clear();
+    stopBrowserRecognition();
+    stopCloudMicResources();
     setListening(false);
     setInterimTranscript('');
-  }, [clearInterimTimer, clearRestartTimer]);
+  }, [clearInterimTimer, clearRestartTimer, stopBrowserRecognition, stopCloudMicResources]);
+
+  const startCloudMicSession = useCallback(
+    async (notifySwitch = false) => {
+      stopBrowserRecognition();
+      stopCloudMicResources();
+      clearRestartTimer();
+      clearInterimTimer();
+
+      if (!canUseCloudMicFallback()) {
+        const msg =
+          'Microphone capture is unavailable in this browser. Use the voice command bar or allow microphone access.';
+        setError(msg);
+        onStatusNoticeRef.current?.(msg, 'warning');
+        shouldListenRef.current = false;
+        setListening(false);
+        return;
+      }
+
+      const sessionId = ++cloudSessionIdRef.current;
+      setEngineMode('cloud');
+      setError(null);
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (err) {
+        if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+        const name = err instanceof Error ? err.name : '';
+        const msg =
+          name === 'NotAllowedError' || name === 'PermissionDeniedError'
+            ? 'Microphone access was blocked. Allow microphone permissions in your browser to use voice commands.'
+            : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+              ? 'No microphone detected on this device.'
+              : 'Could not open your microphone. Check browser audio permissions and try again.';
+        setError(msg);
+        onStatusNoticeRef.current?.(msg, 'warning');
+        shouldListenRef.current = false;
+        setListening(false);
+        return;
+      }
+
+      if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      cloudStreamRef.current = stream;
+      setListening(true);
+      setError(null);
+      if (notifySwitch) {
+        onStatusNoticeRef.current?.(
+          'Switched to built-in Cloud Mic — speak any command clearly.',
+          'info'
+        );
+      }
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        const msg = 'Web Audio is unavailable for microphone voice detection.';
+        setError(msg);
+        shouldListenRef.current = false;
+        setListening(false);
+        stopCloudMicResources();
+        return;
+      }
+
+      const audioCtx = new AudioCtx();
+      cloudAudioCtxRef.current = audioCtx;
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.resume().catch(() => {});
+      }
+
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      const waveBuf = new Uint8Array(analyser.fftSize);
+
+      const chosenMime = pickSupportedRecorderMime();
+      const MIN_TRANSCRIBE_COOLDOWN_MS = 2200;
+      const IDLE_AUTO_STOP_MS = 180_000;
+      let noiseFloor = 0.015;
+      let speechActive = false;
+      let sustainedLoudFrames = 0;
+      let speechStartedAt = 0;
+      let lastVoiceAt = 0;
+      let lastRequestAt = 0;
+      let nextAllowedCaptureAt = 0;
+      let consecutiveEmptyCount = 0;
+      let lastMatchedOrSpokenAt = Date.now();
+      let chunks: Blob[] = [];
+
+      const finalizeUtterance = (recordedChunks: Blob[], mimeUsed: string) => {
+        if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+        if (recordedChunks.length === 0) {
+          setInterimTranscript('');
+          return;
+        }
+        const clip = new Blob(recordedChunks, { type: mimeUsed || 'audio/webm' });
+        if (clip.size < 2200) {
+          setInterimTranscript('');
+          return;
+        }
+
+        const now = Date.now();
+        if (now - lastRequestAt < MIN_TRANSCRIBE_COOLDOWN_MS) {
+          setInterimTranscript('');
+          return;
+        }
+        lastRequestAt = now;
+        nextAllowedCaptureAt = now + MIN_TRANSCRIBE_COOLDOWN_MS;
+        cloudTranscribingRef.current = true;
+        setInterimTranscript('Recognizing…');
+
+        void (async () => {
+          const controller = new AbortController();
+          cloudFetchAbortRef.current = controller;
+          try {
+            const base64 = await blobToBase64(clip);
+            if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+            const res = await fetch('/api/voice/transcribe', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                audioBase64: base64,
+                mimeType: clip.type || mimeUsed || 'audio/webm',
+                language: languageRef.current,
+              }),
+              signal: controller.signal,
+            });
+            if (res.status === 429) {
+              const msg = 'Voice mic paused briefly to avoid too many requests. Click Mic to resume.';
+              setError(msg);
+              onStatusNoticeRef.current?.(msg, 'warning');
+              shouldListenRef.current = false;
+              stopCloudMicResources();
+              setListening(false);
+              setInterimTranscript('');
+              return;
+            }
+            if (!res.ok) {
+              const errData = (await res.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errData.error || `Transcription failed (${res.status})`);
+            }
+            const data = (await res.json()) as { transcript?: string };
+            if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+            const transcript = (data.transcript ?? '').trim();
+            setError(null);
+            setInterimTranscript('');
+            if (transcript) {
+              consecutiveEmptyCount = 0;
+              lastMatchedOrSpokenAt = Date.now();
+              const parsed = parseVoiceCommand(transcript);
+              if (parsed) {
+                dispatchParsed(parsed, transcript);
+              } else {
+                setLastTranscript(transcript);
+                setLastUnmatchedTranscript(transcript);
+                setLastUnmatchedAt(Date.now());
+              }
+            } else {
+              // Ambient noise or music bleed triggered a clip with no human speech — raise floor & back off
+              consecutiveEmptyCount += 1;
+              noiseFloor = Math.min(0.06, noiseFloor * 1.25 + 0.004);
+              const backoffMs = Math.min(12_000, MIN_TRANSCRIBE_COOLDOWN_MS * Math.pow(2, consecutiveEmptyCount - 1));
+              nextAllowedCaptureAt = Date.now() + backoffMs;
+            }
+          } catch (err) {
+            if (controller.signal.aborted) return;
+            if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+            setInterimTranscript('');
+            nextAllowedCaptureAt = Date.now() + 5000;
+            const msg = err instanceof Error ? err.message : 'Could not transcribe voice command.';
+            setError(msg);
+          } finally {
+            if (cloudFetchAbortRef.current === controller) {
+              cloudFetchAbortRef.current = null;
+            }
+            cloudTranscribingRef.current = false;
+          }
+        })();
+      };
+
+      const startClip = () => {
+        if (!cloudStreamRef.current || cloudRecorderRef.current) return;
+        chunks = [];
+        let recorder: MediaRecorder;
+        try {
+          recorder = chosenMime
+            ? new MediaRecorder(cloudStreamRef.current, { mimeType: chosenMime })
+            : new MediaRecorder(cloudStreamRef.current);
+        } catch {
+          recorder = new MediaRecorder(cloudStreamRef.current);
+        }
+        const activeMime = recorder.mimeType || chosenMime || 'audio/webm';
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            chunks.push(ev.data);
+          }
+        };
+        recorder.onstop = () => {
+          if (cloudRecorderRef.current === recorder) {
+            cloudRecorderRef.current = null;
+          }
+          const captured = chunks;
+          chunks = [];
+          finalizeUtterance(captured, activeMime);
+        };
+        recorder.onerror = () => {
+          if (cloudRecorderRef.current === recorder) {
+            cloudRecorderRef.current = null;
+          }
+          chunks = [];
+          speechActive = false;
+          setInterimTranscript('');
+        };
+        cloudRecorderRef.current = recorder;
+        try {
+          recorder.start(250);
+          speechActive = true;
+          sustainedLoudFrames = 0;
+          speechStartedAt = Date.now();
+          lastVoiceAt = speechStartedAt;
+          setInterimTranscript('Hearing you…');
+        } catch {
+          cloudRecorderRef.current = null;
+          speechActive = false;
+        }
+      };
+
+      const stopClip = () => {
+        speechActive = false;
+        sustainedLoudFrames = 0;
+        const recorder = cloudRecorderRef.current;
+        if (recorder && recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+          } catch {
+            cloudRecorderRef.current = null;
+          }
+        }
+      };
+
+      cloudVadTimerRef.current = window.setInterval(() => {
+        if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+        const now = Date.now();
+        if (!speechActive && !cloudTranscribingRef.current && now - lastMatchedOrSpokenAt >= IDLE_AUTO_STOP_MS) {
+          shouldListenRef.current = false;
+          stopCloudMicResources();
+          setListening(false);
+          setInterimTranscript('');
+          onStatusNoticeRef.current?.('Voice mic turned off after 3 minutes of inactivity.', 'info');
+          return;
+        }
+
+        analyser.getByteTimeDomainData(waveBuf);
+        let sq = 0;
+        for (let i = 0; i < waveBuf.length; i++) {
+          const v = (waveBuf[i] - 128) / 128;
+          sq += v * v;
+        }
+        const rms = Math.sqrt(sq / waveBuf.length);
+
+        if (!speechActive) {
+          // Gently adapt ambient noise floor while quiet
+          noiseFloor = noiseFloor * 0.92 + Math.min(rms, 0.05) * 0.08;
+          const startThreshold = Math.max(0.026, Math.min(0.095, noiseFloor * 2.6));
+          if (!cloudTranscribingRef.current && now >= nextAllowedCaptureAt && rms >= startThreshold) {
+            sustainedLoudFrames += 1;
+            // Require ~195ms (3 frames) of sustained vocal energy so clicks/drum hits never send requests
+            if (sustainedLoudFrames >= 3) {
+              startClip();
+            }
+          } else {
+            sustainedLoudFrames = 0;
+          }
+        } else {
+          const sustainThreshold = Math.max(0.016, noiseFloor * 1.75);
+          if (rms >= sustainThreshold) {
+            lastVoiceAt = now;
+          }
+          const elapsed = now - speechStartedAt;
+          const silenceFor = now - lastVoiceAt;
+          if ((elapsed >= 480 && silenceFor >= 880) || elapsed >= 6500) {
+            stopClip();
+          }
+        }
+      }, 65);
+    },
+    [clearInterimTimer, clearRestartTimer, dispatchParsed, stopBrowserRecognition, stopCloudMicResources]
+  );
 
   const startSession = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
+    if (!Ctor || preferCloudMicRef.current) {
+      if (canUseCloudMicFallback()) {
+        void startCloudMicSession(false);
+        return;
+      }
       const msg =
         'Browser speech recognition is unavailable here — use the quick voice command bar or Chrome/Safari/Edge.';
       setError(msg);
@@ -906,15 +1326,9 @@ export function useVoiceCommandListener({
     clearRestartTimer();
     clearInterimTimer();
     executedResultIndicesRef.current.clear();
-
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.abort();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
-    }
+    stopCloudMicResources();
+    stopBrowserRecognition();
+    setEngineMode('browser');
 
     const rec = new Ctor();
     rec.continuous = true;
@@ -923,11 +1337,13 @@ export function useVoiceCommandListener({
     rec.lang = uiLanguageToSpeechLocale(language);
 
     rec.onstart = () => {
+      browserNetworkFailCountRef.current = 0;
       setError(null);
       setListening(true);
     };
 
     rec.onresult = (ev) => {
+      browserNetworkFailCountRef.current = 0;
       let interimDisplay = '';
       let latestInterimIdx = -1;
       let latestInterimRes: SpeechRecognitionResultLike | null = null;
@@ -1009,6 +1425,25 @@ export function useVoiceCommandListener({
         setListening(false);
         return;
       }
+      if (code === 'network') {
+        browserNetworkFailCountRef.current += 1;
+        // Browser Web Speech API commonly throws "network" inside iframes, Brave, Electron, or VPNs.
+        // Immediately switch to the built-in Cloud Mic (getUserMedia + /api/voice/transcribe) instead of looping!
+        if (canUseCloudMicFallback()) {
+          preferCloudMicRef.current = true;
+          stopBrowserRecognition();
+          clearRestartTimer();
+          void startCloudMicSession(true);
+          return;
+        }
+        const msg =
+          'Browser speech service cannot reach the network. Type commands in the voice bar below or try Chrome/Safari.';
+        setError(msg);
+        onStatusNoticeRef.current?.(msg, 'warning');
+        shouldListenRef.current = false;
+        setListening(false);
+        return;
+      }
       setError(`Voice mic issue: ${code}`);
     };
 
@@ -1018,13 +1453,13 @@ export function useVoiceCommandListener({
       }
       clearInterimTimer();
       setInterimTranscript('');
-      if (shouldListenRef.current) {
+      if (shouldListenRef.current && !preferCloudMicRef.current) {
         restartTimerRef.current = window.setTimeout(() => {
-          if (shouldListenRef.current) {
+          if (shouldListenRef.current && !preferCloudMicRef.current) {
             startSession();
           }
         }, 280);
-      } else {
+      } else if (!shouldListenRef.current) {
         setListening(false);
       }
     };
@@ -1034,10 +1469,23 @@ export function useVoiceCommandListener({
       rec.start();
       setListening(true);
     } catch {
-      shouldListenRef.current = false;
-      setListening(false);
+      if (canUseCloudMicFallback()) {
+        preferCloudMicRef.current = true;
+        void startCloudMicSession(true);
+      } else {
+        shouldListenRef.current = false;
+        setListening(false);
+      }
     }
-  }, [clearInterimTimer, clearRestartTimer, dispatchParsed, language]);
+  }, [
+    clearInterimTimer,
+    clearRestartTimer,
+    dispatchParsed,
+    language,
+    startCloudMicSession,
+    stopBrowserRecognition,
+    stopCloudMicResources,
+  ]);
 
   const startListening = useCallback(() => {
     // Unlock audio graph & media elements inside this trusted click gesture
@@ -1056,9 +1504,9 @@ export function useVoiceCommandListener({
     }
   }, [listening, startListening, stopListening]);
 
-  // Update recognition locale cleanly if UI language changes while listening
+  // Update browser recognition locale cleanly if UI language changes while listening
   useEffect(() => {
-    if (!shouldListenRef.current) return;
+    if (!shouldListenRef.current || preferCloudMicRef.current) return;
     startSession();
   }, [language, startSession]);
 
@@ -1082,6 +1530,7 @@ export function useVoiceCommandListener({
   return {
     supported,
     listening,
+    engineMode,
     interimTranscript,
     lastTranscript,
     lastMatchedLabel,

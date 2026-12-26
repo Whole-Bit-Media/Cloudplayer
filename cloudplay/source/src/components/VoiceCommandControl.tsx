@@ -259,7 +259,16 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
               <span className="truncate max-w-[220px]">{blockedPrompt.label}</span>
             </button>
           ) : voice.error ? (
-            <span className="text-amber-300 truncate">{voice.error}</span>
+            <div className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="text-amber-300 truncate">{voice.error}</span>
+              <button
+                type="button"
+                onClick={() => voice.startListening()}
+                className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-400/40 text-[10px] font-semibold shrink-0"
+              >
+                Retry
+              </button>
+            </div>
           ) : voice.interimTranscript ? (
             <span className="text-[#F3F4F6] italic truncate">“{voice.interimTranscript}”</span>
           ) : recentFlash && voice.lastMatchedLabel ? (

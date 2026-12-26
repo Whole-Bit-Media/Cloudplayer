@@ -130,7 +130,7 @@ export const SONIC_TYPE_OPTIONS: SonicTypeOption[] = [
   },
 ];
 
-export type SonicProfileSource = 'dsp-audio' | 'live-fft' | 'sonic-prior' | 'tag';
+export type SonicProfileSource = 'user-override' | 'dsp-audio' | 'live-fft' | 'sonic-prior' | 'tag';
 
 export interface TrackSonicProfile {
   trackId: string;
@@ -160,6 +160,7 @@ export interface TrackSonicProfile {
 }
 
 const SONIC_PROFILES_STORAGE_KEY = 'fazer_sonic_profiles_v2';
+const ALBUM_GENRE_OVERRIDES_STORAGE_KEY = 'fazer_album_genre_overrides_v1';
 const RANDOMIZER_PREFS_STORAGE_KEY = 'fazer_library_randomizer_prefs_v1';
 
 export type SpecificSonicTrackType = Exclude<SonicTrackType, 'all'>;
@@ -269,9 +270,144 @@ export function loadAllSonicProfiles(): Record<string, TrackSonicProfile> {
   return cachedProfiles;
 }
 
+let cachedAlbumGenreOverrides: Record<string, CanonicalGenre> | null = null;
+
+function normalizeAlbumPart(raw: string | null | undefined): string {
+  return (raw || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function makeAlbumGenreKey(artist: string | null | undefined, album: string): string {
+  const a = normalizeAlbumPart(artist);
+  const alb = normalizeAlbumPart(album);
+  const isGenericArtist =
+    !a || a === 'various' || a === 'various artists' || a === 'unknown artist' || a === 'unknown';
+  return `${isGenericArtist ? '' : a}::${alb}`;
+}
+
+export function loadAllAlbumGenreOverrides(): Record<string, CanonicalGenre> {
+  if (cachedAlbumGenreOverrides) return cachedAlbumGenreOverrides;
+  try {
+    const raw = window.localStorage.getItem(ALBUM_GENRE_OVERRIDES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, CanonicalGenre>;
+      if (parsed && typeof parsed === 'object') {
+        cachedAlbumGenreOverrides = parsed;
+        return cachedAlbumGenreOverrides;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  cachedAlbumGenreOverrides = {};
+  return cachedAlbumGenreOverrides;
+}
+
+export function getAlbumGenreOverride(
+  artist: string | null | undefined,
+  album: string | null | undefined
+): CanonicalGenre | null {
+  const alb = normalizeAlbumPart(album);
+  if (!alb) return null;
+  const all = loadAllAlbumGenreOverrides();
+  const exactKey = makeAlbumGenreKey(artist, alb);
+  if (all[exactKey]) return all[exactKey];
+  const anyArtistKey = `::${alb}`;
+  if (all[anyArtistKey]) return all[anyArtistKey];
+  return null;
+}
+
+export function getTrackManualGenreOverride(track: Track): CanonicalGenre | null {
+  const profiles = loadAllSonicProfiles();
+  const saved = profiles[track.id];
+  if (saved && saved.source === 'user-override' && saved.canonicalGenre) {
+    return saved.canonicalGenre;
+  }
+  if (track.album) {
+    const albumOverride = getAlbumGenreOverride(track.artist, track.album);
+    if (albumOverride) return albumOverride;
+  }
+  return null;
+}
+
+export function setAlbumGenreOverride(
+  artist: string | null | undefined,
+  album: string,
+  genre: CanonicalGenre | null,
+  albumTracks?: Track[]
+): void {
+  const alb = normalizeAlbumPart(album);
+  if (!alb) return;
+
+  const exactKey = makeAlbumGenreKey(artist, album);
+  const allAlbumOverrides = { ...loadAllAlbumGenreOverrides() };
+  if (genre) {
+    allAlbumOverrides[exactKey] = genre;
+    // Also clean out stale artist-less key if setting a specific artist key, or vice versa
+    if (exactKey !== `::${alb}` && allAlbumOverrides[`::${alb}`]) {
+      delete allAlbumOverrides[`::${alb}`];
+    }
+  } else {
+    delete allAlbumOverrides[exactKey];
+    delete allAlbumOverrides[`::${alb}`];
+  }
+
+  cachedAlbumGenreOverrides = allAlbumOverrides;
+  try {
+    window.localStorage.setItem(ALBUM_GENRE_OVERRIDES_STORAGE_KEY, JSON.stringify(allAlbumOverrides));
+  } catch {
+    // ignore quota errors
+  }
+
+  if (albumTracks && albumTracks.length > 0) {
+    const allProfiles = { ...loadAllSonicProfiles() };
+    const now = Date.now();
+    const mappedType = genre ? (canonicalGenreToSonicType(genre) ?? 'pop-world') : null;
+    for (const t of albumTracks) {
+      if (genre && mappedType) {
+        const prev = allProfiles[t.id];
+        allProfiles[t.id] = {
+          trackId: t.id,
+          trueType: mappedType,
+          canonicalGenre: genre,
+          confidence: 1,
+          source: 'user-override',
+          onsetDensity: prev?.onsetDensity ?? 0,
+          beatRegularity: prev?.beatRegularity ?? 0,
+          estimatedBpm: prev?.estimatedBpm,
+          kickModulation: prev?.kickModulation,
+          harmonicPurity: prev?.harmonicPurity,
+          spectralCentroidHz: prev?.spectralCentroidHz ?? 0,
+          spectralFlatness: prev?.spectralFlatness ?? 0,
+          bassRatio: prev?.bassRatio ?? 0,
+          midRatio: prev?.midRatio ?? 0,
+          trebleRatio: prev?.trebleRatio ?? 0,
+          updatedAt: now,
+        };
+      } else if (allProfiles[t.id]?.source === 'user-override') {
+        delete allProfiles[t.id];
+      }
+    }
+    cachedProfiles = allProfiles;
+    try {
+      window.localStorage.setItem(SONIC_PROFILES_STORAGE_KEY, JSON.stringify(allProfiles));
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  notifyProfileListeners();
+}
+
 export function saveSonicProfile(profile: TrackSonicProfile): void {
   const all = loadAllSonicProfiles();
   const prev = all[profile.trackId];
+  // Never overwrite an explicit user genre assignment with automated DSP/FFT analysis
+  if (prev && prev.source === 'user-override' && profile.source !== 'user-override') {
+    return;
+  }
   // Never overwrite a high-confidence decoded DSP fingerprint with a weaker live-fft sample
   if (
     prev &&
@@ -285,12 +421,13 @@ export function saveSonicProfile(profile: TrackSonicProfile): void {
     ...all,
     [profile.trackId]: profile,
   };
-  // Keep storage bounded to 1,200 most recent analyzed tracks
+  // Keep storage bounded to 1,200 most recent analyzed tracks (always preserving manual user overrides)
   const keys = Object.keys(next);
   if (keys.length > 1200) {
     keys
+      .filter((k) => next[k].source !== 'user-override')
       .sort((a, b) => (next[a].updatedAt || 0) - (next[b].updatedAt || 0))
-      .slice(0, keys.length - 1200)
+      .slice(0, Math.max(0, keys.length - 1200))
       .forEach((k) => delete next[k]);
   }
   cachedProfiles = next;
@@ -602,6 +739,17 @@ export function resolveTrackSonicClassification(
   confidence: number;
   profile?: TrackSonicProfile;
 } {
+  // 0. Explicit user-assigned genre (album or track) ALWAYS wins over tags, priors, and DSP
+  const manualGenre = getTrackManualGenreOverride(track);
+  if (manualGenre) {
+    return {
+      type: canonicalGenreToSonicType(manualGenre) ?? 'pop-world',
+      canonicalGenre: manualGenre,
+      source: 'user-override',
+      confidence: 1,
+    };
+  }
+
   const tagGenre = getTrackCleanGenre(track);
   const tagType = canonicalGenreToSonicType(tagGenre);
 
@@ -727,9 +875,16 @@ export function resolveTrackSonicClassification(
  */
 export function getTrackEffectiveGenre(track: Track, useSonicTrueType = true): CanonicalGenre | null {
   if (isTrackImage(track) || isTrackVideo(track)) return null;
+  const manualGenre = getTrackManualGenreOverride(track);
+  if (manualGenre) return manualGenre;
   if (!useSonicTrueType) return getTrackCleanGenre(track);
   const res = resolveTrackSonicClassification(track, true);
-  if (res.source === 'dsp-audio' || res.source === 'live-fft' || res.source === 'sonic-prior') {
+  if (
+    res.source === 'user-override' ||
+    res.source === 'dsp-audio' ||
+    res.source === 'live-fft' ||
+    res.source === 'sonic-prior'
+  ) {
     return res.canonicalGenre;
   }
   return getTrackCleanGenre(track);
