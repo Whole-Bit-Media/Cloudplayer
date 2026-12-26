@@ -731,5 +731,36 @@ export async function chatNativeOllama(params: {
   }
 }
 
+/**
+ * Transcribes a short spoken voice command clip natively through the Tauri Rust
+ * backend (supporting offline local Whisper via CLOUDPLAY_WHISPER_URL, direct
+ * Gemini via GEMINI_API_KEY, or native Rust HTTP to the hosted CloudPlay API).
+ * Returns null when not in Tauri or when running an older binary without the command.
+ */
+export async function transcribeNativeVoiceAudio(params: {
+  audioBase64: string;
+  mimeType: string;
+  language: string;
+  hostedUrl?: string;
+}): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as Window & { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') return null;
+  try {
+    const transcript = await internals.invoke('transcribe_voice_audio', {
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      language: params.language,
+      hostedUrl: params.hostedUrl?.trim() || null,
+    });
+    return typeof transcript === 'string' ? transcript : '';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Older desktop builds without transcribe_voice_audio fall back cleanly to Option A fetch
+    if (/unknown command|not found/i.test(msg)) return null;
+    throw new Error(msg);
+  }
+}
+
 
 

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { UiLanguageCode } from '../i18n/translations';
+import { HOSTED_STUDIO_URL } from '../social/firebase';
+import { transcribeNativeVoiceAudio } from '../utils/tauriWindow';
 import { cleanSpokenSongQuery } from './voiceMatch';
 
 export type VoiceUiModeTarget =
@@ -790,7 +792,50 @@ const VOICE_DUCK_STORAGE_KEY = 'cloudplay_voice_duck_v1';
 
 function isTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false;
-  return '__TAURI_INTERNALS__' in window || '__TAURI__' in window;
+  return (
+    window.location.hostname === 'tauri.localhost' ||
+    window.location.protocol === 'tauri:' ||
+    '__TAURI_INTERNALS__' in window ||
+    '__TAURI__' in window
+  );
+}
+
+function getVoiceTranscribeEndpoints(): string[] {
+  const configuredBase =
+    typeof import.meta !== 'undefined' &&
+    typeof (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ===
+      'string'
+      ? (import.meta as { env?: Record<string, string | undefined> }).env!.VITE_API_BASE_URL!.replace(
+          /\/+$/,
+          ''
+        )
+      : '';
+  const hostedEndpoint = `${(configuredBase || HOSTED_STUDIO_URL).replace(/\/+$/, '')}/api/voice/transcribe`;
+  if (isTauriRuntime()) {
+    return [hostedEndpoint, '/api/voice/transcribe'];
+  }
+  const sameOriginHosted =
+    typeof window !== 'undefined' && hostedEndpoint.startsWith(window.location.origin);
+  return sameOriginHosted ? ['/api/voice/transcribe'] : ['/api/voice/transcribe', hostedEndpoint];
+}
+
+async function parseJsonResponseSafely(
+  res: Response
+): Promise<{ okJson: boolean; data: { transcript?: string; error?: string } | null }> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const text = await res.text();
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { okJson: contentType.includes('application/json'), data: {} };
+  }
+  if (trimmed.startsWith('<') || (!contentType.includes('application/json') && !trimmed.startsWith('{'))) {
+    return { okJson: false, data: null };
+  }
+  try {
+    return { okJson: true, data: JSON.parse(trimmed) as { transcript?: string; error?: string } };
+  } catch {
+    return { okJson: false, data: null };
+  }
 }
 
 function canUseCloudMicFallback(): boolean {
@@ -1135,17 +1180,86 @@ export function useVoiceCommandListener({
           try {
             const base64 = await blobToBase64(clip);
             if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
-            const res = await fetch('/api/voice/transcribe', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
+
+            const clipMimeType = clip.type || mimeUsed || 'audio/webm';
+            const endpoints = getVoiceTranscribeEndpoints();
+            const hostedEndpoint = endpoints.find((url) => /^https?:\/\//i.test(url));
+            let finalData: { transcript?: string; error?: string } | null = null;
+            let hitRateLimit = false;
+            let lastErrMsg = '';
+            let gotHtmlFromAll = true;
+
+            // Option B: Native Tauri Rust command first (supports offline Whisper, direct Gemini, or native Rust HTTP)
+            if (isTauriRuntime()) {
+              try {
+                const nativeTranscript = await transcribeNativeVoiceAudio({
+                  audioBase64: base64,
+                  mimeType: clipMimeType,
+                  language: languageRef.current,
+                  hostedUrl: hostedEndpoint,
+                });
+                if (nativeTranscript !== null) {
+                  gotHtmlFromAll = false;
+                  finalData = { transcript: nativeTranscript };
+                }
+              } catch (nativeErr) {
+                const nativeMsg =
+                  nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+                if (/RATE_LIMITED|429/i.test(nativeMsg)) {
+                  hitRateLimit = true;
+                  gotHtmlFromAll = false;
+                } else {
+                  lastErrMsg = nativeMsg;
+                }
+              }
+            }
+
+            if (!finalData && !hitRateLimit) {
+              const payload = JSON.stringify({
                 audioBase64: base64,
-                mimeType: clip.type || mimeUsed || 'audio/webm',
+                mimeType: clipMimeType,
                 language: languageRef.current,
-              }),
-              signal: controller.signal,
-            });
-            if (res.status === 429) {
+              });
+
+              for (const endpoint of endpoints) {
+                if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+                try {
+                  const res = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: payload,
+                    signal: controller.signal,
+                  });
+                  if (res.status === 429) {
+                    hitRateLimit = true;
+                    gotHtmlFromAll = false;
+                    break;
+                  }
+                  const parsedRes = await parseJsonResponseSafely(res);
+                  if (!parsedRes.okJson || !parsedRes.data) {
+                    // Static SPA / HTML page returned (e.g. tauri.localhost or unpublished static build) — try next endpoint
+                    lastErrMsg = 'Voice transcription endpoint is unavailable on this static host.';
+                    continue;
+                  }
+                  gotHtmlFromAll = false;
+                  if (!res.ok) {
+                    lastErrMsg = parsedRes.data.error || `Transcription failed (${res.status})`;
+                    if (res.status === 404) {
+                      continue;
+                    }
+                    throw new Error(lastErrMsg);
+                  }
+                  finalData = parsedRes.data;
+                  break;
+                } catch (fetchErr) {
+                  if (controller.signal.aborted) throw fetchErr;
+                  lastErrMsg =
+                    fetchErr instanceof Error ? fetchErr.message : 'Voice transcription request failed.';
+                }
+              }
+            }
+
+            if (hitRateLimit) {
               const msg = 'Voice mic paused briefly to avoid too many requests. Click Mic to resume.';
               setError(msg);
               onStatusNoticeRef.current?.(msg, 'warning');
@@ -1155,13 +1269,24 @@ export function useVoiceCommandListener({
               setInterimTranscript('');
               return;
             }
-            if (!res.ok) {
-              const errData = (await res.json().catch(() => ({}))) as { error?: string };
-              throw new Error(errData.error || `Transcription failed (${res.status})`);
+
+            if (!finalData) {
+              if (gotHtmlFromAll) {
+                const msg =
+                  'Voice backend is unavailable in this window. Refresh the live app or use the quick voice text bar.';
+                setError(msg);
+                onStatusNoticeRef.current?.(msg, 'warning');
+                shouldListenRef.current = false;
+                stopCloudMicResources();
+                setListening(false);
+                setInterimTranscript('');
+                return;
+              }
+              throw new Error(lastErrMsg || 'Could not transcribe voice command.');
             }
-            const data = (await res.json()) as { transcript?: string };
+
             if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
-            const transcript = (data.transcript ?? '').trim();
+            const transcript = (finalData.transcript ?? '').trim();
             setError(null);
             setInterimTranscript('');
             if (transcript) {
@@ -1204,10 +1329,15 @@ export function useVoiceCommandListener({
         let recorder: MediaRecorder;
         try {
           recorder = chosenMime
+            ? new MediaRecorder(cloudStreamRef.current, {
+                mimeType: chosenMime,
+                audioBitsPerSecond: 32000,
+              })
+            : new MediaRecorder(cloudStreamRef.current, { audioBitsPerSecond: 32000 });
+        } catch {
+          recorder = chosenMime
             ? new MediaRecorder(cloudStreamRef.current, { mimeType: chosenMime })
             : new MediaRecorder(cloudStreamRef.current);
-        } catch {
-          recorder = new MediaRecorder(cloudStreamRef.current);
         }
         const activeMime = recorder.mimeType || chosenMime || 'audio/webm';
         recorder.ondataavailable = (ev) => {

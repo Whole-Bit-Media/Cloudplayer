@@ -63,7 +63,6 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
         let _ = window;
         return;
     }
-
     #[cfg(desktop)]
     {
     GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
@@ -458,7 +457,9 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            b'=' | b'
+' | b'
+' | b' ' | b'	' => continue,
             _ => return Err("Invalid base64 character".to_string()),
         };
         buf = (buf << 6) | (val as u32);
@@ -822,6 +823,364 @@ async fn ollama_chat(
         .to_string();
 
     Ok(content)
+}
+
+fn decode_base64_audio(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn sanitize_voice_transcript(raw: &str) -> String {
+    let single_quote = 39u8 as char;
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapsed
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == single_quote)
+        .trim()
+        .to_string();
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "[silence]"
+        || lower == "(silence)"
+        || lower == "silence"
+        || lower == "[no speech]"
+        || lower == "(no speech)"
+        || lower == "no speech"
+        || lower == "[music]"
+        || lower == "(music)"
+        || lower == "[inaudible]"
+        || lower == "(inaudible)"
+        || lower == "none"
+        || lower == "n/a"
+    {
+        return String::new();
+    }
+    cleaned
+}
+
+fn extract_gemini_interaction_text(body: &serde_json::Value) -> String {
+    if let Some(text) = body.get("output_text").and_then(|v| v.as_str()) {
+        if !text.trim().is_empty() {
+            return text.to_string();
+        }
+    }
+    if let Some(outputs) = body.get("outputs").and_then(|v| v.as_array()) {
+        let parts: Vec<&str> = outputs
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+    String::new()
+}
+
+fn validate_voice_http_url(raw: &str) -> Result<String, String> {
+    let candidate = raw.trim().trim_end_matches('/').to_string();
+    if !(candidate.starts_with("http://") || candidate.starts_with("https://")) {
+        return Err("Voice transcription URL must start with http:// or https://".to_string());
+    }
+    if candidate.contains("169.254.169.254") || candidate.contains("metadata.google.internal") {
+        return Err("Disallowed voice transcription host address".to_string());
+    }
+    Ok(candidate)
+}
+
+#[tauri::command]
+async fn transcribe_voice_audio(
+    audio_base64: String,
+    mime_type: Option<String>,
+    language: Option<String>,
+    hosted_url: Option<String>,
+) -> Result<String, String> {
+    let clean_b64 = audio_base64
+        .trim()
+        .split_once(",")
+        .map(|(_, rhs)| rhs)
+        .unwrap_or_else(|| audio_base64.trim())
+        .to_string();
+
+    if clean_b64.len() < 40 {
+        return Ok(String::new());
+    }
+    if clean_b64.len() > 6_000_000 {
+        return Err("Audio clip is too large for voice command transcription.".to_string());
+    }
+
+    let raw_mime = mime_type.unwrap_or_else(|| "audio/webm".to_string());
+    let clean_mime = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("audio/webm")
+        .trim()
+        .to_string();
+    let clean_mime = if clean_mime.is_empty() {
+        "audio/webm".to_string()
+    } else {
+        clean_mime
+    };
+    let lang = language
+        .unwrap_or_else(|| "en-US".to_string())
+        .trim()
+        .to_string();
+    let lang = if lang.is_empty() {
+        "en-US".to_string()
+    } else {
+        lang
+    };
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+
+    // 1) Offline Local Whisper Server (when CLOUDPLAY_WHISPER_URL is configured, e.g. http://127.0.0.1:8178/inference)
+    if let Ok(whisper_env) = std::env::var("CLOUDPLAY_WHISPER_URL") {
+        if !whisper_env.trim().is_empty() {
+            let whisper_url = validate_voice_http_url(&whisper_env)?;
+            let audio_bytes = decode_base64_audio(&clean_b64);
+            if audio_bytes.is_empty() {
+                return Ok(String::new());
+            }
+            let ext = if clean_mime.contains("mp4") || clean_mime.contains("m4a") {
+                "m4a"
+            } else if clean_mime.contains("ogg") {
+                "ogg"
+            } else if clean_mime.contains("wav") {
+                "wav"
+            } else {
+                "webm"
+            };
+            let boundary = "----CloudPlayVoiceBoundary7MA4YWxkTrZu0gW";
+            const CRLF: &[u8] = &[13, 10];
+            let mut body: Vec<u8> = Vec::with_capacity(audio_bytes.len() + 512);
+
+            body.extend_from_slice(format!("--{boundary}").as_bytes());
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name={q}file{q}; filename={q}voice.{ext}{q}",
+                    q = '"'
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(format!("Content-Type: {clean_mime}").as_bytes());
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(&audio_bytes);
+            body.extend_from_slice(CRLF);
+
+            // response_format = json
+            body.extend_from_slice(format!("--{boundary}").as_bytes());
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(
+                format!("Content-Disposition: form-data; name={q}response_format{q}", q = '"').as_bytes(),
+            );
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(CRLF);
+            body.extend_from_slice(b"json");
+            body.extend_from_slice(CRLF);
+
+            // OpenAI-compatible Whisper servers require a model field
+            if whisper_url.contains("/audio/transcriptions") {
+                let model = std::env::var("CLOUDPLAY_WHISPER_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "whisper-1".to_string());
+                body.extend_from_slice(format!("--{boundary}").as_bytes());
+                body.extend_from_slice(CRLF);
+                body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name={q}model{q}", q = '"').as_bytes(),
+                );
+                body.extend_from_slice(CRLF);
+                body.extend_from_slice(CRLF);
+                body.extend_from_slice(model.as_bytes());
+                body.extend_from_slice(CRLF);
+            }
+
+            if let Some(iso_lang) = lang.split('-').next() {
+                if iso_lang.len() == 2 {
+                    body.extend_from_slice(format!("--{boundary}").as_bytes());
+                    body.extend_from_slice(CRLF);
+                    body.extend_from_slice(
+                        format!("Content-Disposition: form-data; name={q}language{q}", q = '"')
+                            .as_bytes(),
+                    );
+                    body.extend_from_slice(CRLF);
+                    body.extend_from_slice(CRLF);
+                    body.extend_from_slice(iso_lang.to_ascii_lowercase().as_bytes());
+                    body.extend_from_slice(CRLF);
+                }
+            }
+
+            body.extend_from_slice(format!("--{boundary}--").as_bytes());
+            body.extend_from_slice(CRLF);
+
+            let resp = client
+                .post(&whisper_url)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to reach local Whisper server: {e}"))?;
+
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Local Whisper server returned HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            let text_body = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read Whisper response: {e}"))?;
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text_body) {
+                let raw = json
+                    .get("text")
+                    .or_else(|| json.get("transcript"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                return Ok(sanitize_voice_transcript(raw));
+            }
+            return Ok(sanitize_voice_transcript(&text_body));
+        }
+    }
+
+    // 2) Direct Gemini Speech Transcription from Rust (when GEMINI_API_KEY env var is set)
+    if let Ok(api_key) = std::env::var("GEMINI_API_KEY") {
+        let key = api_key.trim().to_string();
+        if !key.is_empty() {
+            let prompt = format!(
+                "Transcribe the spoken music-player voice command in {lang}. Output ONLY the exact spoken words as plain text with no quotes, timestamps, explanations, or commentary. If there is only silence, music, or background noise with no clear human speech, output an empty string."
+            );
+            let payload = serde_json::json!({
+                "model": "gemini-3.5-transcribe",
+                "input": [
+                    {
+                        "type": "audio",
+                        "data": clean_b64,
+                        "mime_type": clean_mime
+                    },
+                    {
+                        "type": "text",
+                        "text": prompt
+                    }
+                ],
+                "store": false
+            });
+
+            let resp = client
+                .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+                .header("x-goog-api-key", &key)
+                .header("User-Agent", "aistudio-build")
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to reach Gemini transcription API: {e}"))?;
+
+            let status = resp.status();
+            if status.as_u16() == 429 {
+                return Err("RATE_LIMITED: Voice transcription rate limited.".to_string());
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "Gemini transcription returned HTTP {}",
+                    status.as_u16()
+                ));
+            }
+
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid JSON from Gemini transcription: {e}"))?;
+            let raw = extract_gemini_interaction_text(&body);
+            return Ok(sanitize_voice_transcript(&raw));
+        }
+    }
+
+    // 3) Hosted CloudPlay API via native Rust reqwest (bypasses WebView2 CORS & tauri.localhost SPA HTML)
+    let env_base = std::env::var("CLOUDPLAY_API_BASE_URL").ok().filter(|s| !s.trim().is_empty());
+    let target_raw = env_base
+        .or_else(|| hosted_url.filter(|s| !s.trim().is_empty()))
+        .ok_or_else(|| {
+            "No voice transcription backend configured. Set CLOUDPLAY_WHISPER_URL, GEMINI_API_KEY, or CLOUDPLAY_API_BASE_URL.".to_string()
+        })?;
+    let validated = validate_voice_http_url(&target_raw)?;
+    let endpoint = if validated.ends_with("/api/voice/transcribe") {
+        validated
+    } else {
+        format!("{validated}/api/voice/transcribe")
+    };
+
+    let payload = serde_json::json!({
+        "audioBase64": clean_b64,
+        "mimeType": clean_mime,
+        "language": lang
+    });
+
+    let resp = client
+        .post(&endpoint)
+        .header("Accept", "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach CloudPlay voice API: {e}"))?;
+
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        return Err("RATE_LIMITED: Voice transcription rate limited.".to_string());
+    }
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read voice API response: {e}"))?;
+    let trimmed = body_text.trim();
+    if trimmed.starts_with('<') {
+        return Err("Voice API endpoint returned HTML instead of JSON.".to_string());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid JSON from CloudPlay voice API: {e}"))?;
+
+    if !status.is_success() {
+        let err_msg = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Voice transcription failed");
+        return Err(format!("{err_msg} (HTTP {})", status.as_u16()));
+    }
+
+    let transcript = parsed
+        .get("transcript")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Ok(sanitize_voice_transcript(transcript))
 }
 
 #[tauri::command]
@@ -1212,7 +1571,8 @@ pub fn run() {
             launch_or_focus_app,
             sync_taskbar_transport,
             ollama_detect_models,
-            ollama_chat
+            ollama_chat,
+            transcribe_voice_audio
         ])
         .run(tauri::generate_context!())
         .expect("error running CloudPlay desktop application");
