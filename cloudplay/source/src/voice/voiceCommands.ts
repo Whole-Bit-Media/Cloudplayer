@@ -800,6 +800,10 @@ function isTauriRuntime(): boolean {
   );
 }
 
+function isAuthGatedStudioDevUrl(url: string): boolean {
+  return /^https:\/\/ais-dev-[a-z0-9-]+\.[a-z0-9.-]+\.run\.app(?:\/|$)/i.test(url.trim());
+}
+
 function getVoiceTranscribeEndpoints(): string[] {
   const configuredBase =
     typeof import.meta !== 'undefined' &&
@@ -810,13 +814,53 @@ function getVoiceTranscribeEndpoints(): string[] {
           ''
         )
       : '';
-  const hostedEndpoint = `${(configuredBase || HOSTED_STUDIO_URL).replace(/\/+$/, '')}/api/voice/transcribe`;
-  if (isTauriRuntime()) {
-    return [hostedEndpoint, '/api/voice/transcribe'];
+
+  const customUrl = (() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return (window.localStorage.getItem('cloudplay_voice_api_url_v1') || '')
+        .trim()
+        .replace(/\/+$/, '');
+    } catch {
+      return '';
+    }
+  })();
+
+  const endpoints: string[] = [];
+  const pushUnique = (url: string) => {
+    if (url && !endpoints.includes(url)) endpoints.push(url);
+  };
+
+  const toTranscribeUrl = (base: string) =>
+    base.endsWith('/api/voice/transcribe') ? base : `${base}/api/voice/transcribe`;
+
+  if (customUrl && /^https?:\/\//i.test(customUrl)) {
+    pushUnique(toTranscribeUrl(customUrl));
   }
-  const sameOriginHosted =
-    typeof window !== 'undefined' && hostedEndpoint.startsWith(window.location.origin);
-  return sameOriginHosted ? ['/api/voice/transcribe'] : ['/api/voice/transcribe', hostedEndpoint];
+  if (configuredBase && /^https?:\/\//i.test(configuredBase)) {
+    pushUnique(toTranscribeUrl(configuredBase));
+  }
+
+  if (isTauriRuntime()) {
+    // Only add HOSTED_STUDIO_URL if it's a real public backend (AI Studio ais-dev-* URLs redirect cross-origin calls to /__cookie_check.html)
+    if (HOSTED_STUDIO_URL && !isAuthGatedStudioDevUrl(HOSTED_STUDIO_URL)) {
+      pushUnique(toTranscribeUrl(HOSTED_STUDIO_URL.replace(/\/+$/, '')));
+    }
+    // Also allow local CloudPlay Express dev server if running alongside the desktop app
+    pushUnique('http://127.0.0.1:3000/api/voice/transcribe');
+    return endpoints;
+  }
+
+  pushUnique('/api/voice/transcribe');
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  if (
+    HOSTED_STUDIO_URL &&
+    !HOSTED_STUDIO_URL.startsWith(currentOrigin) &&
+    !isAuthGatedStudioDevUrl(HOSTED_STUDIO_URL)
+  ) {
+    pushUnique(toTranscribeUrl(HOSTED_STUDIO_URL.replace(/\/+$/, '')));
+  }
+  return endpoints;
 }
 
 async function parseJsonResponseSafely(
@@ -878,6 +922,67 @@ function blobToBase64(blob: Blob): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('Failed to read audio clip'));
     reader.readAsDataURL(blob);
   });
+}
+
+function encodePcm16MonoWav(samples: Float32Array, sampleRate: number): Blob {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // 16-bit
+  writeAscii(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function convertClipToWav16kBase64(
+  clip: Blob,
+  audioCtx: AudioContext
+): Promise<{ base64: string; mimeType: string } | null> {
+  try {
+    const rawBuf = await clip.arrayBuffer();
+    const decoded = await audioCtx.decodeAudioData(rawBuf.slice(0));
+    const targetRate = 16000;
+    const targetLen = Math.max(1, Math.ceil(decoded.duration * targetRate));
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+        .webkitOfflineAudioContext;
+    if (!OfflineCtx) return null;
+    const offline = new OfflineCtx(1, targetLen, targetRate);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    const mono = rendered.getChannelData(0);
+    const wavBlob = encodePcm16MonoWav(mono, targetRate);
+    const base64 = await blobToBase64(wavBlob);
+    return { base64, mimeType: 'audio/wav' };
+  } catch {
+    return null;
+  }
 }
 
 export function useVoiceCommandListener({
@@ -1178,19 +1283,25 @@ export function useVoiceCommandListener({
           const controller = new AbortController();
           cloudFetchAbortRef.current = controller;
           try {
-            const base64 = await blobToBase64(clip);
+            const inTauri = isTauriRuntime();
+            const wavConverted = inTauri ? await convertClipToWav16kBase64(clip, audioCtx) : null;
+            const base64 = wavConverted ? wavConverted.base64 : await blobToBase64(clip);
             if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
 
-            const clipMimeType = clip.type || mimeUsed || 'audio/webm';
+            const clipMimeType = wavConverted
+              ? wavConverted.mimeType
+              : clip.type || mimeUsed || 'audio/webm';
             const endpoints = getVoiceTranscribeEndpoints();
             const hostedEndpoint = endpoints.find((url) => /^https?:\/\//i.test(url));
             let finalData: { transcript?: string; error?: string } | null = null;
             let hitRateLimit = false;
             let lastErrMsg = '';
-            let gotHtmlFromAll = true;
+            let sawHtmlResponse = false;
+            let sawNativeUnavailable = false;
+            let nativeErrorMsg = '';
 
-            // Option B: Native Tauri Rust command first (supports offline Whisper, direct Gemini, or native Rust HTTP)
-            if (isTauriRuntime()) {
+            // Option B: Native Tauri Rust command first (supports offline Whisper, direct Gemini, hosted API, or built-in Windows Speech Recognition)
+            if (inTauri) {
               try {
                 const nativeTranscript = await transcribeNativeVoiceAudio({
                   audioBase64: base64,
@@ -1199,16 +1310,17 @@ export function useVoiceCommandListener({
                   hostedUrl: hostedEndpoint,
                 });
                 if (nativeTranscript !== null) {
-                  gotHtmlFromAll = false;
                   finalData = { transcript: nativeTranscript };
+                } else {
+                  sawNativeUnavailable = true;
                 }
               } catch (nativeErr) {
                 const nativeMsg =
                   nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
                 if (/RATE_LIMITED|429/i.test(nativeMsg)) {
                   hitRateLimit = true;
-                  gotHtmlFromAll = false;
                 } else {
+                  nativeErrorMsg = nativeMsg;
                   lastErrMsg = nativeMsg;
                 }
               }
@@ -1227,21 +1339,20 @@ export function useVoiceCommandListener({
                   const res = await fetch(endpoint, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
+                    credentials: endpoint.startsWith('/') ? 'same-origin' : 'omit',
                     body: payload,
                     signal: controller.signal,
                   });
                   if (res.status === 429) {
                     hitRateLimit = true;
-                    gotHtmlFromAll = false;
                     break;
                   }
                   const parsedRes = await parseJsonResponseSafely(res);
                   if (!parsedRes.okJson || !parsedRes.data) {
-                    // Static SPA / HTML page returned (e.g. tauri.localhost or unpublished static build) — try next endpoint
-                    lastErrMsg = 'Voice transcription endpoint is unavailable on this static host.';
+                    sawHtmlResponse = true;
+                    lastErrMsg = 'Voice transcription endpoint is unavailable on this host.';
                     continue;
                   }
-                  gotHtmlFromAll = false;
                   if (!res.ok) {
                     lastErrMsg = parsedRes.data.error || `Transcription failed (${res.status})`;
                     if (res.status === 404) {
@@ -1253,8 +1364,12 @@ export function useVoiceCommandListener({
                   break;
                 } catch (fetchErr) {
                   if (controller.signal.aborted) throw fetchErr;
-                  lastErrMsg =
-                    fetchErr instanceof Error ? fetchErr.message : 'Voice transcription request failed.';
+                  if (!lastErrMsg) {
+                    lastErrMsg =
+                      fetchErr instanceof Error
+                        ? fetchErr.message
+                        : 'Voice transcription request failed.';
+                  }
                 }
               }
             }
@@ -1271,9 +1386,23 @@ export function useVoiceCommandListener({
             }
 
             if (!finalData) {
-              if (gotHtmlFromAll) {
+              if (inTauri) {
+                const msg = nativeErrorMsg
+                  ? nativeErrorMsg
+                  : sawNativeUnavailable
+                    ? 'Desktop offline voice requires rebuilding the Windows app with the updated Tauri backend (or use the quick voice text bar).'
+                    : 'Desktop voice transcription could not connect. Use the quick voice text bar or set a local Whisper/API backend.';
+                setError(msg);
+                onStatusNoticeRef.current?.(msg, 'warning');
+                shouldListenRef.current = false;
+                stopCloudMicResources();
+                setListening(false);
+                setInterimTranscript('');
+                return;
+              }
+              if (sawHtmlResponse) {
                 const msg =
-                  'Voice backend is unavailable in this window. Refresh the live app or use the quick voice text bar.';
+                  'Voice backend is unavailable on this static page. Open the live app or use the quick voice text bar.';
                 setError(msg);
                 onStatusNoticeRef.current?.(msg, 'warning');
                 shouldListenRef.current = false;

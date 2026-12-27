@@ -8,8 +8,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::RwLock;
-use reqwest::Client;
-use serde::Serialize;
 
 use auth::TokenVault;
 use history::{append_history_record, HistoryRecord};
@@ -51,20 +49,10 @@ fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(false, Ordering::SeqCst);
     GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst);
     GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
-    #[cfg(desktop)]
     let _ = window.set_ignore_cursor_events(false);
-    #[cfg(not(desktop))]
-    let _ = window;
 }
 
 fn start_pass_through_watcher(window: tauri::WebviewWindow) {
-    #[cfg(not(desktop))]
-    {
-        let _ = window;
-        return;
-    }
-    #[cfg(desktop)]
-    {
     GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
     let gen = GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
@@ -171,7 +159,6 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
             tokio::time::sleep(Duration::from_millis(32)).await;
         }
     });
-    }
 }
 
 struct AppState {
@@ -211,13 +198,6 @@ fn set_chameleon_window(
     click_through: bool,
     pull_fullscreen: Option<bool>,
 ) -> Result<(), String> {
-    #[cfg(not(desktop))]
-    {
-        let _ = (window, enabled, layer, click_through, pull_fullscreen);
-        return Ok(());
-    }
-    #[cfg(desktop)]
-    {
     let currently_decorated = window.is_decorated().unwrap_or(!enabled);
 
     if enabled {
@@ -312,7 +292,6 @@ fn set_chameleon_window(
     }
 
     Ok(())
-    }
 }
 
 #[tauri::command]
@@ -1123,73 +1102,133 @@ async fn transcribe_voice_audio(
         }
     }
 
-    // 3) Hosted CloudPlay API via native Rust reqwest (bypasses WebView2 CORS & tauri.localhost SPA HTML)
+    // 3) Hosted CloudPlay API via native Rust reqwest (only when a public API URL is configured; skips auth-gated AI Studio preview URLs)
     let env_base = std::env::var("CLOUDPLAY_API_BASE_URL").ok().filter(|s| !s.trim().is_empty());
-    let target_raw = env_base
-        .or_else(|| hosted_url.filter(|s| !s.trim().is_empty()))
-        .ok_or_else(|| {
-            "No voice transcription backend configured. Set CLOUDPLAY_WHISPER_URL, GEMINI_API_KEY, or CLOUDPLAY_API_BASE_URL.".to_string()
-        })?;
-    let validated = validate_voice_http_url(&target_raw)?;
-    let endpoint = if validated.ends_with("/api/voice/transcribe") {
-        validated
-    } else {
-        format!("{validated}/api/voice/transcribe")
-    };
-
-    let payload = serde_json::json!({
-        "audioBase64": clean_b64,
-        "mimeType": clean_mime,
-        "language": lang
+    let candidate_hosted = env_base.or_else(|| {
+        hosted_url.filter(|s| {
+            let t = s.trim();
+            !t.is_empty() && !t.contains("ais-dev-")
+        })
     });
 
-    let resp = client
-        .post(&endpoint)
-        .header("Accept", "application/json")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach CloudPlay voice API: {e}"))?;
+    if let Some(target_raw) = candidate_hosted {
+        if let Ok(validated) = validate_voice_http_url(&target_raw) {
+            let endpoint = if validated.ends_with("/api/voice/transcribe") {
+                validated
+            } else {
+                format!("{validated}/api/voice/transcribe")
+            };
 
-    let status = resp.status();
-    if status.as_u16() == 429 {
-        return Err("RATE_LIMITED: Voice transcription rate limited.".to_string());
-    }
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read voice API response: {e}"))?;
-    let trimmed = body_text.trim();
-    if trimmed.starts_with('<') {
-        return Err("Voice API endpoint returned HTML instead of JSON.".to_string());
-    }
-    let parsed: serde_json::Value = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Invalid JSON from CloudPlay voice API: {e}"))?;
+            let payload = serde_json::json!({
+                "audioBase64": clean_b64,
+                "mimeType": clean_mime,
+                "language": lang
+            });
 
-    if !status.is_success() {
-        let err_msg = parsed
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Voice transcription failed");
-        return Err(format!("{err_msg} (HTTP {})", status.as_u16()));
+            if let Ok(resp) = client
+                .post(&endpoint)
+                .header("Accept", "application/json")
+                .json(&payload)
+                .send()
+                .await
+            {
+                let status = resp.status();
+                if status.as_u16() == 429 {
+                    return Err("RATE_LIMITED: Voice transcription rate limited.".to_string());
+                }
+                if let Ok(body_text) = resp.text().await {
+                    let trimmed = body_text.trim();
+                    if !trimmed.starts_with('<') {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                            if status.is_success() {
+                                let transcript = parsed
+                                    .get("transcript")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                return Ok(sanitize_voice_transcript(transcript));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    let transcript = parsed
-        .get("transcript")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    Ok(sanitize_voice_transcript(transcript))
+    // 4) Zero-config Offline Native Windows Speech Recognition (System.Speech.Recognition on 16kHz PCM WAV)
+    #[cfg(target_os = "windows")]
+    {
+        if clean_mime.contains("wav") {
+            let wav_bytes = decode_base64_audio(&clean_b64);
+            if wav_bytes.len() > 44 {
+                let text = tokio::task::spawn_blocking(move || transcribe_wav_windows_offline(&wav_bytes))
+                    .await
+                    .map_err(|e| format!("Windows speech task failed: {e}"))??;
+                return Ok(sanitize_voice_transcript(&text));
+            }
+            return Ok(String::new());
+        }
+    }
+
+    Err("No desktop voice backend available. Rebuild with Windows Speech support or set CLOUDPLAY_WHISPER_URL / GEMINI_API_KEY.".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn transcribe_wav_windows_offline(wav_bytes: &[u8]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let wav_path = std::env::temp_dir().join(format!(
+        "cloudplay_voice_{}_{}.wav",
+        std::process::id(),
+        stamp
+    ));
+
+    std::fs::write(&wav_path, wav_bytes)
+        .map_err(|e| format!("Failed to stage voice WAV clip: {e}"))?;
+
+    let ps_script = concat!(
+        "Add-Type -AssemblyName System.Speech; ",
+        "$p = $env:CLOUDPLAY_WAV_PATH; ",
+        "$e = New-Object System.Speech.Recognition.SpeechRecognitionEngine; ",
+        "$e.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); ",
+        "$e.SetInputToWaveFile($p); ",
+        "$parts = @(); ",
+        "while ($true) { ",
+        "$r = $e.Recognize(); ",
+        "if ($null -eq $r) { break } ",
+        "if ($r.Text) { $parts += $r.Text } ",
+        "} ",
+        "$e.Dispose(); ",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "Write-Output ($parts -join ' ')"
+    );
+
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+        .env("CLOUDPLAY_WAV_PATH", &wav_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let _ = std::fs::remove_file(&wav_path);
+
+    let out = output.map_err(|e| format!("Windows Speech Recognition could not start: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            return Err("Windows offline Speech Recognition is not enabled on this PC.".to_string());
+        }
+        return Err(format!("Windows Speech Recognition error: {stderr}"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[tauri::command]
 fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
-    #[cfg(not(desktop))]
-    {
-        let _ = (window, edge);
-        return Ok(());
-    }
-    #[cfg(desktop)]
-    {
     let monitor = window
         .current_monitor()
         .map_err(|e| e.to_string())?
@@ -1223,7 +1262,6 @@ fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), St
         target_x, target_y,
     )));
     Ok(())
-    }
 }
 
 #[derive(serde::Serialize, Clone)]

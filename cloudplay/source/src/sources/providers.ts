@@ -1245,6 +1245,8 @@ export class LocalFileProvider implements MusicSourceProvider {
     for (const rec of tracks) {
       if (this.trackIds.has(rec.id)) continue;
       if (!rec.handle && !rec.file) continue;
+      const storedName = rec.handle?.name || rec.file?.name || rec.track.localFileName || rec.track.title || '';
+      if (storedName.startsWith('._')) continue;
 
       // Backfill enriched metadata on tracks saved from earlier versions
       const extHint = rec.track.format ? `.${rec.track.format}` : '';
@@ -1324,6 +1326,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     const now = Date.now();
 
     for (const file of arr) {
+      if (file.name.startsWith('._')) continue;
       const isMedia =
         file.type.startsWith('audio/') ||
         file.type.startsWith('video/') ||
@@ -1413,6 +1416,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     const now = Date.now();
 
     for (const handle of fileHandles) {
+      if (handle.name.startsWith('._')) continue;
       if (!LOCAL_MEDIA_EXTS.test(handle.name)) continue;
 
       // Read lightweight metadata (size + lastModified) without copying audio bytes
@@ -1544,6 +1548,7 @@ export class LocalFileProvider implements MusicSourceProvider {
           await walk(entry, relPath);
         } else {
           scannedFiles += 1;
+          if (entry.name.startsWith('._')) continue;
           if (!LOCAL_MEDIA_EXTS.test(entry.name)) continue;
 
           const id = `local-handle:${relPath}`;
