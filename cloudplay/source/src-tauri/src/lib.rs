@@ -51,14 +51,27 @@ fn stop_pass_through_watcher(window: &tauri::WebviewWindow) {
     GLASS_PASS_THROUGH_ACTIVE.store(false, Ordering::SeqCst);
     GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst);
     GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
+    #[cfg(desktop)]
     let _ = window.set_ignore_cursor_events(false);
+    #[cfg(not(desktop))]
+    let _ = window;
 }
 
 fn start_pass_through_watcher(window: tauri::WebviewWindow) {
+    #[cfg(not(desktop))]
+    {
+        let _ = window;
+        return;
+    }
+    #[cfg(desktop)]
+    {
     GLASS_PASS_THROUGH_ACTIVE.store(true, Ordering::SeqCst);
     let gen = GLASS_PASS_THROUGH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     GLASS_LAST_IGNORE.store(false, Ordering::SeqCst);
+    #[cfg(desktop)]
     let _ = window.set_ignore_cursor_events(false);
+    #[cfg(not(desktop))]
+    let _ = window;
 
     tauri::async_runtime::spawn(async move {
         let mut was_hotkey_down = false;
@@ -161,6 +174,7 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
             tokio::time::sleep(Duration::from_millis(32)).await;
         }
     });
+    }
 }
 
 struct AppState {
@@ -200,6 +214,13 @@ fn set_chameleon_window(
     click_through: bool,
     pull_fullscreen: Option<bool>,
 ) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, enabled, layer, click_through, pull_fullscreen);
+        return Ok(());
+    }
+    #[cfg(desktop)]
+    {
     let currently_decorated = window.is_decorated().unwrap_or(!enabled);
 
     if enabled {
@@ -294,6 +315,7 @@ fn set_chameleon_window(
     }
 
     Ok(())
+    }
 }
 
 #[tauri::command]
@@ -1228,6 +1250,13 @@ fn transcribe_wav_windows_offline(wav_bytes: &[u8]) -> Result<String, String> {
 
 #[tauri::command]
 fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, edge);
+        return Ok(());
+    }
+    #[cfg(desktop)]
+    {
     let monitor = window
         .current_monitor()
         .map_err(|e| e.to_string())?
@@ -1261,6 +1290,7 @@ fn snap_window_edge(window: tauri::WebviewWindow, edge: String) -> Result<(), St
         target_x, target_y,
     )));
     Ok(())
+    }
 }
 
 #[derive(serde::Serialize, Clone)]
