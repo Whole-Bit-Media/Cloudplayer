@@ -1,10 +1,101 @@
 import { decodeId3v1GenreCode, normalizeGenreTag } from './genres';
+import type { Track } from './types';
 
 export interface ExtractedAudioTags {
   title?: string;
   artist?: string;
   album?: string;
   genre?: string;
+  year?: number;
+  createdAt?: number;
+}
+
+const CURRENT_MAX_YEAR = new Date().getFullYear() + 2;
+
+export function parseTagDateToCreated(raw: string | undefined): { year?: number; createdAt?: number } {
+  if (!raw) return {};
+  const text = raw.trim();
+  if (!text) return {};
+
+  // Match YYYY-MM-DD or YYYY/MM/DD or YYYY-MM or standalone YYYY
+  const iso = text.match(/\b((?:19|20)\d{2})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?\b/);
+  if (!iso) return {};
+  const year = Number(iso[1]);
+  if (!Number.isFinite(year) || year < 1900 || year > CURRENT_MAX_YEAR) return {};
+  const month = iso[2] ? Math.max(1, Math.min(12, Number(iso[2]))) : 1;
+  const day = iso[3] ? Math.max(1, Math.min(31, Number(iso[3]))) : 1;
+  const createdAt = Date.UTC(year, month - 1, day);
+  return { year, createdAt };
+}
+
+export function extractYearFromText(text: string | undefined): number | undefined {
+  if (!text) return undefined;
+  // Prefer bracketed/parenthesized years like "(2024)", "[2021]" or leading "2023 - Album"
+  const bracketed = text.match(/[\[(]\s*((?:19|20)\d{2})\s*[\])]/);
+  if (bracketed) {
+    const y = Number(bracketed[1]);
+    if (y >= 1900 && y <= CURRENT_MAX_YEAR) return y;
+  }
+  const prefixed = text.match(/(?:^|[\\/])\s*((?:19|20)\d{2})\s*[-–—_\s]+/);
+  if (prefixed) {
+    const y = Number(prefixed[1]);
+    if (y >= 1900 && y <= CURRENT_MAX_YEAR) return y;
+  }
+  const suffixed = text.match(/[-–—]\s*((?:19|20)\d{2})\s*$/);
+  if (suffixed) {
+    const y = Number(suffixed[1]);
+    if (y >= 1900 && y <= CURRENT_MAX_YEAR) return y;
+  }
+  return undefined;
+}
+
+/**
+ * Returns the canonical creation timestamp (epoch ms) for a track/album:
+ * embedded creation date -> releaseYear -> album/folder year -> fileModifiedAt -> addedAt.
+ */
+export function getTrackCreationTimestamp(track: Pick<Track, 'createdAt' | 'releaseYear' | 'album' | 'sourceOrigin' | 'localRelativePath' | 'fileModifiedAt' | 'addedAt'>): number {
+  if (typeof track.createdAt === 'number' && Number.isFinite(track.createdAt) && track.createdAt > 0) {
+    return track.createdAt;
+  }
+  if (
+    typeof track.releaseYear === 'number' &&
+    Number.isFinite(track.releaseYear) &&
+    track.releaseYear >= 1900 &&
+    track.releaseYear <= CURRENT_MAX_YEAR
+  ) {
+    return Date.UTC(track.releaseYear, 0, 1);
+  }
+  const textYear =
+    extractYearFromText(track.album) ??
+    extractYearFromText(track.sourceOrigin) ??
+    extractYearFromText(track.localRelativePath);
+  if (textYear) {
+    return Date.UTC(textYear, 0, 1);
+  }
+  if (typeof track.fileModifiedAt === 'number' && Number.isFinite(track.fileModifiedAt) && track.fileModifiedAt > 0) {
+    return track.fileModifiedAt;
+  }
+  if (typeof track.addedAt === 'number' && Number.isFinite(track.addedAt) && track.addedAt > 0) {
+    return track.addedAt;
+  }
+  return 0;
+}
+
+export function getTrackCreationYear(track: Pick<Track, 'createdAt' | 'releaseYear' | 'album' | 'sourceOrigin' | 'localRelativePath' | 'fileModifiedAt' | 'addedAt'>): number | undefined {
+  if (
+    typeof track.releaseYear === 'number' &&
+    Number.isFinite(track.releaseYear) &&
+    track.releaseYear >= 1900 &&
+    track.releaseYear <= CURRENT_MAX_YEAR
+  ) {
+    return track.releaseYear;
+  }
+  const ts = getTrackCreationTimestamp(track);
+  if (ts > 0) {
+    const y = new Date(ts).getUTCFullYear();
+    if (y >= 1900 && y <= CURRENT_MAX_YEAR) return y;
+  }
+  return undefined;
 }
 
 function decodeText(bytes: Uint8Array, encodingByte: number): string {
@@ -103,6 +194,11 @@ function parseId3v2(bytes: Uint8Array): ExtractedAudioTags {
       else if (frameId === 'TP1' && !tags.artist) tags.artist = value;
       else if (frameId === 'TAL' && !tags.album) tags.album = value;
       else if (frameId === 'TCO' && !tags.genre) tags.genre = value;
+      else if ((frameId === 'TYE' || frameId === 'TRD') && !tags.createdAt) {
+        const parsed = parseTagDateToCreated(value);
+        if (parsed.year) tags.year = parsed.year;
+        if (parsed.createdAt) tags.createdAt = parsed.createdAt;
+      }
     } else {
       if (pos + 10 > limit) break;
       const frameId = readAscii(bytes, pos, 4);
@@ -111,7 +207,17 @@ function parseId3v2(bytes: Uint8Array): ExtractedAudioTags {
         major === 4 ? readSynchsafe32(view, pos + 4) : view.getUint32(pos + 4, false);
       pos += 10;
       if (frameSize <= 0 || pos + frameSize > limit) break;
-      if (frameId === 'TIT2' || frameId === 'TPE1' || frameId === 'TALB' || frameId === 'TCON') {
+      if (
+        frameId === 'TIT2' ||
+        frameId === 'TPE1' ||
+        frameId === 'TALB' ||
+        frameId === 'TCON' ||
+        frameId === 'TDRC' ||
+        frameId === 'TYER' ||
+        frameId === 'TDOR' ||
+        frameId === 'TORY' ||
+        frameId === 'TDRL'
+      ) {
         const data = bytes.subarray(pos, pos + frameSize);
         if (data.length >= 2) {
           const value = decodeText(data.subarray(1), data[0]);
@@ -120,11 +226,27 @@ function parseId3v2(bytes: Uint8Array): ExtractedAudioTags {
             else if (frameId === 'TPE1' && !tags.artist) tags.artist = value;
             else if (frameId === 'TALB' && !tags.album) tags.album = value;
             else if (frameId === 'TCON' && !tags.genre) tags.genre = value;
+            else if (
+              frameId === 'TDRC' ||
+              frameId === 'TDOR' ||
+              frameId === 'TDRL' ||
+              frameId === 'TYER' ||
+              frameId === 'TORY'
+            ) {
+              const parsed = parseTagDateToCreated(value);
+              // Prefer more specific recording/release date (TDRC/TDRL) over bare year if available
+              if (parsed.createdAt && (!tags.createdAt || frameId === 'TDRC')) {
+                tags.createdAt = parsed.createdAt;
+                if (parsed.year) tags.year = parsed.year;
+              } else if (parsed.year && !tags.year) {
+                tags.year = parsed.year;
+              }
+            }
           }
         }
       }
       pos += frameSize;
-      if (tags.title && tags.artist && tags.album && tags.genre) break;
+      if (tags.title && tags.artist && tags.album && tags.genre && tags.createdAt) break;
     }
   }
 
@@ -144,11 +266,15 @@ function parseId3v1(tail: Uint8Array): ExtractedAudioTags {
   const title = readTrim(3, 30);
   const artist = readTrim(33, 30);
   const album = readTrim(63, 30);
+  const yearStr = readTrim(93, 4);
   const genreByte = tail[start + 127];
 
   if (title) tags.title = title;
   if (artist) tags.artist = artist;
   if (album) tags.album = album;
+  const parsedDate = parseTagDateToCreated(yearStr);
+  if (parsedDate.year) tags.year = parsedDate.year;
+  if (parsedDate.createdAt) tags.createdAt = parsedDate.createdAt;
   const decodedGenre = decodeId3v1GenreCode(genreByte);
   if (decodedGenre) tags.genre = decodedGenre;
   return tags;
@@ -195,6 +321,18 @@ function parseFlacVorbisComments(bytes: Uint8Array): ExtractedAudioTags {
         else if ((key === 'ARTIST' || key === 'ALBUMARTIST') && !tags.artist) tags.artist = val;
         else if (key === 'ALBUM' && !tags.album) tags.album = val;
         else if (key === 'GENRE' && !tags.genre) tags.genre = val;
+        else if (
+          (key === 'DATE' ||
+            key === 'ORIGINALDATE' ||
+            key === 'YEAR' ||
+            key === 'RELEASEDATE' ||
+            key === 'CREATION_TIME') &&
+          !tags.createdAt
+        ) {
+          const parsed = parseTagDateToCreated(val);
+          if (parsed.year) tags.year = parsed.year;
+          if (parsed.createdAt) tags.createdAt = parsed.createdAt;
+        }
       }
       break;
     }
@@ -244,6 +382,7 @@ function parseMp4Ilst(bytes: Uint8Array): ExtractedAudioTags {
         type === '\u00a9ART' ||
         type === '\u00a9alb' ||
         type === '\u00a9gen' ||
+        type === '\u00a9day' ||
         type === 'gnre'
       ) {
         // Locate child 'data' atom inside tag atom
@@ -266,6 +405,11 @@ function parseMp4Ilst(bytes: Uint8Array): ExtractedAudioTags {
                 else if (type === '\u00a9ART' && !tags.artist) tags.artist = text;
                 else if (type === '\u00a9alb' && !tags.album) tags.album = text;
                 else if (type === '\u00a9gen' && !tags.genre) tags.genre = text;
+                else if (type === '\u00a9day' && !tags.createdAt) {
+                  const parsed = parseTagDateToCreated(text);
+                  if (parsed.year) tags.year = parsed.year;
+                  if (parsed.createdAt) tags.createdAt = parsed.createdAt;
+                }
               }
             }
             break;
@@ -325,7 +469,7 @@ export async function readEmbeddedAudioTags(file: File): Promise<ExtractedAudioT
     }
 
     // Fallback to ID3v1 tail (last 128 bytes) for MP3 files missing ID3v2 tags
-    if (ext === 'mp3' && (!tags.title || !tags.artist || !tags.genre) && file.size >= 128) {
+    if (ext === 'mp3' && (!tags.title || !tags.artist || !tags.genre || !tags.createdAt) && file.size >= 128) {
       const tailBuf = await file.slice(file.size - 128, file.size).arrayBuffer();
       const v1 = parseId3v1(new Uint8Array(tailBuf));
       tags = {
@@ -333,6 +477,8 @@ export async function readEmbeddedAudioTags(file: File): Promise<ExtractedAudioT
         artist: tags.artist || v1.artist,
         album: tags.album || v1.album,
         genre: tags.genre || v1.genre,
+        year: tags.year || v1.year,
+        createdAt: tags.createdAt || v1.createdAt,
       };
     }
 

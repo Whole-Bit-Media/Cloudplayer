@@ -184,3 +184,148 @@ export async function fetchArtistPhotoFromWeb(artist: string): Promise<string | 
 
   return null;
 }
+
+const ALBUM_ARTWORK_WEB_CACHE_KEY = 'cloudplay.v6.albumArtworkWeb';
+const albumArtNegativeMisses = new Set<string>();
+const albumArtInFlight = new Map<string, Promise<string | null>>();
+
+export function normalizeAlbumArtKey(artist: string, album: string): string {
+  const cleanArtist = normalizeArtistKey(artist || '');
+  const cleanAlbum = (album || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  return `${cleanArtist}::${cleanAlbum}`;
+}
+
+export function isGenericAlbumName(album: string): boolean {
+  const k = (album || '').trim().toLowerCase();
+  return (
+    !k ||
+    k === 'singles & loose tracks' ||
+    k === 'local imports' ||
+    k === 'unknown album' ||
+    k === 'untitled' ||
+    k === 'youtube video' ||
+    k === 'youtube playlist' ||
+    k === 'music' ||
+    k === 'downloads' ||
+    /^(?:disc|cd|folder|track)\s*\d+$/i.test(k)
+  );
+}
+
+export function loadAllAlbumArtwork(): ArtistPhotoMap {
+  return readMap(ALBUM_ARTWORK_WEB_CACHE_KEY);
+}
+
+export function saveCachedWebAlbumArtwork(artist: string, album: string, url: string): ArtistPhotoMap {
+  const key = normalizeAlbumArtKey(artist, album);
+  const map = readMap(ALBUM_ARTWORK_WEB_CACHE_KEY);
+  map[key] = url;
+  // Cap cache size cleanly so localStorage stays lean
+  const keys = Object.keys(map);
+  if (keys.length > 600) {
+    for (const oldKey of keys.slice(0, keys.length - 500)) {
+      delete map[oldKey];
+    }
+  }
+  writeMap(ALBUM_ARTWORK_WEB_CACHE_KEY, map);
+  return map;
+}
+
+export function getCachedWebAlbumArtwork(artist: string, album: string): string | null {
+  const key = normalizeAlbumArtKey(artist, album);
+  const map = readMap(ALBUM_ARTWORK_WEB_CACHE_KEY);
+  return map[key] || null;
+}
+
+function tokenOverlapScore(a: string, b: string): number {
+  const tokenize = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]+/g, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length >= 2)
+    );
+  const ta = tokenize(a);
+  const tb = tokenize(b);
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let hits = 0;
+  for (const tok of ta) {
+    if (tb.has(tok)) hits += 1;
+  }
+  return hits / Math.max(ta.size, tb.size);
+}
+
+/**
+ * Queries the free public iTunes Search API (zero API key required) for an album's cover artwork,
+ * verifying artist/album similarity so mismatched covers are rejected, and caches hits locally.
+ */
+export async function fetchAlbumArtworkFromWeb(
+  artist: string,
+  album: string
+): Promise<string | null> {
+  if (isGenericAlbumName(album)) return null;
+  const cleanAlbum = album.trim();
+  const cleanArtist = isGenericArtistName(artist) ? '' : artist.trim();
+  const key = normalizeAlbumArtKey(cleanArtist || artist, cleanAlbum);
+
+  const cached = readMap(ALBUM_ARTWORK_WEB_CACHE_KEY);
+  if (cached[key]) return cached[key];
+  if (albumArtNegativeMisses.has(key)) return null;
+
+  const existing = albumArtInFlight.get(key);
+  if (existing) return existing;
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const query = cleanArtist ? `${cleanArtist} ${cleanAlbum}` : cleanAlbum;
+      const res = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=album&limit=6`
+      );
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        results?: Array<{
+          artistName?: string;
+          collectionName?: string;
+          artworkUrl100?: string;
+        }>;
+      };
+      const results = json.results ?? [];
+      let bestUrl: string | null = null;
+      let bestScore = 0;
+
+      for (const item of results) {
+        if (!item.artworkUrl100 || !item.collectionName) continue;
+        const albumScore = tokenOverlapScore(cleanAlbum, item.collectionName);
+        const artistScore = cleanArtist
+          ? tokenOverlapScore(cleanArtist, item.artistName || '')
+          : 0.5;
+        const combined = cleanArtist ? albumScore * 0.65 + artistScore * 0.35 : albumScore;
+        const minThreshold = cleanArtist ? 0.45 : 0.6;
+        if (albumScore >= 0.35 && combined >= minThreshold && combined > bestScore) {
+          bestScore = combined;
+          bestUrl = item.artworkUrl100.replace('100x100bb', '600x600bb');
+        }
+      }
+
+      if (bestUrl) {
+        saveCachedWebAlbumArtwork(cleanArtist || artist, cleanAlbum, bestUrl);
+        return bestUrl;
+      }
+      albumArtNegativeMisses.add(key);
+      return null;
+    } catch {
+      return null;
+    }
+  })();
+
+  albumArtInFlight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    albumArtInFlight.delete(key);
+  }
+}
+

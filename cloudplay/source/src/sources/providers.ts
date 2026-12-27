@@ -8,7 +8,17 @@ import {
   savePersistedFolder,
   savePersistedTracks,
 } from '../storage/localLibraryDb';
-import { readEmbeddedAudioArtwork, readEmbeddedAudioTags } from './audioMetadata';
+import {
+  extractYearFromText,
+  getTrackCreationTimestamp,
+  readEmbeddedAudioArtwork,
+  readEmbeddedAudioTags,
+} from './audioMetadata';
+import {
+  fetchAlbumArtworkFromWeb,
+  getCachedWebAlbumArtwork,
+  normalizeAlbumArtKey,
+} from '../storage/artistArtworkStore';
 import {
   getCloudPlayArtworkUrl,
   makeArtworkCacheKey,
@@ -134,6 +144,8 @@ function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): 
   album: string;
   genre?: string;
   genreSource?: 'tag' | 'folder';
+  releaseYear?: number;
+  createdAt?: number;
   format: string;
   mediaKind: 'music' | 'video' | 'image';
   isUntitledOrNumbered: boolean;
@@ -216,6 +228,7 @@ function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): 
 
   // Strict folder-only genre detection — NEVER bleed keywords from song titles or artist names
   const folderGenre = mediaKind === 'music' ? inferGenreFromFolderPath(relPath) : null;
+  const inferredYear = extractYearFromText(rawFolderAlbum) ?? extractYearFromText(relPath);
 
   return {
     title,
@@ -223,6 +236,8 @@ function parseLocalAudioPath(relPath: string, fileName: string, mimeType = ''): 
     album: rawFolderAlbum,
     genre: folderGenre ?? undefined,
     genreSource: folderGenre ? 'folder' : undefined,
+    releaseYear: inferredYear,
+    createdAt: inferredYear ? Date.UTC(inferredYear, 0, 1) : undefined,
     format,
     mediaKind,
     isUntitledOrNumbered: isPureNumberOrUntitled,
@@ -266,6 +281,7 @@ export class LocalFileProvider implements MusicSourceProvider {
   private enrichmentGen = 0;
   private inFlightFolderCrawls = new Map<string, Promise<string | null>>();
   private emptyFolderCrawls = new Set<string>();
+  private periodicWebCrawledAlbums = new Set<string>();
   private periodicCrawlTimer: number | null = null;
   private periodicCrawlKickoffTimer: number | null = null;
   private periodicCrawlRunning = false;
@@ -950,22 +966,22 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   /**
-   * Starts a gentle periodic background crawler that discovers local folder & embedded
-   * imagery in small batches (strictly zero-prompt) so album art fills in automatically
-   * even when the user hasn't searched or opened an album yet.
+   * Starts a proactive periodic background artwork crawler that targets the ~100 most recent
+   * un-imaged albums every 10 minutes automatically (regardless of whether any user search is
+   * initiated), checking local folder art, embedded audio art, and public web album covers.
    */
-  startPeriodicArtworkCrawler(intervalMs = 45_000): void {
+  startPeriodicArtworkCrawler(intervalMs = 600_000): void {
     if (typeof window === 'undefined') return;
     if (this.periodicCrawlKickoffTimer === null) {
       this.periodicCrawlKickoffTimer = window.setTimeout(() => {
         this.periodicCrawlKickoffTimer = null;
-        void this.runPeriodicArtworkBatch(8);
-      }, 6500);
+        void this.runPeriodicArtworkBatch(100);
+      }, 4500);
     }
     if (this.periodicCrawlTimer !== null) return;
     this.periodicCrawlTimer = window.setInterval(() => {
-      void this.runPeriodicArtworkBatch(8);
-    }, Math.max(15_000, intervalMs));
+      void this.runPeriodicArtworkBatch(100);
+    }, Math.max(60_000, intervalMs));
   }
 
   stopPeriodicArtworkCrawler(): void {
@@ -980,37 +996,129 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
   }
 
-  private async runPeriodicArtworkBatch(maxFoldersPerTick = 8): Promise<number> {
+  private async runPeriodicArtworkBatch(maxAlbumsPerTick = 100): Promise<number> {
     if (this.periodicCrawlRunning) return 0;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return 0;
     if (this.tracks.length === 0) return 0;
 
-    // Gather up to `maxFoldersPerTick` distinct un-imaged local music folders/albums not yet marked empty
-    const targets: Track[] = [];
-    const seenCrawlKeys = new Set<string>();
+    // Group ALL un-imaged local music albums and prioritize the most recently created albums first
+    interface AlbumCrawlCandidate {
+      albumKey: string;
+      crawlKey: string;
+      artist: string;
+      album: string;
+      representative: Track;
+      tracks: Track[];
+      albumCreatedAt: number;
+      latestAddedAt: number;
+    }
+
+    const albumMap = new Map<string, AlbumCrawlCandidate>();
     for (const track of this.tracks) {
       if (track.sourceId !== 'local' || track.mediaKind === 'image' || track.artworkUrl) continue;
+      const artist = (track.artist || 'Unknown Artist').trim();
+      const album = (track.album || 'Singles & Loose Tracks').trim();
       const cacheKey = getTrackArtworkCacheKey(track);
       const folderPath = track.sourceOrigin || getParentFolderPath(track.localRelativePath);
       const crawlKey = `${cacheKey}::${folderPath.toLowerCase()}`;
-      if (seenCrawlKeys.has(crawlKey) || this.emptyFolderCrawls.has(crawlKey)) continue;
-      seenCrawlKeys.add(crawlKey);
-      targets.push(track);
-      if (targets.length >= maxFoldersPerTick) break;
+      const albumKey = normalizeAlbumArtKey(artist, album);
+      const groupKey = `${albumKey}::${folderPath.toLowerCase()}`;
+      if (this.emptyFolderCrawls.has(crawlKey) && this.periodicWebCrawledAlbums.has(albumKey)) {
+        continue;
+      }
+      const createdTs = getTrackCreationTimestamp(track);
+      const addedTs = track.addedAt ?? track.fileModifiedAt ?? 0;
+      const existing = albumMap.get(groupKey);
+      if (!existing) {
+        albumMap.set(groupKey, {
+          albumKey,
+          crawlKey,
+          artist,
+          album,
+          representative: track,
+          tracks: [track],
+          albumCreatedAt: createdTs,
+          latestAddedAt: addedTs,
+        });
+      } else {
+        existing.tracks.push(track);
+        if (createdTs > existing.albumCreatedAt) {
+          existing.albumCreatedAt = createdTs;
+          existing.representative = track;
+        }
+        if (addedTs > existing.latestAddedAt) {
+          existing.latestAddedAt = addedTs;
+        }
+      }
     }
+
+    const targets = Array.from(albumMap.values())
+      .sort((a, b) => {
+        if (b.albumCreatedAt !== a.albumCreatedAt) return b.albumCreatedAt - a.albumCreatedAt;
+        return b.latestAddedAt - a.latestAddedAt;
+      })
+      .slice(0, maxAlbumsPerTick);
 
     if (targets.length === 0) return 0;
 
     this.periodicCrawlRunning = true;
     let found = 0;
+    const dirtyRecords: PersistedLocalTrackRecord[] = [];
     try {
       for (let i = 0; i < targets.length; i++) {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') break;
-        const url = await this.crawlFolderArtworkForTrack(targets[i]);
-        if (url) found += 1;
-        if (i + 1 < targets.length) {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 28));
+        const candidate = targets[i];
+        let resolvedUrl: string | null = null;
+
+        // 1. Instant cached web album artwork check
+        const cachedWeb = getCachedWebAlbumArtwork(candidate.artist, candidate.album);
+        if (cachedWeb) {
+          resolvedUrl = cachedWeb;
         }
+
+        // 2. Local folder / Tauri OS / embedded audio artwork crawl (strictly zero-prompt)
+        if (!resolvedUrl && !this.emptyFolderCrawls.has(candidate.crawlKey)) {
+          resolvedUrl = await this.crawlFolderArtworkForTrack(candidate.representative);
+        }
+
+        // 3. Public web album artwork fallback (paced gently so we never spam external APIs)
+        if (!resolvedUrl && !this.periodicWebCrawledAlbums.has(candidate.albumKey)) {
+          this.periodicWebCrawledAlbums.add(candidate.albumKey);
+          resolvedUrl = await fetchAlbumArtworkFromWeb(candidate.artist, candidate.album);
+          if (i + 1 < targets.length) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 260));
+          }
+        } else if (i + 1 < targets.length) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 24));
+        }
+
+        if (resolvedUrl) {
+          found += 1;
+          for (const sib of candidate.tracks) {
+            if (sib.artworkUrl) continue;
+            sib.artworkUrl = resolvedUrl;
+            dirtyRecords.push({
+              id: sib.id,
+              track: { ...sib, artworkUrl: resolvedUrl.startsWith('blob:') ? undefined : resolvedUrl },
+              handle: this.handles.get(sib.id),
+              file: this.files.get(sib.id),
+              folderKey: this.trackFolderKeys.get(sib.id),
+            });
+          }
+          if (found % 6 === 0) {
+            if (dirtyRecords.length > 0) {
+              void savePersistedTracks(dirtyRecords.splice(0, dirtyRecords.length));
+            }
+            this.onMetadataUpdatedCb?.();
+          }
+        }
+      }
+
+      if (dirtyRecords.length > 0) {
+        void savePersistedTracks(dirtyRecords);
+      }
+      if (found > 0) {
+        this.onMetadataUpdatedCb?.();
       }
     } finally {
       this.periodicCrawlRunning = false;
@@ -1028,6 +1136,7 @@ export class LocalFileProvider implements MusicSourceProvider {
       (t) =>
         t.mediaKind === 'music' &&
         (!t.artworkUrl ||
+          !t.createdAt ||
           t.genreSource !== 'tag' ||
           t.isUntitledOrNumbered ||
           t.artist === 'Unknown Artist' ||
@@ -1059,6 +1168,7 @@ export class LocalFileProvider implements MusicSourceProvider {
 
         const track = musicTargets[i];
         const needsTags =
+          !track.createdAt ||
           track.genreSource !== 'tag' ||
           track.isUntitledOrNumbered ||
           track.artist === 'Unknown Artist' ||
@@ -1147,6 +1257,18 @@ export class LocalFileProvider implements MusicSourceProvider {
           if (tags.genre) {
             track.genre = tags.genre;
             track.genreSource = 'tag';
+            changed = true;
+          }
+          if (tags.year && track.releaseYear !== tags.year) {
+            track.releaseYear = tags.year;
+            changed = true;
+          }
+          if (tags.createdAt && track.createdAt !== tags.createdAt) {
+            track.createdAt = tags.createdAt;
+            changed = true;
+          }
+          if (!track.fileModifiedAt && fileObj.lastModified) {
+            track.fileModifiedAt = fileObj.lastModified;
             changed = true;
           }
         }
@@ -1377,6 +1499,8 @@ export class LocalFileProvider implements MusicSourceProvider {
         artworkUrl,
         addedAt: now,
         fileModifiedAt: file.lastModified || now,
+        releaseYear: meta.releaseYear,
+        createdAt: meta.createdAt,
         isUntitledOrNumbered: meta.isUntitledOrNumbered,
         isVariousArtists: meta.isVariousArtists,
         localFilePath: nativePath,
@@ -1396,6 +1520,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
     if (added.length > 0) {
       this.emptyFolderCrawls.clear();
+      this.periodicWebCrawledAlbums.clear();
       // Enrich embedded ID3 / MP4 / FLAC tags sequentially in paced batches to prevent parallel ArrayBuffer spikes
       this.enrichTracksInBackground(added);
       this.startPeriodicArtworkCrawler();
@@ -1491,6 +1616,8 @@ export class LocalFileProvider implements MusicSourceProvider {
         artworkUrl,
         addedAt: now,
         fileModifiedAt: lastModified || now,
+        releaseYear: embedded.year ?? meta.releaseYear,
+        createdAt: embedded.createdAt ?? meta.createdAt,
         isUntitledOrNumbered: resolvedUntitled,
         isVariousArtists: meta.isVariousArtists,
         localFilePath: nativePath,
@@ -1509,6 +1636,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
     if (added.length > 0) {
       this.emptyFolderCrawls.clear();
+      this.periodicWebCrawledAlbums.clear();
       this.enrichTracksInBackground(added);
       this.startPeriodicArtworkCrawler();
     }
@@ -1578,6 +1706,8 @@ export class LocalFileProvider implements MusicSourceProvider {
             format: meta.format,
             mediaKind: meta.mediaKind,
             addedAt: now,
+            releaseYear: meta.releaseYear,
+            createdAt: meta.createdAt,
             isUntitledOrNumbered: meta.isUntitledOrNumbered,
             isVariousArtists: meta.isVariousArtists,
             localRelativePath: relPath,
@@ -1598,6 +1728,7 @@ export class LocalFileProvider implements MusicSourceProvider {
     }
     if (added.length > 0) {
       this.emptyFolderCrawls.clear();
+      this.periodicWebCrawledAlbums.clear();
       this.enrichTracksInBackground(added);
       this.startPeriodicArtworkCrawler();
     }

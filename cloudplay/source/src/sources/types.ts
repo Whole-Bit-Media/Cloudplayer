@@ -20,6 +20,10 @@ export interface Track {
   isLiveStream?: boolean;
   addedAt?: number;
   fileModifiedAt?: number;
+  /** Four-digit release/creation year parsed from embedded tags, provider metadata, or album folder */
+  releaseYear?: number;
+  /** Song/album creation timestamp in epoch ms (from embedded release/recording date, year, or file date) */
+  createdAt?: number;
   isUntitledOrNumbered?: boolean;
   isVariousArtists?: boolean;
   /** Present when track plays through CloudPlay's YouTube video deck */

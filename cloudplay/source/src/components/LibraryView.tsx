@@ -93,6 +93,7 @@ import {
   isGenreDrilldownEligible,
   isUntitledOrNumberedTrack,
 } from '../sources/genres';
+import { getTrackCreationTimestamp, getTrackCreationYear } from '../sources/audioMetadata';
 import { deduplicateTracks } from '../sources/match';
 import { normalizeSearchText, searchTracksSmart } from '../sources/search';
 import { getTrackSourceBadge } from '../sources/sourceBadges';
@@ -100,9 +101,13 @@ import { Track } from '../sources/types';
 import {
   ArtistPhotoMap,
   ArtistPhotoSize,
+  fetchAlbumArtworkFromWeb,
   fetchArtistPhotoFromWeb,
+  isGenericAlbumName,
   isGenericArtistName,
+  loadAllAlbumArtwork,
   loadAllArtistPhotos,
+  normalizeAlbumArtKey,
   normalizeArtistKey,
   resizeUploadedArtistImage,
   saveCustomArtistPhoto,
@@ -147,7 +152,7 @@ function isPodcastTrack(t: Track): boolean {
 
 type ColumnSortKey = 'title' | 'artist' | 'album' | 'date';
 type ColumnSortDir = 'asc' | 'desc' | 'random';
-type SubtabSortMode = 'default' | 'alpha-asc' | 'alpha-desc' | 'shuffle';
+type SubtabSortMode = 'default' | 'date-desc' | 'date-asc' | 'alpha-asc' | 'alpha-desc' | 'shuffle';
 
 function makeShuffleSeed(): number {
   return ((Date.now() & 0xffffffff) ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0 || 1;
@@ -544,7 +549,7 @@ export function LibraryView({
   const [columnSortKey, setColumnSortKey] = useState<ColumnSortKey | null>(null);
   const [columnSortDir, setColumnSortDir] = useState<ColumnSortDir>('asc');
   const [columnSortSeed, setColumnSortSeed] = useState<number>(() => makeShuffleSeed());
-  const [subtabSortMode, setSubtabSortMode] = useState<SubtabSortMode>('default');
+  const [subtabSortMode, setSubtabSortMode] = useState<SubtabSortMode>('date-desc');
   const [subtabShuffleSeed, setSubtabShuffleSeed] = useState<number>(() => makeShuffleSeed());
   const [sonicRev, setSonicRev] = useState(0);
   const [randomizerPrefs, setRandomizerPrefs] = useState(() => loadLibraryRandomizerPrefs());
@@ -567,6 +572,10 @@ export function LibraryView({
   const titleSizeClass =
     uiSizeMode === 'compact' ? 'text-xs' : uiSizeMode === 'large' ? 'text-base' : 'text-sm';
   const [artistPhotos, setArtistPhotos] = useState<ArtistPhotoMap>(() => loadAllArtistPhotos());
+  const [webAlbumArtwork, setWebAlbumArtwork] = useState<ArtistPhotoMap>(() => loadAllAlbumArtwork());
+  const albumCrawlAttemptedRef = useRef<Set<string>>(new Set());
+  const albumCrawlRunningRef = useRef(false);
+  const catalogForCrawlerRef = useRef<Track[]>([]);
   const [resolvedImageUrls, setResolvedImageUrls] = useState<Record<string, string>>({});
   const [fetchingWebPhotos, setFetchingWebPhotos] = useState(false);
   const [showItunesTip, setShowItunesTip] = useState(false);
@@ -829,7 +838,92 @@ export function LibraryView({
     [fullCatalog, uniqueTracks]
   );
 
-  // Aggregate unique artists with counts, album counts, representative artwork, and exception flags
+  // Keep latest full catalog accessible to the proactive 10-minute album artwork crawler
+  catalogForCrawlerRef.current = catalogPool;
+
+  // Proactive periodic crawler: starts looking for artwork for the ~100 most recent un-imaged albums
+  // every 10 minutes automatically regardless of whether any user search is initiated.
+  const hasCatalogForCrawler = catalogPool.length > 0;
+  useEffect(() => {
+    if (!hasCatalogForCrawler) return;
+    let cancelled = false;
+
+    const runMostRecentAlbumArtworkBatch = async () => {
+      if (cancelled || albumCrawlRunningRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const pool = catalogForCrawlerRef.current;
+      if (pool.length === 0) return;
+
+      const currentCache = loadAllAlbumArtwork();
+      const albumMap = new Map<
+        string,
+        { key: string; artist: string; album: string; createdAt: number; addedAt: number; hasArt: boolean }
+      >();
+
+      for (const t of pool) {
+        if (isImageTrack(t)) continue;
+        const artist = (t.artist || 'Unknown Artist').trim();
+        const album = (t.album || 'Singles & Loose Tracks').trim();
+        if (isGenericAlbumName(album)) continue;
+        const key = normalizeAlbumArtKey(artist, album);
+        const createdTs = getTrackCreationTimestamp(t);
+        const addedTs = t.addedAt ?? t.fileModifiedAt ?? 0;
+        const hasArt = Boolean(t.artworkUrl || currentCache[key]);
+        const existing = albumMap.get(key);
+        if (!existing) {
+          albumMap.set(key, { key, artist, album, createdAt: createdTs, addedAt: addedTs, hasArt });
+        } else {
+          if (hasArt) existing.hasArt = true;
+          if (createdTs > existing.createdAt) existing.createdAt = createdTs;
+          if (addedTs > existing.addedAt) existing.addedAt = addedTs;
+        }
+      }
+
+      const targets = Array.from(albumMap.values())
+        .filter((alb) => !alb.hasArt && !albumCrawlAttemptedRef.current.has(alb.key))
+        .sort((a, b) => {
+          if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+          return b.addedAt - a.addedAt;
+        })
+        .slice(0, 100);
+
+      if (targets.length === 0) return;
+
+      albumCrawlRunningRef.current = true;
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          if (cancelled) break;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') break;
+          const target = targets[i];
+          albumCrawlAttemptedRef.current.add(target.key);
+          const url = await fetchAlbumArtworkFromWeb(target.artist, target.album);
+          if (url && !cancelled) {
+            setWebAlbumArtwork((prev) => (prev[target.key] === url ? prev : { ...prev, [target.key]: url }));
+          }
+          if (i + 1 < targets.length) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 320));
+          }
+        }
+      } finally {
+        albumCrawlRunningRef.current = false;
+      }
+    };
+
+    const kickoffTimer = window.setTimeout(() => {
+      void runMostRecentAlbumArtworkBatch();
+    }, 3500);
+    const intervalTimer = window.setInterval(() => {
+      void runMostRecentAlbumArtworkBatch();
+    }, 600_000); // Every 10 minutes
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(kickoffTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [hasCatalogForCrawler]);
+
+  // Aggregate unique artists with counts, album counts, last-album creation date, representative artwork, and exception flags
   const artistEntries = useMemo(() => {
     const map = new Map<
       string,
@@ -838,14 +932,21 @@ export function LibraryView({
         key: string;
         tracks: Track[];
         albumNames: Set<string>;
+        albumCreatedMap: Map<string, number>;
         sources: Set<string>;
         fallbackArtwork?: string;
         isSpecial: boolean;
+        lastAlbumCreatedAt: number;
+        lastAlbumYear?: number;
       }
     >();
     for (const t of uniqueTracks) {
       const label = (t.artist || 'Unknown Artist').trim();
       const key = normalizeArtistKey(label);
+      const albumName = (t.album || 'Singles & Loose Tracks').trim();
+      const albumArtKey = normalizeAlbumArtKey(label, albumName);
+      const artCandidate = t.artworkUrl || webAlbumArtwork[albumArtKey];
+      const trackCreatedTs = getTrackCreationTimestamp(t);
       let entry = map.get(key);
       if (!entry) {
         entry = {
@@ -853,43 +954,72 @@ export function LibraryView({
           key,
           tracks: [],
           albumNames: new Set<string>(),
+          albumCreatedMap: new Map<string, number>(),
           sources: new Set<string>(),
-          fallbackArtwork: t.artworkUrl,
+          fallbackArtwork: artCandidate,
           isSpecial:
             hasUnknownOrGenericArtist(label) ||
             isGenericArtistName(label) ||
             Boolean(t.isVariousArtists || isUntitledOrNumberedTrack(t)),
+          lastAlbumCreatedAt: 0,
         };
         map.set(key, entry);
       }
       entry.tracks.push(t);
-      entry.albumNames.add((t.album || 'Singles & Loose Tracks').trim());
+      entry.albumNames.add(albumName);
+      const albumKeyLower = albumName.toLowerCase();
+      const prevAlbTs = entry.albumCreatedMap.get(albumKeyLower) ?? 0;
+      if (trackCreatedTs > prevAlbTs) {
+        entry.albumCreatedMap.set(albumKeyLower, trackCreatedTs);
+      }
       entry.sources.add(t.sourceName);
-      if (!entry.fallbackArtwork && t.artworkUrl) {
-        entry.fallbackArtwork = t.artworkUrl;
+      if (!entry.fallbackArtwork && artCandidate) {
+        entry.fallbackArtwork = artCandidate;
       }
     }
-    const entries = Array.from(map.values());
+    const entries = Array.from(map.values()).map((entry) => {
+      let lastAlbumCreatedAt = 0;
+      for (const ts of entry.albumCreatedMap.values()) {
+        if (ts > lastAlbumCreatedAt) lastAlbumCreatedAt = ts;
+      }
+      const lastAlbumYear =
+        lastAlbumCreatedAt > 0 ? new Date(lastAlbumCreatedAt).getUTCFullYear() : undefined;
+      return { ...entry, lastAlbumCreatedAt, lastAlbumYear };
+    });
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(entries, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'date-desc' || subtabSortMode === 'default') {
+      return entries.sort((a, b) => {
+        if (b.lastAlbumCreatedAt !== a.lastAlbumCreatedAt) {
+          return b.lastAlbumCreatedAt - a.lastAlbumCreatedAt;
+        }
+        if (a.isSpecial !== b.isSpecial) return a.isSpecial ? 1 : -1;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      });
+    }
+    if (subtabSortMode === 'date-asc') {
+      return entries.sort((a, b) => {
+        const aHas = a.lastAlbumCreatedAt > 0;
+        const bHas = b.lastAlbumCreatedAt > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        if (a.lastAlbumCreatedAt !== b.lastAlbumCreatedAt) {
+          return a.lastAlbumCreatedAt - b.lastAlbumCreatedAt;
+        }
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      });
     }
     if (subtabSortMode === 'alpha-desc') {
       return entries.sort((a, b) =>
         b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true })
       );
     }
-    if (subtabSortMode === 'alpha-asc') {
-      return entries.sort((a, b) =>
-        a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
-      );
-    }
-    return entries.sort((a, b) => {
-      if (a.isSpecial !== b.isSpecial) return a.isSpecial ? 1 : -1;
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
-    });
-  }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
+    return entries.sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+    );
+  }, [uniqueTracks, webAlbumArtwork, subtabSortMode, subtabShuffleSeed]);
 
-  // Aggregate ALL albums across current tracks for the Albums subtab
+  // Aggregate ALL albums across current tracks for the Albums subtab (with creation date & year)
   const allAlbums = useMemo(() => {
     const map = new Map<
       string,
@@ -900,12 +1030,18 @@ export function LibraryView({
         tracks: Track[];
         sources: Set<string>;
         artworkUrl?: string;
+        createdAt: number;
+        releaseYear?: number;
       }
     >();
     for (const t of uniqueTracks) {
       const artist = (t.artist || 'Unknown Artist').trim();
       const albumName = (t.album || 'Singles & Loose Tracks').trim();
       const key = `${normalizeArtistKey(artist)}::${albumName.toLowerCase()}`;
+      const artKey = normalizeAlbumArtKey(artist, albumName);
+      const artCandidate = t.artworkUrl || webAlbumArtwork[artKey];
+      const trackCreatedTs = getTrackCreationTimestamp(t);
+      const trackYear = getTrackCreationYear(t);
       let entry = map.get(key);
       if (!entry) {
         entry = {
@@ -914,17 +1050,40 @@ export function LibraryView({
           artist,
           tracks: [],
           sources: new Set<string>(),
-          artworkUrl: t.artworkUrl,
+          artworkUrl: artCandidate,
+          createdAt: trackCreatedTs,
+          releaseYear: trackYear,
         };
         map.set(key, entry);
       }
       entry.tracks.push(t);
       entry.sources.add(t.sourceOrigin || t.sourceName);
-      if (!entry.artworkUrl && t.artworkUrl) entry.artworkUrl = t.artworkUrl;
+      if (!entry.artworkUrl && artCandidate) entry.artworkUrl = artCandidate;
+      if (trackCreatedTs > entry.createdAt) {
+        entry.createdAt = trackCreatedTs;
+        if (trackYear) entry.releaseYear = trackYear;
+      } else if (!entry.releaseYear && trackYear) {
+        entry.releaseYear = trackYear;
+      }
     }
     const entries = Array.from(map.values());
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(entries, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'date-desc' || subtabSortMode === 'default') {
+      return entries.sort((a, b) => {
+        if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      });
+    }
+    if (subtabSortMode === 'date-asc') {
+      return entries.sort((a, b) => {
+        const aHas = a.createdAt > 0;
+        const bHas = b.createdAt > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      });
     }
     if (subtabSortMode === 'alpha-desc') {
       return entries.sort((a, b) =>
@@ -934,7 +1093,7 @@ export function LibraryView({
     return entries.sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
     );
-  }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
+  }, [uniqueTracks, webAlbumArtwork, subtabSortMode, subtabShuffleSeed]);
 
   // Strict genre-eligible pool: excludes numbered/untitled files, unknown artists, images, and uncategorized files;
   // when True Sonic Detection is active, also respects acoustic DSP & Ambient-rescue fingerprints!
@@ -960,30 +1119,60 @@ export function LibraryView({
     [uniqueTracks, genreEligibleTracks]
   );
 
-  // Aggregate strict canonical genres using true sonic classification when enabled
+  // Aggregate strict canonical genres using true sonic classification when enabled (tracks latest creation date per genre)
   const genreEntries = useMemo(() => {
     void sonicRev;
-    const counts = new Map<string, number>();
+    const stats = new Map<string, { count: number; latestCreatedAt: number }>();
     for (const t of genreEligibleTracks) {
       const g = getTrackEffectiveGenre(t, useSonicTrueType);
       if (!g) continue;
-      counts.set(g, (counts.get(g) ?? 0) + 1);
+      const ts = getTrackCreationTimestamp(t);
+      const cur = stats.get(g);
+      if (!cur) {
+        stats.set(g, { count: 1, latestCreatedAt: ts });
+      } else {
+        cur.count += 1;
+        if (ts > cur.latestCreatedAt) cur.latestCreatedAt = ts;
+      }
     }
-    const entries = Array.from(counts.entries());
+    const items = Array.from(stats.entries());
     if (subtabSortMode === 'shuffle') {
-      return fisherYatesShuffle(entries, subtabShuffleSeed);
+      return fisherYatesShuffle(items, subtabShuffleSeed).map(([g, s]) => [g, s.count] as [string, number]);
+    }
+    if (subtabSortMode === 'date-desc' || subtabSortMode === 'default') {
+      return items
+        .sort((a, b) => {
+          if (b[1].latestCreatedAt !== a[1].latestCreatedAt) {
+            return b[1].latestCreatedAt - a[1].latestCreatedAt;
+          }
+          return b[1].count - a[1].count;
+        })
+        .map(([g, s]) => [g, s.count] as [string, number]);
+    }
+    if (subtabSortMode === 'date-asc') {
+      return items
+        .sort((a, b) => {
+          const aHas = a[1].latestCreatedAt > 0;
+          const bHas = b[1].latestCreatedAt > 0;
+          if (aHas !== bHas) return aHas ? -1 : 1;
+          if (a[1].latestCreatedAt !== b[1].latestCreatedAt) {
+            return a[1].latestCreatedAt - b[1].latestCreatedAt;
+          }
+          return a[0].localeCompare(b[0], undefined, { sensitivity: 'base', numeric: true });
+        })
+        .map(([g, s]) => [g, s.count] as [string, number]);
     }
     if (subtabSortMode === 'alpha-asc') {
-      return entries.sort((a, b) =>
-        a[0].localeCompare(b[0], undefined, { sensitivity: 'base', numeric: true })
-      );
+      return items
+        .sort((a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base', numeric: true }))
+        .map(([g, s]) => [g, s.count] as [string, number]);
     }
     if (subtabSortMode === 'alpha-desc') {
-      return entries.sort((a, b) =>
-        b[0].localeCompare(a[0], undefined, { sensitivity: 'base', numeric: true })
-      );
+      return items
+        .sort((a, b) => b[0].localeCompare(a[0], undefined, { sensitivity: 'base', numeric: true }))
+        .map(([g, s]) => [g, s.count] as [string, number]);
     }
-    return entries.sort((a, b) => b[1] - a[1]);
+    return items.sort((a, b) => b[1].count - a[1].count).map(([g, s]) => [g, s.count] as [string, number]);
   }, [genreEligibleTracks, useSonicTrueType, sonicRev, subtabSortMode, subtabShuffleSeed]);
 
   // Reset selectedGenre if that genre bucket is no longer present after refresh/filter changes
@@ -1004,21 +1193,52 @@ export function LibraryView({
     if (!selectedArtist) return [];
     const map = new Map<
       string,
-      { name: string; tracks: Track[]; sources: Set<string>; artworkUrl?: string }
+      { name: string; tracks: Track[]; sources: Set<string>; artworkUrl?: string; createdAt: number; releaseYear?: number }
     >();
     for (const t of selectedArtistTracks) {
       const albumName = (t.album || 'Singles & Loose Tracks').trim();
+      const artCandidate = t.artworkUrl || webAlbumArtwork[normalizeAlbumArtKey(selectedArtist, albumName)];
+      const createdTs = getTrackCreationTimestamp(t);
+      const trackYear = getTrackCreationYear(t);
       let entry = map.get(albumName);
       if (!entry) {
-        entry = { name: albumName, tracks: [], sources: new Set<string>(), artworkUrl: t.artworkUrl };
+        entry = {
+          name: albumName,
+          tracks: [],
+          sources: new Set<string>(),
+          artworkUrl: artCandidate,
+          createdAt: createdTs,
+          releaseYear: trackYear,
+        };
         map.set(albumName, entry);
       }
       entry.tracks.push(t);
       entry.sources.add(t.sourceOrigin || t.sourceName);
-      if (!entry.artworkUrl && t.artworkUrl) entry.artworkUrl = t.artworkUrl;
+      if (!entry.artworkUrl && artCandidate) entry.artworkUrl = artCandidate;
+      if (createdTs > entry.createdAt) {
+        entry.createdAt = createdTs;
+        if (trackYear) entry.releaseYear = trackYear;
+      } else if (!entry.releaseYear && trackYear) {
+        entry.releaseYear = trackYear;
+      }
     }
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [selectedArtist, selectedArtistTracks]);
+    const entries = Array.from(map.values());
+    if (subtabSortMode === 'date-asc') {
+      return entries.sort((a, b) => {
+        const aHas = a.createdAt > 0;
+        const bHas = b.createdAt > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        return a.createdAt - b.createdAt || a.name.localeCompare(b.name);
+      });
+    }
+    if (subtabSortMode === 'alpha-asc') {
+      return entries.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    if (subtabSortMode === 'alpha-desc') {
+      return entries.sort((a, b) => b.name.localeCompare(a.name));
+    }
+    return entries.sort((a, b) => b.createdAt - a.createdAt || a.name.localeCompare(b.name));
+  }, [selectedArtist, selectedArtistTracks, webAlbumArtwork, subtabSortMode]);
 
   const selectedArtistSources = useMemo(() => {
     const s = new Set<string>();
@@ -1265,11 +1485,11 @@ export function LibraryView({
         const aTs =
           subtab === 'recent'
             ? (a.addedAt ?? a.fileModifiedAt ?? 0)
-            : (a.fileModifiedAt ?? a.addedAt ?? 0);
+            : getTrackCreationTimestamp(a);
         const bTs =
           subtab === 'recent'
             ? (b.addedAt ?? b.fileModifiedAt ?? 0)
-            : (b.fileModifiedAt ?? b.addedAt ?? 0);
+            : getTrackCreationTimestamp(b);
         if (aTs !== bTs) return (aTs - bTs) * mult;
         return (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base', numeric: true });
       }
@@ -1448,6 +1668,31 @@ export function LibraryView({
     if (mode === 'shuffle') {
       return fisherYatesShuffle(list, seed);
     }
+    if (mode === 'date-desc' || (mode === 'default' && !defaultAlphaAsc)) {
+      return [...list].sort((a, b) => {
+        const aTs = getTrackCreationTimestamp(a);
+        const bTs = getTrackCreationTimestamp(b);
+        if (bTs !== aTs) return bTs - aTs;
+        return (a.title || '').localeCompare(b.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+      });
+    }
+    if (mode === 'date-asc') {
+      return [...list].sort((a, b) => {
+        const aTs = getTrackCreationTimestamp(a);
+        const bTs = getTrackCreationTimestamp(b);
+        const aHas = aTs > 0;
+        const bHas = bTs > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        if (aTs !== bTs) return aTs - bTs;
+        return (a.title || '').localeCompare(b.title || '', undefined, {
+          sensitivity: 'base',
+          numeric: true,
+        });
+      });
+    }
     if (mode === 'alpha-asc' || (mode === 'default' && defaultAlphaAsc)) {
       return [...list].sort((a, b) => {
         const cmp = (a.title || '').localeCompare(b.title || '', undefined, {
@@ -1484,16 +1729,28 @@ export function LibraryView({
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(baseFilteredTracks, subtabShuffleSeed);
     }
-    if (subtabSortMode === 'alpha-asc' || subtabSortMode === 'alpha-desc') {
+    if (
+      subtabSortMode === 'date-desc' ||
+      subtabSortMode === 'date-asc' ||
+      subtabSortMode === 'alpha-asc' ||
+      subtabSortMode === 'alpha-desc'
+    ) {
+      if (subtab === 'recent' && subtabSortMode === 'date-desc') {
+        return [...baseFilteredTracks].sort(
+          (a, b) => (b.addedAt ?? getTrackCreationTimestamp(b)) - (a.addedAt ?? getTrackCreationTimestamp(a))
+        );
+      }
+      if (subtab === 'recent' && subtabSortMode === 'date-asc') {
+        return [...baseFilteredTracks].sort(
+          (a, b) => (a.addedAt ?? getTrackCreationTimestamp(a)) - (b.addedAt ?? getTrackCreationTimestamp(b))
+        );
+      }
       return sortTracksBySubtabMode(baseFilteredTracks, subtabSortMode, subtabShuffleSeed, false);
     }
     if (libraryRandomizeOn && subtab !== 'images' && subtab !== 'notes') {
       return fisherYatesShuffle(baseFilteredTracks, libraryShuffleSeed);
     }
-    if (subtab === 'songs' && !activePlaylist && !selectedArtist && !selectedAlbum) {
-      return sortTracksBySubtabMode(baseFilteredTracks, 'alpha-asc', subtabShuffleSeed, true);
-    }
-    return baseFilteredTracks;
+    return sortTracksBySubtabMode(baseFilteredTracks, 'date-desc', subtabShuffleSeed, false);
   }, [
     baseFilteredTracks,
     columnSortKey,
@@ -1504,9 +1761,6 @@ export function LibraryView({
     libraryRandomizeOn,
     libraryShuffleSeed,
     subtab,
-    activePlaylist,
-    selectedArtist,
-    selectedAlbum,
   ]);
 
   const handleColumnHeaderClick = (col: ColumnSortKey) => {
@@ -1557,6 +1811,12 @@ export function LibraryView({
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(all, subtabShuffleSeed);
     }
+    if (subtabSortMode === 'date-asc') {
+      return [...all].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+    }
+    if (subtabSortMode === 'date-desc' || subtabSortMode === 'default') {
+      return [...all].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    }
     if (subtabSortMode === 'alpha-asc') {
       return [...all].sort((a, b) =>
         (a.title || '').localeCompare(b.title || '', undefined, {
@@ -1589,6 +1849,19 @@ export function LibraryView({
     const imgs = uniqueTracks.filter((t) => isImageTrack(t));
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(imgs, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'date-desc' || subtabSortMode === 'default') {
+      return [...imgs].sort((a, b) => getTrackCreationTimestamp(b) - getTrackCreationTimestamp(a));
+    }
+    if (subtabSortMode === 'date-asc') {
+      return [...imgs].sort((a, b) => {
+        const aTs = getTrackCreationTimestamp(a);
+        const bTs = getTrackCreationTimestamp(b);
+        const aHas = aTs > 0;
+        const bHas = bTs > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        return aTs - bTs;
+      });
     }
     if (subtabSortMode === 'alpha-asc') {
       return [...imgs].sort((a, b) =>
@@ -1861,7 +2134,9 @@ export function LibraryView({
     });
   };
 
-  const handleSelectSubtabSortMode = (mode: 'alpha-asc' | 'alpha-desc' | 'shuffle') => {
+  const handleSelectSubtabSortMode = (
+    mode: 'date-desc' | 'date-asc' | 'alpha-asc' | 'alpha-desc' | 'shuffle'
+  ) => {
     const nextSeed = mode === 'shuffle' ? makeShuffleSeed() : subtabShuffleSeed;
     setColumnSortKey(null);
     setSubtabSortMode(mode);
@@ -1873,9 +2148,19 @@ export function LibraryView({
       setLibraryRandomizeOn(false);
     }
 
+    const modeLabel =
+      mode === 'date-desc'
+        ? 'Newest Created'
+        : mode === 'date-asc'
+          ? 'Oldest Created'
+          : mode === 'alpha-asc'
+            ? 'A–Z'
+            : mode === 'alpha-desc'
+              ? 'Z–A'
+              : 'Shuffled';
+
     if (subtab === 'images' || subtab === 'notes') {
-      const label = mode === 'alpha-asc' ? 'A–Z' : mode === 'alpha-desc' ? 'Z–A' : 'Shuffled';
-      onNotify?.(`${subtab === 'images' ? 'Images' : 'Notes'} · ${label}`);
+      onNotify?.(`${subtab === 'images' ? 'Images' : 'Notes'} · ${modeLabel}`);
       return;
     }
 
@@ -1890,7 +2175,6 @@ export function LibraryView({
       subtab === 'video'
         ? ordered.filter((t) => isVideoTrack(t))
         : ordered.filter((t) => !isImageTrack(t));
-    const modeLabel = mode === 'alpha-asc' ? 'A–Z' : mode === 'alpha-desc' ? 'Z–A' : 'Shuffled';
     if (playable.length > 0 && onApplyLibraryOrder && mode === 'shuffle') {
       onApplyLibraryOrder(playable, true, `Shuffled · ${playable.length} tracks`);
     } else if (playable.length > 0 && onApplyOrderedQueue) {
@@ -2153,8 +2437,31 @@ export function LibraryView({
   ];
 
   const displayedPlaylists = useMemo(() => {
+    const getPlaylistDateTs = (pl: SavedPlaylist): number => {
+      let maxTrackTs = 0;
+      for (const t of pl.tracks) {
+        const ts = getTrackCreationTimestamp(t);
+        if (ts > maxTrackTs) maxTrackTs = ts;
+      }
+      if (maxTrackTs > 0) return maxTrackTs;
+      const parsed = Date.parse(pl.updatedAt || '');
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(allPlaylists, subtabShuffleSeed);
+    }
+    if (subtabSortMode === 'date-desc' || subtabSortMode === 'default') {
+      return [...allPlaylists].sort((a, b) => getPlaylistDateTs(b) - getPlaylistDateTs(a));
+    }
+    if (subtabSortMode === 'date-asc') {
+      return [...allPlaylists].sort((a, b) => {
+        const aTs = getPlaylistDateTs(a);
+        const bTs = getPlaylistDateTs(b);
+        const aHas = aTs > 0;
+        const bHas = bTs > 0;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        return aTs - bTs;
+      });
     }
     if (subtabSortMode === 'alpha-asc') {
       return [...allPlaylists].sort((a, b) =>
@@ -2185,7 +2492,12 @@ export function LibraryView({
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(base, subtabShuffleSeed);
     }
-    if (subtabSortMode === 'alpha-asc' || subtabSortMode === 'alpha-desc') {
+    if (
+      subtabSortMode === 'date-desc' ||
+      subtabSortMode === 'date-asc' ||
+      subtabSortMode === 'alpha-asc' ||
+      subtabSortMode === 'alpha-desc'
+    ) {
       return sortTracksBySubtabMode(base, subtabSortMode, subtabShuffleSeed, false);
     }
     return libraryRandomizeOn ? fisherYatesShuffle(base, libraryShuffleSeed) : base;
@@ -2202,10 +2514,15 @@ export function LibraryView({
     if (subtabSortMode === 'shuffle') {
       return fisherYatesShuffle(base, subtabShuffleSeed);
     }
-    if (subtabSortMode === 'alpha-asc' || subtabSortMode === 'alpha-desc') {
+    if (
+      subtabSortMode === 'date-desc' ||
+      subtabSortMode === 'date-asc' ||
+      subtabSortMode === 'alpha-asc' ||
+      subtabSortMode === 'alpha-desc'
+    ) {
       return sortTracksBySubtabMode(base, subtabSortMode, subtabShuffleSeed, false);
     }
-    return base;
+    return sortTracksBySubtabMode(base, 'date-desc', subtabShuffleSeed, false);
   }, [uniqueTracks, subtabSortMode, subtabShuffleSeed]);
 
   // Ordered lookup of all selectable tracks currently visible across active view, playlists & search
@@ -4165,7 +4482,7 @@ export function LibraryView({
         </div>
       )}
 
-      {/* Universal A–Z, Z–A, and Shuffle order bar across ALL subtabs */}
+      {/* Universal Creation Date (Newest / Oldest), A–Z, Z–A, and Shuffle order bar across ALL subtabs */}
       <div className="px-3 sm:px-5 py-1.5 border-b border-white/[0.05] bg-[#0D0F13] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-2">
           <div
@@ -4175,18 +4492,53 @@ export function LibraryView({
           >
             <button
               type="button"
+              onClick={() => handleSelectSubtabSortMode('date-desc')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                subtabSortMode === 'date-desc' ||
+                (subtabSortMode === 'default' && !libraryRandomizeOn)
+                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.04]'
+              }`}
+              title={
+                showArtistGrid
+                  ? 'Sort by date of last album created (newest first)'
+                  : 'Sort by album/song creation date (newest first)'
+              }
+              aria-pressed={
+                subtabSortMode === 'date-desc' ||
+                (subtabSortMode === 'default' && !libraryRandomizeOn)
+              }
+            >
+              <Calendar className="w-3.5 h-3.5" />
+              <span>Newest</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectSubtabSortMode('date-asc')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                subtabSortMode === 'date-asc'
+                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.04]'
+              }`}
+              title={
+                showArtistGrid
+                  ? 'Sort by date of last album created (oldest first)'
+                  : 'Sort by album/song creation date (oldest first)'
+              }
+              aria-pressed={subtabSortMode === 'date-asc'}
+            >
+              <span>Oldest</span>
+            </button>
+            <button
+              type="button"
               onClick={() => handleSelectSubtabSortMode('alpha-asc')}
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
-                subtabSortMode === 'alpha-asc' ||
-                (subtabSortMode === 'default' && (subtab === 'songs' || subtab === 'artists' || subtab === 'albums'))
+                subtabSortMode === 'alpha-asc'
                   ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
                   : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.04]'
               }`}
               title="Sort A–Z"
-              aria-pressed={
-                subtabSortMode === 'alpha-asc' ||
-                (subtabSortMode === 'default' && (subtab === 'songs' || subtab === 'artists' || subtab === 'albums'))
-              }
+              aria-pressed={subtabSortMode === 'alpha-asc'}
             >
               <ArrowDownAZ className="w-3.5 h-3.5" />
               <span>A–Z</span>
@@ -4236,15 +4588,17 @@ export function LibraryView({
             {' · '}
             {subtabSortMode === 'shuffle' || (subtabSortMode === 'default' && libraryRandomizeOn)
               ? 'Shuffled'
-              : subtabSortMode === 'alpha-desc'
-                ? 'Z–A'
-                : subtabSortMode === 'alpha-asc' ||
-                    (subtabSortMode === 'default' &&
-                      (subtab === 'songs' || subtab === 'artists' || subtab === 'albums'))
-                  ? 'A–Z'
-                  : subtab === 'recent'
-                    ? 'Newest'
-                    : 'Default'}
+              : subtabSortMode === 'date-asc'
+                ? showArtistGrid
+                  ? 'Last Album (Oldest)'
+                  : 'Oldest Created'
+                : subtabSortMode === 'alpha-desc'
+                  ? 'Z–A'
+                  : subtabSortMode === 'alpha-asc'
+                    ? 'A–Z'
+                    : showArtistGrid
+                      ? 'Last Album (Newest)'
+                      : 'Newest Created'}
           </span>
         </div>
 
@@ -4281,9 +4635,13 @@ export function LibraryView({
               title={`Play in ${
                 subtabSortMode === 'shuffle'
                   ? 'shuffled'
-                  : subtabSortMode === 'alpha-desc'
-                    ? 'Z–A'
-                    : 'A–Z'
+                  : subtabSortMode === 'date-asc'
+                    ? 'oldest created'
+                    : subtabSortMode === 'alpha-desc'
+                      ? 'Z–A'
+                      : subtabSortMode === 'alpha-asc'
+                        ? 'A–Z'
+                        : 'newest created'
               } order`}
             >
               {recentlyQueuedKey === 'subtab-bar-play' ? (
@@ -5225,6 +5583,7 @@ export function LibraryView({
                             <div className="text-[11px] font-mono tabular-nums text-white/70 truncate">
                               {artist.albumNames.size} {artist.albumNames.size === 1 ? 'album' : 'albums'} ·{' '}
                               {artist.tracks.length} {artist.tracks.length === 1 ? 'track' : 'tracks'}
+                              {artist.lastAlbumYear ? ` · ${artist.lastAlbumYear}` : ''}
                             </div>
                           </div>
                         </div>
@@ -5355,6 +5714,7 @@ export function LibraryView({
                       </button>
                       <div className="px-2.5 pt-2 pb-1 flex items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0F1116]">
                         <div className="min-w-0 text-[10px] font-mono tabular-nums text-[#9CA3AF] truncate">
+                          {alb.releaseYear ? `${alb.releaseYear} · ` : ''}
                           {alb.tracks.length} {alb.tracks.length === 1 ? 'track' : 'tracks'} ·{' '}
                           {albAssignedGenre ?? Array.from(alb.sources)[0]}
                         </div>
@@ -6835,9 +7195,17 @@ export function LibraryView({
                             isCurrent ? 'border-[#E08E45] shadow-md' : 'border-white/[0.07]'
                           }`}
                         >
-                          {track.artworkUrl || resolvedImageUrls[track.id] || artistPic ? (
+                          {track.artworkUrl ||
+                          webAlbumArtwork[normalizeAlbumArtKey(track.artist || '', track.album || '')] ||
+                          resolvedImageUrls[track.id] ||
+                          artistPic ? (
                             <img
-                              src={track.artworkUrl || resolvedImageUrls[track.id] || artistPic}
+                              src={
+                                track.artworkUrl ||
+                                webAlbumArtwork[normalizeAlbumArtKey(track.artist || '', track.album || '')] ||
+                                resolvedImageUrls[track.id] ||
+                                artistPic
+                              }
                               alt={track.album}
                               referrerPolicy="no-referrer"
                               draggable={false}
@@ -7013,7 +7381,7 @@ export function LibraryView({
                         {formatDateShort(
                           subtab === 'recent'
                             ? (track.addedAt ?? track.fileModifiedAt)
-                            : (track.fileModifiedAt ?? track.addedAt)
+                            : getTrackCreationTimestamp(track) || undefined
                         )}
                       </button>
                     </td>

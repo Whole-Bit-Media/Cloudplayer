@@ -466,6 +466,8 @@ function sanitizeTrackForQueueStorage(track: Track): Track {
     isLiveStream: track.isLiveStream,
     addedAt: track.addedAt,
     fileModifiedAt: track.fileModifiedAt,
+    releaseYear: track.releaseYear,
+    createdAt: track.createdAt,
     streamHint,
     youtubeVideoId: track.youtubeVideoId,
     youtubePlaylistId: track.youtubePlaylistId,
