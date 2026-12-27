@@ -1200,11 +1200,8 @@ fn transcribe_wav_windows_offline(wav_bytes: &[u8]) -> Result<String, String> {
         "$e.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); ",
         "$e.SetInputToWaveFile($p); ",
         "$parts = @(); ",
-        "while ($true) { ",
-        "$r = $e.Recognize(); ",
-        "if ($null -eq $r) { break } ",
-        "if ($r.Text) { $parts += $r.Text } ",
-        "} ",
+        "$r = $e.Recognize([TimeSpan]::FromSeconds(5)); ",
+        "if ($null -ne $r -and $r.Text) { $parts += $r.Text } ",
         "$e.Dispose(); ",
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
         "Write-Output ($parts -join ' ')"
