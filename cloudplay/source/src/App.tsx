@@ -112,6 +112,7 @@ import {
 import { WindowEdgeSnapper } from './components/WindowEdgeSnapper';
 import { GlassEdgeAccessRails } from './components/GlassEdgeAccessRails';
 import { BottomPartiHoverTab } from './components/BottomPartiHoverTab';
+import { BottomLeftFadeButton } from './components/BottomLeftFadeButton';
 import { VoiceCommandButton, VoiceCommandHud } from './components/VoiceCommandControl';
 import {
   useVoiceCommandListener,
@@ -613,6 +614,7 @@ export default function App() {
           Boolean(windowStreamStatus.videoActive)
         ? 'playing'
         : 'none';
+  const [videoDetached, setVideoDetached] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [trackRecoveryOpen, setTrackRecoveryOpen] = useState(false);
@@ -8547,7 +8549,7 @@ export default function App() {
       </div>
 
       {/* Desktop & Tablet Bottom Transport Deck (md and up) — sits inside left/center column so Right Studio Rail stretches all the way to the bottom */}
-      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail px-3 lg:px-4 xl:px-5 items-center justify-between gap-2.5 lg:gap-4 overflow-hidden">
+      <footer className="hidden md:flex h-20 shrink-0 border-t border-white/[0.07] fazer-rail pl-[98px] pr-3 lg:pr-4 xl:pr-5 items-center justify-between gap-2.5 lg:gap-4 overflow-hidden">
         {/* Left: Extended Horizontal Now Playing Track + Compact Quick Actions */}
         <div
           draggable={Boolean(currentTrack)}
@@ -9079,6 +9081,11 @@ export default function App() {
         bgYtVideoTrack={player.getActiveYouTubeTrack()}
         bgVideoExpanded={bgVideoExpanded}
         onExpandBgVideo={() => setBgVideoExpanded(true)}
+        videoDetached={videoDetached}
+        onDetachVideo={() => {
+          setBgVideoExpanded(true);
+          setVideoDetached(true);
+        }}
         ytInlineSlotRef={ytInlineSlotRef}
         videoEndAction={videoLoopSnap.endAction}
         onSetVideoEndAction={(action) => player.setVideoEndAction(action)}
@@ -9108,7 +9115,7 @@ export default function App() {
       </div>
       )}
 
-      {/* Floating YouTube Video & Commercial-Fade PiP Deck (docks cleanly into RightStudioRail middle slot when replaced by music on desktop) */}
+      {/* Floating YouTube Video & Commercial-Fade PiP Deck (docks cleanly into RightStudioRail middle slot when replaced by music, or pulls out freely across all modes) */}
       <YouTubeDock
         controller={player.youtube}
         snapshot={ytSnap}
@@ -9122,19 +9129,43 @@ export default function App() {
         onSetVideoLoopCount={handleSetVideoLoopCount}
         onSetVideoEndAction={(action) => player.setVideoEndAction(action)}
         onToggleVideoShuffle={() => player.toggleVideoShuffle()}
+        onPrevTrack={() => void player.prev()}
+        onNextTrack={() => void player.next()}
         onStop={() => {
           setBgVideoExpanded(false);
+          setVideoDetached(false);
           player.youtube.hardStop();
         }}
         onVideoEnded={() => setActiveTab('visualizer')}
         onSendTrackToFaze={handleSendTrackToFaze}
         onVideoDisplayChange={setYtVideoDisplay}
         inlineSlotRef={ytInlineSlotRef}
-        inlineDocked={isDesktopViewport && !bgVideoExpanded && ytSnap.backgroundVisualOnly && !audioSnap.bgVideoActive}
+        inlineDocked={
+          !videoDetached &&
+          isDesktopViewport &&
+          !bgVideoExpanded &&
+          ytSnap.backgroundVisualOnly &&
+          !audioSnap.bgVideoActive
+        }
+        detached={videoDetached}
+        onToggleDetached={() => {
+          setVideoDetached((prev) => {
+            const next = !prev;
+            if (next) setBgVideoExpanded(true);
+            return next;
+          });
+        }}
+        onInteractiveGeometryChange={() => {
+          if (socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough && isRunningInTauri()) {
+            window.requestAnimationFrame(() => {
+              void syncNativeGlassInteractiveRects(collectGlassInteractiveRects());
+            });
+          }
+        }}
       />
 
-      {/* Unified Floating Media Viewer Dock (suppressed when Reduced Chameleon Single Stage or RightStudioRail middle slot hosts the background video) */}
-      {!(compactChameleon && minimalStageOwnsVideo) && (
+      {/* Unified Floating Media Viewer Dock (always stays mounted when video is pulled out, regardless of UI mode) */}
+      {(!compactChameleon || !minimalStageOwnsVideo || videoDetached) && (
       <MediaViewerDock
         engine={engine}
         audioSnap={audioSnap}
@@ -9150,8 +9181,11 @@ export default function App() {
           setActiveImage(null);
           setActiveImageUrl(null);
         }}
+        onPrevTrack={() => void player.prev()}
+        onNextTrack={() => void player.next()}
         onStopVideo={() => {
           setBgVideoExpanded(false);
+          setVideoDetached(false);
           if (engine.getSnapshot().bgVideoActive) {
             engine.stopBackgroundVideo();
           } else {
@@ -9173,7 +9207,24 @@ export default function App() {
         onSetVideoEndAction={(action) => player.setVideoEndAction(action)}
         onToggleVideoShuffle={() => player.toggleVideoShuffle()}
         onVideoDisplayChange={setMediaVideoDisplay}
-        suppressInlineBgVideo={isDesktopViewport && !bgVideoExpanded && audioSnap.bgVideoActive}
+        suppressInlineBgVideo={
+          !videoDetached && isDesktopViewport && !bgVideoExpanded && audioSnap.bgVideoActive
+        }
+        detached={videoDetached}
+        onToggleDetached={() => {
+          setVideoDetached((prev) => {
+            const next = !prev;
+            if (next) setBgVideoExpanded(true);
+            return next;
+          });
+        }}
+        onInteractiveGeometryChange={() => {
+          if (socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough && isRunningInTauri()) {
+            window.requestAnimationFrame(() => {
+              void syncNativeGlassInteractiveRects(collectGlassInteractiveRects());
+            });
+          }
+        }}
       />
       )}
 
@@ -9358,6 +9409,14 @@ export default function App() {
             audioSnap.bgVideoActive ? player.getActiveDirectVideoTrack() : currentTrack
           }
           onStageVideoModeChange={setMinimalStageOwnsVideo}
+          videoDetached={videoDetached}
+          onToggleVideoDetached={() => {
+            setVideoDetached((prev) => {
+              const next = !prev;
+              if (next) setBgVideoExpanded(true);
+              return next;
+            });
+          }}
           onPullGlassFullscreen={() => handlePullGlassFullscreen()}
           fullscreenPullToken={glassFullscreenPullToken}
           libraryViewLayout={libraryViewLayout}
@@ -11210,6 +11269,18 @@ export default function App() {
               void syncNativeGlassInteractiveRects(collectGlassInteractiveRects());
             });
           }
+        }}
+      />
+
+      {/* Compact Always-Reachable Bottom-Left Fade-Out & Stop Button (present in all UI modes) */}
+      <BottomLeftFadeButton
+        fadeSeconds={player.getLastKnownFadeSeconds()}
+        isPlaying={effectivePlaying}
+        hasActiveTrack={Boolean(currentTrack || ytIsPrimary || audioSnap.playing || audioSnap.duration > 0)}
+        onFadeOutStop={() => {
+          const dur = player.fadeOutCurrent();
+          showNotice(`Fading out & stopping (${dur.toFixed(1)}s)`, 'info');
+          return dur;
         }}
       />
 

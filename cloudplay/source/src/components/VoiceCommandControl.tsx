@@ -142,6 +142,18 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
             <div className="flex items-center gap-1.5 shrink-0">
               <label
                 className="inline-flex items-center gap-1 text-[10px] text-[#9CA3AF] cursor-pointer select-none px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08]"
+                title="Release the microphone automatically when you switch to another app (like Antigravity) and resume when you return"
+              >
+                <input
+                  type="checkbox"
+                  checked={voice.releaseOnBlur}
+                  onChange={(e) => voice.setReleaseOnBlur(e.target.checked)}
+                  className="accent-[#E08E45]"
+                />
+                <span>Share mic</span>
+              </label>
+              <label
+                className="inline-flex items-center gap-1 text-[10px] text-[#9CA3AF] cursor-pointer select-none px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08]"
                 title="Lower music volume while microphone is listening so your voice is heard clearly"
               >
                 <input
@@ -164,47 +176,93 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[#0B0E16] border border-white/[0.07] px-2.5 py-1.5 text-[10.5px]">
-            <span className="text-[#9CA3AF] font-medium shrink-0">Mic Sensitivity:</span>
-            <div className="inline-flex items-center gap-1">
-              {(
-                [
-                  { id: 'standard', label: 'Close Mic' },
-                  { id: 'far_field', label: 'Camera / Desk' },
-                  { id: 'boost', label: 'Max Boost' },
-                ] as const
-              ).map((preset) => {
-                const active = voice.sensitivity === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => voice.setSensitivity(preset.id)}
-                    className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors ${
-                      active
-                        ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
-                        : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3AF] hover:text-white'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
+          <div className="flex flex-col gap-1.5 rounded-lg bg-[#0B0E16] border border-white/[0.07] px-2.5 py-2 text-[10.5px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[#9CA3AF] font-medium shrink-0">Mic Engine:</span>
+              <div className="inline-flex items-center gap-1">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'browser', label: 'Browser (Classic)' },
+                    { id: 'cloud', label: 'Direct / Cloud' },
+                  ] as const
+                ).map((opt) => {
+                  const disabled = opt.id === 'browser' && !voice.hasBrowserSpeech;
+                  const active = voice.enginePreference === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => voice.setEnginePreference(opt.id)}
+                      title={
+                        disabled
+                          ? 'Browser Web Speech API is not exposed in this window'
+                          : opt.id === 'browser'
+                            ? 'Use earlier lightweight Browser Web Speech API directly'
+                            : opt.id === 'cloud'
+                              ? 'Use Direct shared-mode mic capture with Cloud/Offline transcription'
+                              : 'Use Browser Classic when available, otherwise Direct/Offline mic'
+                      }
+                      className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                        disabled
+                          ? 'opacity-40 cursor-not-allowed bg-white/[0.02] border-white/[0.05] text-[#6B7280]'
+                          : active
+                            ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
+                            : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3AF] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {voice.inputDevices.length > 1 && (
+                <select
+                  value={voice.selectedDeviceId}
+                  onChange={(e) => voice.setSelectedDeviceId(e.target.value)}
+                  aria-label="Select microphone input device"
+                  className="ml-auto max-w-[180px] px-1.5 py-0.5 rounded bg-[#090B10] border border-white/[0.12] text-[10px] text-[#E5E7EB] focus:outline-none focus:border-[#E08E45]"
+                >
+                  <option value="">System Default Mic</option>
+                  {voice.inputDevices.map((dev) => (
+                    <option key={dev.deviceId} value={dev.deviceId}>
+                      {dev.label}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
-            {voice.inputDevices.length > 1 && (
-              <select
-                value={voice.selectedDeviceId}
-                onChange={(e) => voice.setSelectedDeviceId(e.target.value)}
-                aria-label="Select microphone input device"
-                className="ml-auto max-w-[190px] px-1.5 py-0.5 rounded bg-[#090B10] border border-white/[0.12] text-[10px] text-[#E5E7EB] focus:outline-none focus:border-[#E08E45]"
-              >
-                <option value="">System Default Mic</option>
-                {voice.inputDevices.map((dev) => (
-                  <option key={dev.deviceId} value={dev.deviceId}>
-                    {dev.label}
-                  </option>
-                ))}
-              </select>
+
+            {voice.engineMode === 'cloud' && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
+                <span className="text-[#9CA3AF] font-medium shrink-0">Mic Gain:</span>
+                <div className="inline-flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'standard', label: 'Natural' },
+                      { id: 'far_field', label: 'Desk / Camera' },
+                      { id: 'boost', label: 'Boost' },
+                    ] as const
+                  ).map((preset) => {
+                    const active = voice.sensitivity === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => voice.setSensitivity(preset.id)}
+                        className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                          active
+                            ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
+                            : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3AF] hover:text-white'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
 
@@ -282,7 +340,9 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
             <>
               <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse" />
               <Mic className="w-3 h-3" />
-              <span className="text-[11px]">Listening</span>
+              <span className="text-[11px]">
+                {voice.engineMode === 'browser' ? 'Listening · Classic' : 'Listening · Direct'}
+              </span>
               {voice.engineMode === 'cloud' && (
                 <span
                   className="inline-flex items-end gap-[2px] h-3 ml-0.5"

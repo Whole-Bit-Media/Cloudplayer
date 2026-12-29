@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Columns2,
   Disc3,
+  ExternalLink,
   Film,
   GripHorizontal,
   Image as ImageIcon,
@@ -13,6 +14,7 @@ import {
   Library,
   Maximize2,
   Pause,
+  Pin,
   Play,
   Radio,
   Repeat,
@@ -145,6 +147,8 @@ interface ChameleonMinimalOverlayProps {
   videoCatalog: Track[];
   activeDirectVideoTrack: Track | null;
   onStageVideoModeChange?: (takingOverVideo: boolean) => void;
+  videoDetached?: boolean;
+  onToggleVideoDetached?: () => void;
   onPullGlassFullscreen?: () => void;
   fullscreenPullToken?: number;
   libraryViewLayout?: 'classic' | 'split';
@@ -266,6 +270,8 @@ export function ChameleonMinimalOverlay({
   videoCatalog,
   activeDirectVideoTrack,
   onStageVideoModeChange,
+  videoDetached = false,
+  onToggleVideoDetached,
   onPullGlassFullscreen,
   fullscreenPullToken = 0,
   libraryViewLayout = 'classic',
@@ -319,7 +325,7 @@ export function ChameleonMinimalOverlay({
   const activeJamPlaylist = savedPlaylists[jamPlaylistIdx] ?? savedPlaylists[0] ?? null;
 
   // Notify parent whether this single-window Stage owns the native <video> DOM element
-  const ownsVideoElement = isSingleStageMode && stageMedia === 'video';
+  const ownsVideoElement = isSingleStageMode && stageMedia === 'video' && !videoDetached;
   useEffect(() => {
     onStageVideoModeChange?.(ownsVideoElement);
     return () => {
@@ -2027,26 +2033,39 @@ export function ChameleonMinimalOverlay({
 
             {stageMedia === 'video' && (
               <div className="flex-1 min-h-0 relative flex flex-col bg-black overflow-hidden">
-                {directVideoActive ? (
+                {directVideoActive && !videoDetached ? (
                   <div ref={stageVideoHostRef} className="flex-1 min-h-0 w-full h-full" />
                 ) : (
                   <div className="flex-1 flex flex-col items-center justify-center text-center p-6 gap-3">
                     <Film className="w-10 h-10 text-[#E08E45]/75" />
                     <div className="space-y-1 max-w-md">
                       <div className="text-sm font-display font-semibold text-[#F3F4F6]">
-                        {ytSnap.active
-                          ? `YouTube Video Active: ${currentTrack?.title || 'Playing in YouTube Deck'}`
-                          : videoCatalog.length > 0
-                            ? 'Ready to Cycle Videos'
-                            : 'No Video Playing'}
+                        {videoDetached && (directVideoActive || ytSnap.active)
+                          ? 'Video Pulled Out in Floating Window'
+                          : ytSnap.active
+                            ? `YouTube Video Active: ${currentTrack?.title || 'Playing in YouTube Deck'}`
+                            : videoCatalog.length > 0
+                              ? 'Ready to Cycle Videos'
+                              : 'No Video Playing'}
                       </div>
                       <p className="text-xs text-[#9CA3AF]">
-                        {videoCatalog.length > 0
-                          ? `Use the ‹ › arrows below to play and cycle across ${videoCatalog.length} catalog videos.`
-                          : 'Drop an MP4, MOV, WebM, or MKV file into the window, or switch above to Visualizer & Games or Images.'}
+                        {videoDetached && (directVideoActive || ytSnap.active)
+                          ? 'Your video is playing in its own movable separate window with full controls.'
+                          : videoCatalog.length > 0
+                            ? `Use the ‹ › arrows below to play and cycle across ${videoCatalog.length} catalog videos.`
+                            : 'Drop an MP4, MOV, WebM, or MKV file into the window, or switch above to Visualizer & Games or Images.'}
                       </p>
                     </div>
-                    {videoCatalog.length > 0 && (
+                    {videoDetached && (directVideoActive || ytSnap.active) && onToggleVideoDetached ? (
+                      <button
+                        type="button"
+                        onClick={onToggleVideoDetached}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#E08E45] text-[#0B0C0E] font-semibold text-xs hover:bg-[#EB9F59] inline-flex items-center gap-1.5"
+                      >
+                        <Pin className="w-3.5 h-3.5" />
+                        <span>Re-dock Video Here</span>
+                      </button>
+                    ) : videoCatalog.length > 0 ? (
                       <button
                         type="button"
                         onClick={() => onPlayTrack(videoCatalog[0], videoCatalog)}
@@ -2055,7 +2074,7 @@ export function ChameleonMinimalOverlay({
                         <Play className="w-3.5 h-3.5 fill-current" />
                         <span>Play First Video</span>
                       </button>
-                    )}
+                    ) : null}
                   </div>
                 )}
 
@@ -2073,6 +2092,34 @@ export function ChameleonMinimalOverlay({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {(directVideoActive || ytSnap.active) && onToggleVideoDetached && (
+                      <button
+                        type="button"
+                        onClick={onToggleVideoDetached}
+                        className={`px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 border transition-colors ${
+                          videoDetached
+                            ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0] font-semibold'
+                            : 'bg-white/10 border-white/10 text-[#F3F4F6] hover:border-[#E08E45]/50'
+                        }`}
+                        title={
+                          videoDetached
+                            ? 'Re-dock video back into the UI'
+                            : 'Pull video out as a separate movable window across all UI modes'
+                        }
+                      >
+                        {videoDetached ? (
+                          <>
+                            <Pin className="w-3 h-3" />
+                            <span>Dock</span>
+                          </>
+                        ) : (
+                          <>
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Pull Out</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                     {directVideoActive && (
                       <>
                         <button

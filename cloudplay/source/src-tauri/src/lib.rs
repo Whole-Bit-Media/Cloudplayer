@@ -1111,7 +1111,7 @@ async fn transcribe_voice_audio(
         let key = api_key.trim().to_string();
         if !key.is_empty() {
             let prompt = format!(
-                "Transcribe this spoken music-player voice command in {lang}. Audio may be quiet or from a far-field webcam microphone—transcribe faint human speech accurately. Common commands: play, pause, stop, next, skip, previous, back, forward, fade out, fade in, shuffle on/off, loop one/all/off/forever, play entire album, play title track, exclude from queue, genre ambient/techno/house/new age/electronica/all genres, snap left/right/top/bottom, unsnap, glass mode, compact mode, split mode, classic mode, search for <query>. Output ONLY the exact spoken words as plain text with no quotes, timestamps, explanations, or commentary. If there is only silence, music, or background noise with no human speech, output an empty string."
+                "Transcribe the exact human speech in this short audio clip in {lang} (or English music-player control words if spoken). Preserve spoken song titles, artist names, album names, and natural words verbatim without guessing commands that were not spoken. Output ONLY the exact spoken words as plain text with no quotes, timestamps, or commentary. If there is only silence, background music, or noise with no clear human speech, output an empty string."
             );
             let payload = serde_json::json!({
                 "model": "gemini-3.5-transcribe",
@@ -1265,16 +1265,19 @@ fn transcribe_wav_windows_offline(wav_bytes: &[u8]) -> Result<String, String> {
         "); ",
         "$gb = New-Object System.Speech.Recognition.GrammarBuilder($cmds); ",
         "$cmdGrammar = New-Object System.Speech.Recognition.Grammar($gb); ",
-        "$cmdGrammar.Priority = 10; ",
-        "$cmdGrammar.Weight = 1.0; ",
+        "$cmdGrammar.Priority = 1; ",
+        "$cmdGrammar.Weight = 0.7; ",
         "$dictGrammar = New-Object System.Speech.Recognition.DictationGrammar; ",
-        "$dictGrammar.Weight = 0.65; ",
-        "$e.LoadGrammar($cmdGrammar); ",
+        "$dictGrammar.Weight = 1.0; ",
         "$e.LoadGrammar($dictGrammar); ",
+        "$e.LoadGrammar($cmdGrammar); ",
         "$e.SetInputToWaveFile($p); ",
         "$parts = @(); ",
-        "$r = $e.Recognize([TimeSpan]::FromSeconds(5)); ",
-        "if ($null -ne $r -and $r.Text) { $parts += $r.Text } ",
+        "while ($true) { ",
+        "$r = $e.Recognize(); ",
+        "if ($null -eq $r) { break } ",
+        "if ($r.Text -and $r.Confidence -ge 0.45) { $parts += $r.Text } ",
+        "} ",
         "$e.Dispose(); ",
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
         "Write-Output ($parts -join ' ')"

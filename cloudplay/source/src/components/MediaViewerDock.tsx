@@ -1,15 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Film,
+  GripHorizontal,
   Image as ImageIcon,
   Maximize2,
   Minimize2,
   Pause,
+  PictureInPicture2,
+  Pin,
   Play,
   Send,
   Shuffle,
+  SkipBack,
   SkipForward,
   Square,
   Volume2,
@@ -22,6 +28,11 @@ import { WebAudioEngine } from '../audio/engine';
 import { AudioStateSnapshot } from '../audio/types';
 import { RepeatMode } from '../queue/queue';
 import { Track } from '../sources/types';
+import {
+  openDocumentPipWindow,
+  supportsDocumentPip,
+  useFloatingWindow,
+} from '../utils/useFloatingWindow';
 
 interface MediaViewerDockProps {
   engine: WebAudioEngine;
@@ -37,6 +48,8 @@ interface MediaViewerDockProps {
   onNextImage: () => void;
   onCloseImage: () => void;
   onStopVideo: () => void;
+  onPrevTrack?: () => void;
+  onNextTrack?: () => void;
   onVideoEnded?: () => void;
   onSendTrackToFaze?: (track: Track) => void;
   repeatMode?: RepeatMode;
@@ -54,14 +67,19 @@ interface MediaViewerDockProps {
   onVideoDisplayChange?: (state: { active: boolean; fullSize: boolean }) => void;
   /** When true, RightStudioRail is hosting the background video inline in its middle Ad/Video slot */
   suppressInlineBgVideo?: boolean;
+  /** When true, video is pulled out into a free-floating separate window independent of UI mode */
+  detached?: boolean;
+  onToggleDetached?: () => void;
+  /** Callback to refresh native glass interactive hit-testing rects when moved/resized */
+  onInteractiveGeometryChange?: () => void;
 }
 
 /**
  * Unified Floating Media Viewer Dock (Video + Images).
  * - Local & direct Video playback: mounts WebAudioEngine's active HTMLVideoElement directly
  *   so 10-band EQ, crossfade, and 3D/2D audio visualizers remain active while video renders.
- * - Special Images Viewer: shares the exact same Compact PiP -> Larger -> Full Stage controls,
- *   plus prev/next navigation, zoom/fit toggle, and slideshow mode without stopping music.
+ * - Supports Pull-Out Separate Window mode (draggable & resizable across all UI modes, plus
+ *   Document Picture-in-Picture / native OS PiP where supported) with the exact same controls.
  */
 export function MediaViewerDock({
   engine,
@@ -76,6 +94,8 @@ export function MediaViewerDock({
   onNextImage,
   onCloseImage,
   onStopVideo,
+  onPrevTrack,
+  onNextTrack,
   onVideoEnded,
   onSendTrackToFaze,
   repeatMode = 'all',
@@ -86,6 +106,9 @@ export function MediaViewerDock({
   onToggleVideoShuffle,
   onVideoDisplayChange,
   suppressInlineBgVideo = false,
+  detached = false,
+  onToggleDetached,
+  onInteractiveGeometryChange,
 }: MediaViewerDockProps) {
   const videoHostRef = useRef<HTMLDivElement | null>(null);
   const slideshowLoopsRef = useRef(0);
@@ -94,6 +117,7 @@ export function MediaViewerDock({
   const [zoomed, setZoomed] = useState(false);
   const [slideshow, setSlideshow] = useState(false);
   const [preferMode, setPreferMode] = useState<'video' | 'image'>('video');
+  const [pipWindow, setPipWindow] = useState<Window | null>(null);
 
   const isBgVideo = audioSnap.bgVideoActive;
   const currentIsDirectVideo = Boolean(
@@ -105,7 +129,7 @@ export function MediaViewerDock({
         ))
   );
   const videoVisible =
-    (isBgVideo && !suppressInlineBgVideo) ||
+    (isBgVideo && (detached || !suppressInlineBgVideo)) ||
     (!isBgVideo && (audioSnap.hasVideo || (audioSnap.loading && currentIsDirectVideo)) && !youtubeActive);
   const imageVisible = Boolean(activeImage);
   const videoIsPlaying = isBgVideo ? audioSnap.bgVideoPlaying : audioSnap.playing;
@@ -147,11 +171,49 @@ export function MediaViewerDock({
     wasBgVideoRef.current = isBgVideo;
   }, [videoVisible, isBgVideo, audioSnap.loading, imageVisible, onVideoEnded]);
 
-  const showingImage = imageVisible && (preferMode === 'image' || !videoVisible);
+  // While detached, always keep Video prioritized if video is playing
+  const showingImage = imageVisible && !detached && (preferMode === 'image' || !videoVisible);
   const showingVideo = videoVisible && !showingImage;
   const visible = showingVideo || showingImage;
+  const isDetachedWindow = showingVideo && detached && sizeMode !== 'full' && !pipWindow;
+
+  const floating = useFloatingWindow({
+    storageKey: 'cloudplay_detached_video_rect_v1',
+    defaultWidth: 500,
+    defaultHeight: 356,
+    minWidth: 320,
+    minHeight: 240,
+    active: isDetachedWindow,
+    onGeometryChange: onInteractiveGeometryChange,
+  });
+
+  // Close OS Document PiP window automatically if video stops
+  useEffect(() => {
+    if (!showingVideo && pipWindow) {
+      try {
+        pipWindow.close();
+      } catch {
+        // ignore
+      }
+      setPipWindow(null);
+    }
+  }, [showingVideo, pipWindow]);
+
+  // Cleanup PiP window on unmount
+  useEffect(() => {
+    return () => {
+      if (pipWindow) {
+        try {
+          pipWindow.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [pipWindow]);
 
   // Mount WebAudioEngine's active or background HTMLVideoElement into the dock viewport cleanly
+  // (re-runs when switching into/out of Document PiP portal so the exact same <video> keeps playing seamlessly)
   useEffect(() => {
     const host = videoHostRef.current;
     if (!host) return;
@@ -171,7 +233,7 @@ export function MediaViewerDock({
         host.removeChild(videoEl);
       }
     };
-  }, [engine, showingVideo, isBgVideo, audioSnap.activeDeck, currentVideoTrack?.id]);
+  }, [engine, showingVideo, isBgVideo, audioSnap.activeDeck, currentVideoTrack?.id, pipWindow, detached]);
 
   // Slideshow auto-advance for Images Viewer (respects Loop Off / All / One + Loop Times 0=∞)
   useEffect(() => {
@@ -220,7 +282,7 @@ export function MediaViewerDock({
     return () => window.removeEventListener('keydown', onKey);
   }, [showingImage, sizeMode, onNextImage, onPrevImage]);
 
-  const isFull = sizeMode === 'full' && !minimized;
+  const isFull = sizeMode === 'full' && !minimized && !pipWindow;
   const activeItem = showingImage ? activeImage : currentVideoTrack;
 
   useEffect(() => {
@@ -237,29 +299,87 @@ export function MediaViewerDock({
     );
   };
 
+  const canUseNativeVideoPip =
+    typeof document !== 'undefined' &&
+    Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
+  const canUseOsWindow = supportsDocumentPip() || canUseNativeVideoPip;
+
+  const handleToggleOsWindow = async () => {
+    if (pipWindow) {
+      try {
+        pipWindow.close();
+      } catch {
+        // ignore
+      }
+      setPipWindow(null);
+      return;
+    }
+
+    if (supportsDocumentPip()) {
+      const win = await openDocumentPipWindow(floating.rect.width, floating.rect.height);
+      if (win) {
+        if (!detached && onToggleDetached) {
+          onToggleDetached();
+        }
+        win.addEventListener('pagehide', () => {
+          setPipWindow(null);
+        });
+        setPipWindow(win);
+        return;
+      }
+    }
+
+    // Fallback to standard HTML5 Video Picture-in-Picture if Document PiP is unavailable
+    if (canUseNativeVideoPip) {
+      const videoEl = isBgVideo ? engine.getBackgroundVideoElement() : engine.getActiveVideoElement();
+      try {
+        if (document.pictureInPictureElement === videoEl) {
+          await document.exitPictureInPicture();
+        } else if (typeof videoEl.requestPictureInPicture === 'function') {
+          await videoEl.requestPictureInPicture();
+        }
+      } catch {
+        // If native PiP is blocked, ensure detached floating window is active
+        if (!detached && onToggleDetached) onToggleDetached();
+      }
+    }
+  };
+
   if (!visible) return null;
 
-  return (
+  const panelContent = (
     <div
-      className={`fixed z-30 transition-all duration-200 ${
-        isFull
-          ? 'inset-x-3 md:inset-x-6 top-16 bottom-32 md:bottom-24'
-          : sizeMode === 'expanded'
-            ? 'bottom-32 md:bottom-24 right-3 md:right-6 w-[min(560px,calc(100vw-24px))]'
-            : 'bottom-32 md:bottom-24 right-3 md:right-6 w-[min(360px,calc(100vw-24px))]'
+      data-glass-interactive="true"
+      className={`rounded-xl bg-[#111318]/96 backdrop-blur-md border shadow-2xl overflow-hidden flex flex-col relative ${
+        pipWindow
+          ? 'w-full h-full rounded-none border-0'
+          : isFull || isDetachedWindow
+            ? 'h-full'
+            : ''
+      } ${
+        detached && showingVideo
+          ? 'border-[#E08E45]/55 shadow-[0_24px_60px_rgba(0,0,0,0.82)]'
+          : 'border-white/15'
       }`}
     >
+      {/* Dock Header — drag anywhere when detached, or click title to cycle sizes */}
       <div
-        className={`rounded-xl bg-[#111318] border border-white/15 shadow-2xl overflow-hidden flex flex-col ${
-          isFull ? 'h-full' : ''
+        onPointerDown={isDetachedWindow ? floating.onDragStart : undefined}
+        className={`px-3 py-2 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#14171E] shrink-0 select-none ${
+          isDetachedWindow ? (floating.dragging ? 'cursor-grabbing' : 'cursor-grab') : ''
         }`}
       >
-        {/* Dock Header — click title area to cycle Compact -> Larger -> Full Stage */}
-        <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#14171E] shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {isDetachedWindow && (
+            <GripHorizontal
+              className="w-3.5 h-3.5 text-[#E08E45]/80 shrink-0"
+              aria-hidden="true"
+            />
+          )}
           <button
             type="button"
             onClick={cycleSize}
-            className="flex items-center gap-2 min-w-0 text-left hover:text-white transition-colors"
+            className="flex items-center gap-1.5 min-w-0 text-left hover:text-white transition-colors"
             title="Click to cycle Compact → Larger → Full Stage"
           >
             {showingImage ? (
@@ -271,320 +391,448 @@ export function MediaViewerDock({
               {activeItem?.title || (showingImage ? 'Image Viewer' : 'Video Deck')}
             </span>
           </button>
+          {detached && showingVideo && (
+            <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-[#E08E45]/15 border border-[#E08E45]/40 text-[9px] font-mono uppercase tracking-wider text-[#F5CFA0] shrink-0">
+              {pipWindow ? 'OS Window' : 'Floating'}
+            </span>
+          )}
+        </div>
 
-          <div className="flex items-center gap-1 shrink-0">
-            {videoVisible && imageVisible && (
-              <button
-                type="button"
-                onClick={() => setPreferMode((m) => (m === 'image' ? 'video' : 'image'))}
-                className="px-2 py-1 rounded text-[11px] text-[#E08E45] hover:bg-white/[0.06] whitespace-nowrap"
-                title="Switch between playing Video and open Image"
-              >
-                {showingImage ? 'Video' : 'Image'}
-              </button>
-            )}
+        <div className="flex items-center gap-1 shrink-0">
+          {videoVisible && imageVisible && !detached && (
+            <button
+              type="button"
+              onClick={() => setPreferMode((m) => (m === 'image' ? 'video' : 'image'))}
+              className="px-2 py-1 rounded text-[11px] text-[#E08E45] hover:bg-white/[0.06] whitespace-nowrap"
+              title="Switch between playing Video and open Image"
+            >
+              {showingImage ? 'Video' : 'Image'}
+            </button>
+          )}
 
-            {activeItem && onSendTrackToFaze && (
-              <button
-                type="button"
-                onClick={() => onSendTrackToFaze(activeItem)}
-                className="px-2 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06] inline-flex items-center gap-1 whitespace-nowrap"
-                title="Send to a FAZE user"
-              >
-                <Send className="w-3 h-3" />
-                <span className="hidden sm:inline">Send</span>
-              </button>
-            )}
+          {activeItem && onSendTrackToFaze && (
+            <button
+              type="button"
+              onClick={() => onSendTrackToFaze(activeItem)}
+              className="px-1.5 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#E08E45] hover:bg-white/[0.06] inline-flex items-center gap-1 whitespace-nowrap"
+              title="Send to a FAZE user"
+            >
+              <Send className="w-3 h-3" />
+              <span className="hidden sm:inline">Send</span>
+            </button>
+          )}
 
-            {showingVideo && (
-              <button
-                type="button"
-                onClick={() => engine.toggleVideoMute()}
-                className={`px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
-                  videoIsMuted
-                    ? 'bg-[#E08E45]/20 border border-[#E08E45]/60 text-[#E08E45] font-semibold'
-                    : isBgVideo
-                      ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-medium'
-                      : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] border border-transparent'
-                }`}
-                title={
-                  isBgVideo
-                    ? videoIsMuted
-                      ? 'Video sound dodged so music stays clear — click to unmute video & duck music'
-                      : 'Video sound active (music ducked) — click to dodge video sound'
-                    : videoIsMuted
-                      ? 'Video speaker muted — click to unmute video audio'
-                      : 'Mute video speaker'
-                }
-                aria-label={videoIsMuted ? 'Unmute video' : 'Mute video'}
-                aria-pressed={videoIsMuted}
-              >
-                {videoIsMuted ? (
-                  <>
-                    <VolumeX className="w-3.5 h-3.5 shrink-0" />
-                    <span>{isBgVideo ? 'Dodged' : 'Muted'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                    {isBgVideo && <span>Sound On</span>}
-                  </>
-                )}
-              </button>
-            )}
+          {showingVideo && (
+            <button
+              type="button"
+              onClick={() => engine.toggleVideoMute()}
+              className={`px-1.5 py-1 rounded text-[11px] inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                videoIsMuted
+                  ? 'bg-[#E08E45]/20 border border-[#E08E45]/60 text-[#E08E45] font-semibold'
+                  : isBgVideo
+                    ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-medium'
+                    : 'text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] border border-transparent'
+              }`}
+              title={
+                isBgVideo
+                  ? videoIsMuted
+                    ? 'Video sound dodged so music stays clear — click to unmute video & duck music'
+                    : 'Video sound active (music ducked) — click to dodge video sound'
+                  : videoIsMuted
+                    ? 'Video speaker muted — click to unmute video audio'
+                    : 'Mute video speaker'
+              }
+              aria-label={videoIsMuted ? 'Unmute video' : 'Mute video'}
+              aria-pressed={videoIsMuted}
+            >
+              {videoIsMuted ? (
+                <>
+                  <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isBgVideo ? 'Dodged' : 'Muted'}</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  {isBgVideo && <span>Sound On</span>}
+                </>
+              )}
+            </button>
+          )}
 
-            {showingVideo && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMinimized((v) => !v);
-                  if (!minimized) setSizeMode('compact');
-                }}
-                className="px-2 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06]"
-                title={minimized ? 'Show video' : 'Audio focus mode'}
-              >
-                {minimized ? 'Show' : 'Audio Only'}
-              </button>
-            )}
-
-            {!minimized && (
-              <button
-                type="button"
-                onClick={cycleSize}
-                className="px-2 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] inline-flex items-center gap-1"
-                title={
-                  isFull
-                    ? 'Shrink to Compact PiP'
-                    : sizeMode === 'expanded'
-                      ? 'Expand to Full Stage'
-                      : 'Expand Viewer'
-                }
-              >
-                {isFull ? (
-                  <>
-                    <Minimize2 className="w-3.5 h-3.5" />
-                    <span>Shrink</span>
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="w-3.5 h-3.5" />
-                    <span>{sizeMode === 'expanded' ? 'Full Stage' : 'Larger'}</span>
-                  </>
-                )}
-              </button>
-            )}
-
+          {showingVideo && onToggleDetached && !pipWindow && (
             <button
               type="button"
               onClick={() => {
-                if (showingImage) {
-                  setSlideshow(false);
-                  onCloseImage();
-                } else if (isBgVideo) {
-                  manualStopRef.current = true;
-                  setSizeMode('compact');
-                  engine.stopBackgroundVideo();
-                } else {
-                  manualStopRef.current = true;
-                  setSizeMode('compact');
-                  onStopVideo();
-                }
+                setMinimized(false);
+                if (!detached && sizeMode === 'full') setSizeMode('compact');
+                onToggleDetached();
               }}
-              className="p-1 rounded text-[#9CA3AF] hover:text-red-400 hover:bg-white/[0.06]"
+              className={`px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 whitespace-nowrap border transition-colors ${
+                detached
+                  ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0] font-semibold'
+                  : 'bg-white/[0.04] border-white/10 text-[#D1D5DB] hover:text-white hover:border-[#E08E45]/50'
+              }`}
               title={
-                showingImage
-                  ? 'Close Image Viewer'
-                  : isBgVideo
-                    ? 'Close Video (Music Continues)'
-                    : 'Stop Video Playback'
+                detached
+                  ? 'Re-dock video back into the main UI'
+                  : 'Pull video out as a separate movable window across all UI modes'
               }
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Media Viewport */}
-        <div
-          className={`w-full bg-black transition-[height] duration-200 overflow-hidden relative flex items-center justify-center ${
-            minimized
-              ? 'h-0'
-              : isFull
-                ? 'flex-1 min-h-[280px]'
-                : sizeMode === 'expanded'
-                  ? 'h-[340px]'
-                  : 'h-[210px]'
-          }`}
-        >
-          {/* Local / Direct Video Host */}
-          <div
-            ref={videoHostRef}
-            onClick={() => {
-              if (!isFull) cycleSize();
-            }}
-            className={`w-full h-full cursor-pointer ${showingVideo ? 'block' : 'hidden'}`}
-          />
-
-          {/* Special Image Viewer Stage */}
-          {showingImage && (
-            <div className="w-full h-full flex items-center justify-center overflow-auto bg-[#08090B] relative">
-              {activeImageUrl ? (
-                <img
-                  src={activeImageUrl}
-                  alt={activeImage?.title || 'Media image'}
-                  onClick={() => setZoomed((z) => !z)}
-                  className={`transition-transform duration-200 cursor-zoom-in ${
-                    zoomed
-                      ? 'max-w-none max-h-none scale-150 cursor-zoom-out'
-                      : 'w-full h-full object-contain'
-                  }`}
-                />
-              ) : (
-                <div className="text-xs text-[#9CA3AF] px-4 text-center">
-                  Loading image preview…
-                </div>
-              )}
-
-              {imageTotal > 1 && (
+              {detached ? (
                 <>
-                  <button
-                    type="button"
-                    onClick={onPrevImage}
-                    className="absolute left-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full bg-black/60 border border-white/15 text-white hover:bg-black/80"
-                    aria-label="Previous image"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onNextImage}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full bg-black/60 border border-white/15 text-white hover:bg-black/80"
-                    aria-label="Next image"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
+                  <Pin className="w-3 h-3 shrink-0" />
+                  <span>Dock</span>
+                </>
+              ) : (
+                <>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                  <span>Pull Out</span>
                 </>
               )}
-            </div>
+            </button>
           )}
-        </div>
 
-        {/* Footer Controls */}
-        <div className="px-3.5 py-2 bg-[#0E1014] border-t border-white/[0.06] flex items-center justify-between gap-2 text-[11px] text-[#9CA3AF] shrink-0">
-          {showingImage ? (
-            <>
-              <div className="truncate font-mono tabular-nums">
-                {imageTotal > 0 ? `${imageIndex + 1} / ${imageTotal}` : 'Image'} ·{' '}
-                {activeImage?.format || 'IMG'} · {activeImage?.album || 'Local Library'}
+          {showingVideo && canUseOsWindow && (
+            <button
+              type="button"
+              onClick={() => void handleToggleOsWindow()}
+              className={`p-1 rounded transition-colors ${
+                pipWindow
+                  ? 'bg-[#E08E45] text-[#0B0C0E]'
+                  : 'text-[#9CA3AF] hover:text-white hover:bg-white/[0.08]'
+              }`}
+              title={
+                pipWindow
+                  ? 'Return video window back inside CloudPlay'
+                  : 'Pop out into a separate OS always-on-top window'
+              }
+              aria-label={pipWindow ? 'Close OS video window' : 'Pop out to OS video window'}
+            >
+              <PictureInPicture2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {showingVideo && !pipWindow && (
+            <button
+              type="button"
+              onClick={() => {
+                setMinimized((v) => !v);
+                if (!minimized) setSizeMode('compact');
+              }}
+              className="px-1.5 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06]"
+              title={minimized ? 'Show video' : 'Audio focus mode'}
+            >
+              {minimized ? 'Show' : 'Audio'}
+            </button>
+          )}
+
+          {!minimized && !pipWindow && (
+            <button
+              type="button"
+              onClick={cycleSize}
+              className="px-1.5 py-1 rounded text-[11px] text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.06] inline-flex items-center gap-1"
+              title={
+                isFull
+                  ? 'Shrink to Compact PiP'
+                  : sizeMode === 'expanded'
+                    ? 'Expand to Full Stage'
+                    : 'Expand Viewer'
+              }
+            >
+              {isFull ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (pipWindow) {
+                try {
+                  pipWindow.close();
+                } catch {
+                  // ignore
+                }
+                setPipWindow(null);
+              }
+              if (showingImage) {
+                setSlideshow(false);
+                onCloseImage();
+              } else if (isBgVideo) {
+                manualStopRef.current = true;
+                setSizeMode('compact');
+                engine.stopBackgroundVideo();
+              } else {
+                manualStopRef.current = true;
+                setSizeMode('compact');
+                onStopVideo();
+              }
+            }}
+            className="p-1 rounded text-[#9CA3AF] hover:text-red-400 hover:bg-white/[0.06]"
+            title={
+              showingImage
+                ? 'Close Image Viewer'
+                : isBgVideo
+                  ? 'Close Video (Music Continues)'
+                  : 'Stop Video Playback'
+            }
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Media Viewport */}
+      <div
+        className={`w-full bg-black transition-[height] duration-200 overflow-hidden relative flex items-center justify-center ${
+          minimized
+            ? 'h-0'
+            : pipWindow || isFull || isDetachedWindow
+              ? 'flex-1 min-h-[120px]'
+              : sizeMode === 'expanded'
+                ? 'h-[340px]'
+                : 'h-[210px]'
+        }`}
+      >
+        {/* Local / Direct Video Host */}
+        <div
+          ref={videoHostRef}
+          onClick={() => {
+            if (!isFull && !isDetachedWindow && !pipWindow) cycleSize();
+          }}
+          className={`w-full h-full ${!isDetachedWindow && !pipWindow ? 'cursor-pointer' : ''} ${
+            showingVideo ? 'block' : 'hidden'
+          }`}
+        />
+
+        {/* Special Image Viewer Stage */}
+        {showingImage && (
+          <div className="w-full h-full flex items-center justify-center overflow-auto bg-[#08090B] relative">
+            {activeImageUrl ? (
+              <img
+                src={activeImageUrl}
+                alt={activeImage?.title || 'Media image'}
+                onClick={() => setZoomed((z) => !z)}
+                className={`transition-transform duration-200 cursor-zoom-in ${
+                  zoomed
+                    ? 'max-w-none max-h-none scale-150 cursor-zoom-out'
+                    : 'w-full h-full object-contain'
+                }`}
+              />
+            ) : (
+              <div className="text-xs text-[#9CA3AF] px-4 text-center">
+                Loading image preview…
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+            )}
+
+            {imageTotal > 1 && (
+              <>
                 <button
                   type="button"
-                  onClick={() => setZoomed((z) => !z)}
-                  className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1"
-                  title={zoomed ? 'Fit to frame' : 'Zoom 150%'}
+                  onClick={onPrevImage}
+                  className="absolute left-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full bg-black/60 border border-white/15 text-white hover:bg-black/80"
+                  aria-label="Previous image"
                 >
-                  {zoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
-                  <span>{zoomed ? 'Fit' : 'Zoom'}</span>
+                  <ChevronLeft className="w-4 h-4" />
                 </button>
-                {imageTotal > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setSlideshow((s) => !s)}
-                    className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
-                      slideshow
-                        ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
-                        : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-white'
-                    }`}
-                  >
-                    {slideshow ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                    <span>Slideshow</span>
-                  </button>
-                )}
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="truncate">
-                {isBgVideo
-                  ? videoIsMuted
-                    ? 'Sound dodged · Music playing'
-                    : audioSnap.musicDucked
-                      ? 'Video audio on · Music ducked'
-                      : 'Video playing alongside music'
-                  : `${currentVideoTrack?.artist || 'Local Video'} · ${currentVideoTrack?.format || 'VIDEO'} · EQ & Visualizer Live`}
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {/* Video After-End Setting: Stop vs Next Video */}
-                {onSetVideoEndAction && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onSetVideoEndAction(videoEndAction === 'stop' ? 'next' : 'stop')
-                    }
-                    className={`p-1.5 rounded border transition-colors ${
-                      videoEndAction === 'stop'
-                        ? 'bg-[#E08E45]/18 border-[#E08E45]/60 text-[#E08E45]'
-                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
-                    }`}
-                    title={
-                      videoEndAction === 'stop'
-                        ? 'Video ends: Stop (click to advance to next video)'
-                        : 'Video ends: Continue to Next video (click to stop after video)'
-                    }
-                    aria-label={
-                      videoEndAction === 'stop'
-                        ? 'Stop when video ends'
-                        : 'Play next video when video ends'
-                    }
-                  >
-                    {videoEndAction === 'stop' ? (
-                      <Square className="w-3 h-3 fill-current" />
-                    ) : (
-                      <SkipForward className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={onNextImage}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full bg-black/60 border border-white/15 text-white hover:bg-black/80"
+                  aria-label="Next image"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
 
-                {/* Single Graphic-Switching Video Shuffle Button (1 of 2 shuffle places) */}
-                {onToggleVideoShuffle && (
-                  <button
-                    type="button"
-                    onClick={onToggleVideoShuffle}
-                    className={`p-1.5 rounded border transition-colors ${
-                      videoEndAction === 'random'
-                        ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
-                        : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
-                    }`}
-                    title={
-                      videoEndAction === 'random'
-                        ? 'Video Shuffle ON (plays random video next) — click for sequential'
-                        : 'Video Shuffle OFF (plays next video in order) — click for random'
-                    }
-                    aria-label="Toggle video shuffle"
-                    aria-pressed={videoEndAction === 'random'}
-                  >
-                    <Shuffle className="w-3.5 h-3.5" />
-                  </button>
-                )}
+      {/* Footer Controls (complete identical controls in both docked & pulled-out separate window) */}
+      <div className="px-3 py-2 bg-[#0E1014] border-t border-white/[0.06] flex items-center justify-between gap-2 text-[11px] text-[#9CA3AF] shrink-0">
+        {showingImage ? (
+          <>
+            <div className="truncate font-mono tabular-nums">
+              {imageTotal > 0 ? `${imageIndex + 1} / ${imageTotal}` : 'Image'} ·{' '}
+              {activeImage?.format || 'IMG'} · {activeImage?.album || 'Local Library'}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setZoomed((z) => !z)}
+                className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1"
+                title={zoomed ? 'Fit to frame' : 'Zoom 150%'}
+              >
+                {zoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
+                <span>{zoomed ? 'Fit' : 'Zoom'}</span>
+              </button>
+              {imageTotal > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setSlideshow((s) => !s)}
+                  className={`px-2 py-1 rounded border inline-flex items-center gap-1 ${
+                    slideshow
+                      ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E] font-semibold'
+                      : 'bg-[#181B22] border-white/10 text-[#D1D5DB] hover:text-white'
+                  }`}
+                >
+                  {slideshow ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  <span>Slideshow</span>
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="truncate">
+              {isBgVideo
+                ? videoIsMuted
+                  ? 'Sound dodged · Music playing'
+                  : audioSnap.musicDucked
+                    ? 'Video audio on · Music ducked'
+                    : 'Video playing alongside music'
+                : `${currentVideoTrack?.artist || 'Local Video'} · ${currentVideoTrack?.format || 'VIDEO'} · EQ Live`}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {!isBgVideo && onPrevTrack && (
+                <button
+                  type="button"
+                  onClick={onPrevTrack}
+                  className="p-1.5 rounded bg-[#181B22] border border-white/10 text-[#9CA3AF] hover:text-white"
+                  title="Previous track"
+                  aria-label="Previous track"
+                >
+                  <SkipBack className="w-3 h-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  isBgVideo
+                    ? void engine.toggleBackgroundVideoPlayPause()
+                    : void engine.togglePlayPause()
+                }
+                className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1"
+              >
+                {videoIsPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                <span>{videoIsPlaying ? 'Pause' : 'Play'}</span>
+              </button>
+              {!isBgVideo && onNextTrack && (
+                <button
+                  type="button"
+                  onClick={onNextTrack}
+                  className="p-1.5 rounded bg-[#181B22] border border-white/10 text-[#9CA3AF] hover:text-white"
+                  title="Next track"
+                  aria-label="Next track"
+                >
+                  <SkipForward className="w-3 h-3" />
+                </button>
+              )}
 
+              {/* Video After-End Setting: Stop vs Next Video */}
+              {onSetVideoEndAction && (
                 <button
                   type="button"
                   onClick={() =>
-                    isBgVideo
-                      ? void engine.toggleBackgroundVideoPlayPause()
-                      : void engine.togglePlayPause()
+                    onSetVideoEndAction(videoEndAction === 'stop' ? 'next' : 'stop')
                   }
-                  className="px-2 py-1 rounded bg-[#181B22] border border-white/10 text-[#D1D5DB] hover:text-white inline-flex items-center gap-1"
+                  className={`p-1.5 rounded border transition-colors ${
+                    videoEndAction === 'stop'
+                      ? 'bg-[#E08E45]/18 border-[#E08E45]/60 text-[#E08E45]'
+                      : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                  }`}
+                  title={
+                    videoEndAction === 'stop'
+                      ? 'Video ends: Stop (click to advance to next video)'
+                      : 'Video ends: Continue to Next video (click to stop after video)'
+                  }
+                  aria-label={
+                    videoEndAction === 'stop'
+                      ? 'Stop when video ends'
+                      : 'Play next video when video ends'
+                  }
                 >
-                  {videoIsPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                  <span>{videoIsPlaying ? 'Pause' : 'Play'}</span>
+                  {videoEndAction === 'stop' ? (
+                    <Square className="w-3 h-3 fill-current" />
+                  ) : (
+                    <SkipForward className="w-3.5 h-3.5" />
+                  )}
                 </button>
-              </div>
-            </>
-          )}
-        </div>
+              )}
+
+              {/* Single Graphic-Switching Video Shuffle Button */}
+              {onToggleVideoShuffle && (
+                <button
+                  type="button"
+                  onClick={onToggleVideoShuffle}
+                  className={`p-1.5 rounded border transition-colors ${
+                    videoEndAction === 'random'
+                      ? 'bg-[#E08E45] border-[#E08E45] text-[#0B0C0E]'
+                      : 'bg-[#181B22] border-white/10 text-[#9CA3AF] hover:text-white'
+                  }`}
+                  title={
+                    videoEndAction === 'random'
+                      ? 'Video Shuffle ON (plays random video next) — click for sequential'
+                      : 'Video Shuffle OFF (plays next video in order) — click for random'
+                  }
+                  aria-label="Toggle video shuffle"
+                  aria-pressed={videoEndAction === 'random'}
+                >
+                  <Shuffle className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </>
+        )}
       </div>
+
+      {/* Bottom-Right Resize Grip when Detached */}
+      {isDetachedWindow && !minimized && (
+        <div
+          onPointerDown={floating.onResizeStart}
+          title="Drag corner to resize detached video window"
+          aria-label="Resize detached video window"
+          className="absolute bottom-0 right-0 w-4 h-4 cursor-nwse-resize z-20 flex items-end justify-end p-0.5 text-[#E08E45]/60 hover:text-[#E08E45]"
+        >
+          <span className="block w-2 h-2 border-r-2 border-b-2 border-current rounded-br-[2px]" />
+        </div>
+      )}
+    </div>
+  );
+
+  if (pipWindow && showingVideo) {
+    return createPortal(panelContent, pipWindow.document.body);
+  }
+
+  return (
+    <div
+      style={
+        isDetachedWindow
+          ? {
+              left: floating.rect.x,
+              top: floating.rect.y,
+              width: floating.rect.width,
+              height: minimized ? undefined : floating.rect.height,
+            }
+          : undefined
+      }
+      className={`fixed ${detached && showingVideo ? 'z-[76]' : 'z-30'} ${
+        isDetachedWindow ? '' : 'transition-all duration-200'
+      } ${
+        isDetachedWindow
+          ? ''
+          : isFull
+            ? 'inset-x-3 md:inset-x-6 top-16 bottom-32 md:bottom-24'
+            : sizeMode === 'expanded'
+              ? 'bottom-32 md:bottom-24 right-3 md:right-6 w-[min(560px,calc(100vw-24px))]'
+              : 'bottom-32 md:bottom-24 right-3 md:right-6 w-[min(360px,calc(100vw-24px))]'
+      }`}
+    >
+      {panelContent}
     </div>
   );
 }

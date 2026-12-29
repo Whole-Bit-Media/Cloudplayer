@@ -17,6 +17,8 @@ import {
   TrackLabelOverride,
 } from './storage/trackRecoveryStore';
 
+const LAST_KNOWN_FADE_STORAGE_KEY = 'cloudplay_last_known_fade_sec_v1';
+
 export interface PlayerNotice {
   id: number;
   message: string;
@@ -52,6 +54,7 @@ export class CloudPlayer {
   private activeYouTubeTrack: Track | null = null;
   private activeDirectVideoTrack: Track | null = null;
   private bgVideoList: Track[] = [];
+  private lastKnownFadeSeconds = 0.5;
   private videoRepeatMode: RepeatMode = 'all';
   private videoLoopCount = 0;
   private videoLoopsCompleted = 0;
@@ -71,6 +74,10 @@ export class CloudPlayer {
     readonly history: HistoryStore
   ) {
     const saved = loadSettings();
+    this.loadLastKnownFadeSeconds();
+    if (typeof saved.crossfadeSeconds === 'number' && saved.crossfadeSeconds >= 0.1) {
+      this.rememberFadeSeconds(saved.crossfadeSeconds);
+    }
     const initialVideoRepeat = saved.videoRepeatMode ?? saved.repeatMode ?? 'all';
     this.videoRepeatMode =
       initialVideoRepeat === 'off' || initialVideoRepeat === 'all' || initialVideoRepeat === 'one'
@@ -871,17 +878,56 @@ export class CloudPlayer {
     this.notify();
   }
 
+  private loadLastKnownFadeSeconds(): void {
+    try {
+      if (typeof window === 'undefined') return;
+      const raw = window.localStorage.getItem(LAST_KNOWN_FADE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0.1 && parsed <= 15) {
+        this.lastKnownFadeSeconds = Math.round(parsed * 100) / 100;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private rememberFadeSeconds(seconds: number): void {
+    if (!Number.isFinite(seconds) || seconds < 0.1) return;
+    const clamped = Math.round(Math.max(0.1, Math.min(15, seconds)) * 100) / 100;
+    this.lastKnownFadeSeconds = clamped;
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(LAST_KNOWN_FADE_STORAGE_KEY, String(clamped));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   /**
-   * Smoothly fades out the currently playing track (YouTube or Web Audio) and stops it.
+   * Returns the active non-zero fade duration, or the last known positive fade time if fade is currently 0/off.
+   */
+  getLastKnownFadeSeconds(): number {
+    const current = this.audio.getSnapshot().crossfadeSeconds;
+    if (Number.isFinite(current) && current >= 0.1) {
+      if (Math.abs(current - this.lastKnownFadeSeconds) > 0.01) {
+        this.rememberFadeSeconds(current);
+      }
+      return current;
+    }
+    return this.lastKnownFadeSeconds;
+  }
+
+  /**
+   * Smoothly fades out the currently playing track (YouTube or Web Audio) and stops it,
+   * defaulting to the exact last known fade duration.
    */
   fadeOutCurrent(fadeSeconds?: number): number {
-    const audioSnap = this.audio.getSnapshot();
-    const defaultDur =
-      audioSnap.crossfadeSeconds >= 1.5 ? Math.min(6, audioSnap.crossfadeSeconds) : 2.5;
     const dur =
       typeof fadeSeconds === 'number' && Number.isFinite(fadeSeconds)
-        ? Math.max(0.5, Math.min(10, fadeSeconds))
-        : defaultDur;
+        ? Math.max(0.2, Math.min(15, fadeSeconds))
+        : this.getLastKnownFadeSeconds();
 
     if (this.isYouTubePrimary()) {
       this.youtube.fadeOutAndStop(dur);
@@ -995,6 +1041,9 @@ export class CloudPlayer {
   }
 
   setCrossfadeSeconds(seconds: number): void {
+    if (Number.isFinite(seconds) && seconds >= 0.1) {
+      this.rememberFadeSeconds(seconds);
+    }
     this.audio.setCrossfadeSeconds(seconds);
     this.youtube.setCrossfadeConfig(this.audio.getSnapshot().crossfadeEnabled, seconds);
   }

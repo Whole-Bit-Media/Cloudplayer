@@ -837,6 +837,11 @@ export class YouTubeDeckController {
     this.rampVolume(startVol, 0, fadeSec * 1000, () => {
       if (!this.active && this.player && this.playerReady) {
         this.player.stopVideo();
+        try {
+          this.player.setVolume(Math.round(this.masterVolume * 100));
+        } catch {
+          // ignore
+        }
       }
     });
   }

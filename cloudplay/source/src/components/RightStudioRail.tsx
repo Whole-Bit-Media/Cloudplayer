@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ExternalLink,
   FilePlus,
   Film,
   FolderPlus,
@@ -60,6 +61,8 @@ interface RightStudioRailProps {
   bgYtVideoTrack: Track | null;
   bgVideoExpanded: boolean;
   onExpandBgVideo: () => void;
+  videoDetached?: boolean;
+  onDetachVideo?: () => void;
   ytInlineSlotRef: React.RefObject<HTMLDivElement | null>;
   videoEndAction: 'stop' | 'next' | 'random';
   onSetVideoEndAction: (action: 'stop' | 'next' | 'random') => void;
@@ -108,6 +111,8 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
   bgYtVideoTrack,
   bgVideoExpanded,
   onExpandBgVideo,
+  videoDetached = false,
+  onDetachVideo,
   ytInlineSlotRef,
   videoEndAction,
   onSetVideoEndAction,
@@ -130,9 +135,13 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
   const [userFilter, setUserFilter] = useState<'all' | 'here' | 'bots'>('all');
   const [userSearch, setUserSearch] = useState('');
 
-  const showDirectBgInline = audioSnap.bgVideoActive && !bgVideoExpanded;
+  const showDirectBgInline = audioSnap.bgVideoActive && !bgVideoExpanded && !videoDetached;
   const showYtBgInline =
-    !showDirectBgInline && ytSnap.active && ytSnap.backgroundVisualOnly && !bgVideoExpanded;
+    !showDirectBgInline &&
+    ytSnap.active &&
+    ytSnap.backgroundVisualOnly &&
+    !bgVideoExpanded &&
+    !videoDetached;
   const showingReplacedVideo = showDirectBgInline || showYtBgInline;
 
   // Mount WebAudioEngine's background HTMLVideoElement seamlessly when direct video was replaced by music
@@ -389,11 +398,21 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                     <Send className="w-3 h-3" />
                   </button>
                 )}
+                {onDetachVideo && (
+                  <button
+                    type="button"
+                    onClick={onDetachVideo}
+                    className="p-1 rounded text-[#E08E45] hover:text-white hover:bg-white/10 transition-colors"
+                    title="Pull video out into a separate movable window across all modes"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onExpandBgVideo}
                   className="p-1 rounded text-[#9CA3AF] hover:text-white hover:bg-white/10 transition-colors"
-                  title="Pop out & expand video player"
+                  title="Expand video player"
                 >
                   <Maximize2 className="w-3 h-3" />
                 </button>
