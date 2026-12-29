@@ -164,6 +164,50 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[#0B0E16] border border-white/[0.07] px-2.5 py-1.5 text-[10.5px]">
+            <span className="text-[#9CA3AF] font-medium shrink-0">Mic Sensitivity:</span>
+            <div className="inline-flex items-center gap-1">
+              {(
+                [
+                  { id: 'standard', label: 'Close Mic' },
+                  { id: 'far_field', label: 'Camera / Desk' },
+                  { id: 'boost', label: 'Max Boost' },
+                ] as const
+              ).map((preset) => {
+                const active = voice.sensitivity === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => voice.setSensitivity(preset.id)}
+                    className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                      active
+                        ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
+                        : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3AF] hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            {voice.inputDevices.length > 1 && (
+              <select
+                value={voice.selectedDeviceId}
+                onChange={(e) => voice.setSelectedDeviceId(e.target.value)}
+                aria-label="Select microphone input device"
+                className="ml-auto max-w-[190px] px-1.5 py-0.5 rounded bg-[#090B10] border border-white/[0.12] text-[10px] text-[#E5E7EB] focus:outline-none focus:border-[#E08E45]"
+              >
+                <option value="">System Default Mic</option>
+                {voice.inputDevices.map((dev) => (
+                  <option key={dev.deviceId} value={dev.deviceId}>
+                    {dev.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
           {!voice.supported && (
             <div className="rounded-lg bg-amber-500/12 border border-amber-400/35 px-2.5 py-2 text-[11px] text-amber-200">
               This browser does not expose SpeechRecognition. Use Chrome, Safari, or Edge for live mic voice control, or run any command below.
@@ -239,6 +283,26 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
               <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse" />
               <Mic className="w-3 h-3" />
               <span className="text-[11px]">Listening</span>
+              {voice.engineMode === 'cloud' && (
+                <span
+                  className="inline-flex items-end gap-[2px] h-3 ml-0.5"
+                  aria-hidden="true"
+                  title="Live microphone level"
+                >
+                  {[0.18, 0.36, 0.58, 0.8].map((threshold, idx) => {
+                    const active = voice.micLevel >= threshold;
+                    const heights = ['h-1', 'h-1.5', 'h-2.5', 'h-3'];
+                    return (
+                      <span
+                        key={idx}
+                        className={`w-[2px] rounded-full transition-colors ${heights[idx]} ${
+                          active ? 'bg-emerald-300' : 'bg-white/20'
+                        }`}
+                      />
+                    );
+                  })}
+                </span>
+              )}
             </>
           ) : (
             <>

@@ -138,8 +138,9 @@ export function WindowEdgeSnapper({
       {/* Left Full-Edge Double-Click Snap Zone */}
       <div
         data-window-edge-rail="true"
+        data-glass-interactive="true"
         onDoubleClick={(e) => handleEdgeDoubleClick('left', e)}
-        className="fixed inset-y-3 left-0 w-3 z-[88] group cursor-ew-resize"
+        className="fixed inset-y-3 left-0 w-3 z-[88] group cursor-ew-resize pointer-events-auto"
         title="Double-click edge to snap window to closest Left monitor edge"
         aria-label="Double-click to snap window to left monitor edge"
       >
@@ -155,8 +156,9 @@ export function WindowEdgeSnapper({
       {/* Right Full-Edge Double-Click Snap Zone */}
       <div
         data-window-edge-rail="true"
+        data-glass-interactive="true"
         onDoubleClick={(e) => handleEdgeDoubleClick('right', e)}
-        className="fixed inset-y-3 right-0 w-3 z-[88] group cursor-ew-resize flex justify-end"
+        className="fixed inset-y-3 right-0 w-3 z-[88] group cursor-ew-resize flex justify-end pointer-events-auto"
         title="Double-click edge to snap window to closest Right monitor edge"
         aria-label="Double-click to snap window to right monitor edge"
       >
@@ -172,8 +174,9 @@ export function WindowEdgeSnapper({
       {/* Top Full-Edge Double-Click Snap Zone */}
       <div
         data-window-edge-rail="true"
+        data-glass-interactive="true"
         onDoubleClick={(e) => handleEdgeDoubleClick('top', e)}
-        className="fixed inset-x-3 top-0 h-2.5 z-[88] group cursor-ns-resize"
+        className="fixed inset-x-3 top-0 h-2.5 z-[88] group cursor-ns-resize pointer-events-auto"
         title="Double-click edge to snap window to closest Top monitor edge"
         aria-label="Double-click to snap window to top monitor edge"
       >
@@ -189,8 +192,9 @@ export function WindowEdgeSnapper({
       {/* Bottom Edge Double-Click Snap Zones (Split left/right to leave a clear center corridor for the Bottom Parti hover tab) */}
       <div
         data-window-edge-rail="true"
+        data-glass-interactive="true"
         onDoubleClick={(e) => handleEdgeDoubleClick('bottom', e)}
-        className="fixed left-3 right-[calc(50%+130px)] bottom-0 h-2.5 z-[88] group cursor-ns-resize flex items-end"
+        className="fixed left-3 right-[calc(50%+130px)] bottom-0 h-2.5 z-[88] group cursor-ns-resize flex items-end pointer-events-auto"
         title="Double-click edge to snap window to closest Bottom monitor edge"
         aria-label="Double-click to snap window to bottom monitor edge (left)"
       >
@@ -204,8 +208,9 @@ export function WindowEdgeSnapper({
       </div>
       <div
         data-window-edge-rail="true"
+        data-glass-interactive="true"
         onDoubleClick={(e) => handleEdgeDoubleClick('bottom', e)}
-        className="fixed left-[calc(50%+130px)] right-3 bottom-0 h-2.5 z-[88] group cursor-ns-resize flex items-end"
+        className="fixed left-[calc(50%+130px)] right-3 bottom-0 h-2.5 z-[88] group cursor-ns-resize flex items-end pointer-events-auto"
         title="Double-click edge to snap window to closest Bottom monitor edge"
         aria-label="Double-click to snap window to bottom monitor edge (right)"
       >
@@ -222,8 +227,9 @@ export function WindowEdgeSnapper({
       {snapEdge !== 'none' && (
         <button
           type="button"
+          data-glass-interactive="true"
           onClick={() => void triggerSnap('none')}
-          className="fixed top-2 right-2 z-[89] px-2.5 py-1 rounded-md bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-[11px] font-semibold shadow-xl inline-flex items-center gap-1.5"
+          className="fixed top-2 right-2 z-[89] px-2.5 py-1 rounded-md bg-[#E08E45] hover:bg-[#EB9F59] text-[#0B0C0E] text-[11px] font-semibold shadow-xl inline-flex items-center gap-1.5 pointer-events-auto"
           title="Restore full studio window"
         >
           <Maximize2 className="w-3 h-3" />

@@ -117,19 +117,35 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
                         let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
                         let lx = (pt.x as f64 - origin.x as f64) / sf;
                         let ly = (pt.y as f64 - origin.y as f64) / sf;
+                        let edge_band = 10.0_f64;
+                        let over_window_edge = window
+                            .inner_size()
+                            .ok()
+                            .map(|sz| {
+                                let w = sz.width as f64 / sf;
+                                let h = sz.height as f64 / sf;
+                                let inside = lx >= 0.0 && lx <= w && ly >= 0.0 && ly <= h;
+                                inside
+                                    && (lx <= edge_band
+                                        || lx >= (w - edge_band).max(0.0)
+                                        || ly <= edge_band
+                                        || ly >= (h - edge_band).max(0.0))
+                            })
+                            .unwrap_or(false);
                         let rects = glass_interactive_rects_slot()
                             .lock()
                             .map(|g| g.clone())
                             .unwrap_or_default();
                         let pad = 8.0_f64;
-                        let over_interactive = rects.iter().any(|r| {
-                            r.width > 0.0
-                                && r.height > 0.0
-                                && lx >= r.x - pad
-                                && lx <= r.x + r.width + pad
-                                && ly >= r.y - pad
-                                && ly <= r.y + r.height + pad
-                        });
+                        let over_interactive = over_window_edge
+                            || rects.iter().any(|r| {
+                                r.width > 0.0
+                                    && r.height > 0.0
+                                    && lx >= r.x - pad
+                                    && lx <= r.x + r.width + pad
+                                    && ly >= r.y - pad
+                                    && ly <= r.y + r.height + pad
+                            });
                         // Never lock out the window if no interactive rects have been reported yet
                         let should_ignore = !rects.is_empty() && !over_interactive;
                         if should_ignore != currently_ignoring {
@@ -149,19 +165,35 @@ fn start_pass_through_watcher(window: tauri::WebviewWindow) {
                     let sf = window.scale_factor().unwrap_or(1.0).max(0.5);
                     let lx = (cursor.x - origin.x as f64) / sf;
                     let ly = (cursor.y - origin.y as f64) / sf;
+                    let edge_band = 10.0_f64;
+                    let over_window_edge = window
+                        .inner_size()
+                        .ok()
+                        .map(|sz| {
+                            let w = sz.width as f64 / sf;
+                            let h = sz.height as f64 / sf;
+                            let inside = lx >= 0.0 && lx <= w && ly >= 0.0 && ly <= h;
+                            inside
+                                && (lx <= edge_band
+                                    || lx >= (w - edge_band).max(0.0)
+                                    || ly <= edge_band
+                                    || ly >= (h - edge_band).max(0.0))
+                        })
+                        .unwrap_or(false);
                     let rects = glass_interactive_rects_slot()
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_default();
                     let pad = 8.0_f64;
-                    let over_interactive = rects.iter().any(|r| {
-                        r.width > 0.0
-                            && r.height > 0.0
-                            && lx >= r.x - pad
-                            && lx <= r.x + r.width + pad
-                            && ly >= r.y - pad
-                            && ly <= r.y + r.height + pad
-                    });
+                    let over_interactive = over_window_edge
+                        || rects.iter().any(|r| {
+                            r.width > 0.0
+                                && r.height > 0.0
+                                && lx >= r.x - pad
+                                && lx <= r.x + r.width + pad
+                                && ly >= r.y - pad
+                                && ly <= r.y + r.height + pad
+                        });
                     let should_ignore = !rects.is_empty() && !over_interactive;
                     let currently_ignoring = GLASS_LAST_IGNORE.load(Ordering::SeqCst);
                     if should_ignore != currently_ignoring {
@@ -1079,7 +1111,7 @@ async fn transcribe_voice_audio(
         let key = api_key.trim().to_string();
         if !key.is_empty() {
             let prompt = format!(
-                "Transcribe the spoken music-player voice command in {lang}. Output ONLY the exact spoken words as plain text with no quotes, timestamps, explanations, or commentary. If there is only silence, music, or background noise with no clear human speech, output an empty string."
+                "Transcribe this spoken music-player voice command in {lang}. Audio may be quiet or from a far-field webcam microphone—transcribe faint human speech accurately. Common commands: play, pause, stop, next, skip, previous, back, forward, fade out, fade in, shuffle on/off, loop one/all/off/forever, play entire album, play title track, exclude from queue, genre ambient/techno/house/new age/electronica/all genres, snap left/right/top/bottom, unsnap, glass mode, compact mode, split mode, classic mode, search for <query>. Output ONLY the exact spoken words as plain text with no quotes, timestamps, explanations, or commentary. If there is only silence, music, or background noise with no human speech, output an empty string."
             );
             let payload = serde_json::json!({
                 "model": "gemini-3.5-transcribe",
@@ -1219,7 +1251,26 @@ fn transcribe_wav_windows_offline(wav_bytes: &[u8]) -> Result<String, String> {
         "Add-Type -AssemblyName System.Speech; ",
         "$p = $env:CLOUDPLAY_WAV_PATH; ",
         "$e = New-Object System.Speech.Recognition.SpeechRecognitionEngine; ",
-        "$e.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); ",
+        "$cmds = New-Object System.Speech.Recognition.Choices(",
+        "'play','pause','stop','resume','next','skip','previous','back','forward','rewind',",
+        "'fade out','fade in','fade to next','crossfade',",
+        "'shuffle','shuffle on','shuffle off','in order','linear mode',",
+        "'loop','loop one','loop all','loop off','loop forever','repeat one','repeat all','repeat off',",
+        "'play entire album','play full album','play title track','title track only','queue album',",
+        "'exclude from queue','exclude this song','exclude current artist','clear exclusions','clear queue',",
+        "'all genres','genre ambient','genre ambience','genre new age','genre electronica','genre techno','genre house','genre deep house','genre electronic','genre jazz','genre rock','genre classical','genre hip hop','genre chill',",
+        "'snap left','snap right','snap top','snap bottom','unsnap','center window',",
+        "'glass mode','glass on','glass off','compact mode','split mode','classic mode','full ui','dual hud','work mode','play mode',",
+        "'volume up','volume down','mute','unmute','clear search'",
+        "); ",
+        "$gb = New-Object System.Speech.Recognition.GrammarBuilder($cmds); ",
+        "$cmdGrammar = New-Object System.Speech.Recognition.Grammar($gb); ",
+        "$cmdGrammar.Priority = 10; ",
+        "$cmdGrammar.Weight = 1.0; ",
+        "$dictGrammar = New-Object System.Speech.Recognition.DictationGrammar; ",
+        "$dictGrammar.Weight = 0.65; ",
+        "$e.LoadGrammar($cmdGrammar); ",
+        "$e.LoadGrammar($dictGrammar); ",
         "$e.SetInputToWaveFile($p); ",
         "$parts = @(); ",
         "$r = $e.Recognize([TimeSpan]::FromSeconds(5)); ",

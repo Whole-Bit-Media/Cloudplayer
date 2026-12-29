@@ -9,6 +9,7 @@ import {
   GripHorizontal,
   Image as ImageIcon,
   Layers,
+  LayoutPanelLeft,
   Library,
   Maximize2,
   Pause,
@@ -16,6 +17,7 @@ import {
   Radio,
   Repeat,
   Repeat1,
+  Settings,
   SkipBack,
   SkipForward,
   Sparkles,
@@ -145,6 +147,9 @@ interface ChameleonMinimalOverlayProps {
   onStageVideoModeChange?: (takingOverVideo: boolean) => void;
   onPullGlassFullscreen?: () => void;
   fullscreenPullToken?: number;
+  libraryViewLayout?: 'classic' | 'split';
+  onSelectLayout?: (layout: 'classic' | 'split', exitCompact?: boolean) => void;
+  onOpenSettings?: () => void;
 }
 
 const MODE_LABELS: Record<PlayMode, string> = {
@@ -263,6 +268,9 @@ export function ChameleonMinimalOverlay({
   onStageVideoModeChange,
   onPullGlassFullscreen,
   fullscreenPullToken = 0,
+  libraryViewLayout = 'classic',
+  onSelectLayout,
+  onOpenSettings,
 }: ChameleonMinimalOverlayProps) {
   const isSingleStageMode = activeTab === 'visualizer' || activeTab === 'images';
   const [stageMedia, setStageMedia] = useState<MinimalStageMedia>(
@@ -1431,6 +1439,61 @@ export function ChameleonMinimalOverlay({
                   <span className="text-[10px] text-[#9CA3AF]">Locked in live Jam</span>
                 )}
               </div>
+
+              {/* Direct Layout & Configure Strip (Classic / Split / Dual / Settings) always reachable on Left Panel */}
+              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-white/[0.08]">
+                <div className="inline-flex items-center gap-1 flex-wrap">
+                  {onSelectLayout && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onSelectLayout('classic', true)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-white/[0.08] border border-white/12 text-[#E5E7EB] hover:bg-[#E08E45] hover:text-[#0B0C0E] hover:border-[#E08E45] transition-colors whitespace-nowrap"
+                        title="Switch to Classic UI to configure & browse"
+                      >
+                        <LayoutPanelLeft className="w-3 h-3" />
+                        <span>Classic</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onSelectLayout('split', true)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-white/[0.08] border border-white/12 text-[#E5E7EB] hover:bg-[#E08E45] hover:text-[#0B0C0E] hover:border-[#E08E45] transition-colors whitespace-nowrap"
+                        title="Switch to Split UI to configure & browse"
+                      >
+                        <span>Split</span>
+                      </button>
+                    </>
+                  )}
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-[#E08E45]/20 border border-[#E08E45]/55 text-[#F5CFA0] whitespace-nowrap"
+                    title="Currently in Dual HUD movable panels"
+                  >
+                    <Columns2 className="w-3 h-3" />
+                    <span>Dual</span>
+                  </span>
+                </div>
+                <div className="inline-flex items-center gap-1 shrink-0">
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-white/[0.08] border border-white/12 text-[#E5E7EB] hover:bg-[#E08E45] hover:text-[#0B0C0E] hover:border-[#E08E45] transition-colors whitespace-nowrap"
+                      title="Open Settings to configure layouts, audio, and Chameleon"
+                    >
+                      <Settings className="w-3 h-3" />
+                      <span>Configure</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onExitToFullUi}
+                    className="md:hidden inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-semibold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#EB9F59] transition-colors whitespace-nowrap"
+                    title="Return to Full UI"
+                  >
+                    <span>Full UI</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -1802,6 +1865,30 @@ export function ChameleonMinimalOverlay({
                 >
                   <Maximize2 className="w-3 h-3" />
                   <span>Full Glass</span>
+                </button>
+              )}
+
+              {onSelectLayout && (
+                <button
+                  type="button"
+                  onClick={() => onSelectLayout(libraryViewLayout === 'classic' ? 'classic' : 'split', true)}
+                  className="px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[#E5E7EB] inline-flex items-center gap-1 text-[11px] whitespace-nowrap transition-colors"
+                  title="Switch to Classic / Split Full UI to configure"
+                >
+                  <LayoutPanelLeft className="w-3 h-3" />
+                  <span>{libraryViewLayout === 'classic' ? 'Classic' : 'Split'}</span>
+                </button>
+              )}
+
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="p-1.5 rounded-lg bg-white/[0.08] hover:bg-[#E08E45] hover:text-[#0B0C0E] text-[#E5E7EB] transition-colors"
+                  title="Configure Settings"
+                  aria-label="Configure Settings"
+                >
+                  <Settings className="w-3.5 h-3.5" />
                 </button>
               )}
 

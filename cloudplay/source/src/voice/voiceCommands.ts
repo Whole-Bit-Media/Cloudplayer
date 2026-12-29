@@ -158,6 +158,25 @@ export function parseVoiceCommand(rawTranscript: string): VoiceCommandAction | n
     .replace(/\s+(?:please|right now)$/i, '')
     .trim();
 
+  // Rescue common far-field / webcam-mic phonetic mishearings on short commands
+  text = text
+    .replace(/^paws$/i, 'pause')
+    .replace(/^paid\s+out\b/i, 'fade out')
+    .replace(/^paid\s+in\b/i, 'fade in')
+    .replace(/^faded\s+out\b/i, 'fade out')
+    .replace(/^faded\s+in\b/i, 'fade in')
+    .replace(/^shovel\b/i, 'shuffle')
+    .replace(/^loupe\b/i, 'loop')
+    .replace(/^luke\s+(on|off|one|all|forever)\b/i, 'loop $1')
+    .replace(/^snap\s+laugh\b/i, 'snap left')
+    .replace(/^snap\s+write\b/i, 'snap right')
+    .replace(/^snapped\s+(left|right|top|bottom)\b/i, 'snap $1')
+    .replace(/^on\s+snap$/i, 'unsnap')
+    .replace(/^glass\s+(?:boat|mood)\b/i, 'glass mode')
+    .replace(/^split\s+(?:boat|mood)\b/i, 'split mode')
+    .replace(/^compact\s+(?:boat|mood)\b/i, 'compact mode')
+    .replace(/^(?:played|playing)\s+/i, 'play ');
+
   if (!text) return null;
   const lower = text.toLowerCase();
 
@@ -768,6 +787,12 @@ export interface UseVoiceCommandListenerOptions {
 }
 
 export type VoiceMicEngineMode = 'browser' | 'cloud';
+export type VoiceMicSensitivity = 'standard' | 'far_field' | 'boost';
+
+export interface VoiceAudioInputDevice {
+  deviceId: string;
+  label: string;
+}
 
 export interface VoiceCommandListenerState {
   supported: boolean;
@@ -780,6 +805,12 @@ export interface VoiceCommandListenerState {
   lastUnmatchedTranscript: string;
   lastUnmatchedAt: number;
   error: string | null;
+  micLevel: number;
+  sensitivity: VoiceMicSensitivity;
+  setSensitivity: (level: VoiceMicSensitivity) => void;
+  inputDevices: VoiceAudioInputDevice[];
+  selectedDeviceId: string;
+  setSelectedDeviceId: (deviceId: string) => void;
   duckAudioWhileListening: boolean;
   setDuckAudioWhileListening: (duck: boolean) => void;
   startListening: () => void;
@@ -789,6 +820,49 @@ export interface VoiceCommandListenerState {
 }
 
 const VOICE_DUCK_STORAGE_KEY = 'cloudplay_voice_duck_v1';
+const VOICE_SENSITIVITY_STORAGE_KEY = 'cloudplay_voice_sensitivity_v1';
+const VOICE_DEVICE_STORAGE_KEY = 'cloudplay_voice_device_v1';
+
+interface SensitivityProfile {
+  preampGain: number;
+  startFloor: number;
+  startCeiling: number;
+  noiseRatio: number;
+  sustainFloor: number;
+  sustainRatio: number;
+  maxDigitalBoost: number;
+}
+
+const SENSITIVITY_PROFILES: Record<VoiceMicSensitivity, SensitivityProfile> = {
+  standard: {
+    preampGain: 1.6,
+    startFloor: 0.017,
+    startCeiling: 0.075,
+    noiseRatio: 2.05,
+    sustainFloor: 0.011,
+    sustainRatio: 1.45,
+    maxDigitalBoost: 4.5,
+  },
+  // Default: tuned for webcam / laptop / monitor camera mics 2–4 feet away at normal speaking volume
+  far_field: {
+    preampGain: 2.8,
+    startFloor: 0.011,
+    startCeiling: 0.06,
+    noiseRatio: 1.8,
+    sustainFloor: 0.0075,
+    sustainRatio: 1.35,
+    maxDigitalBoost: 6.5,
+  },
+  boost: {
+    preampGain: 4.4,
+    startFloor: 0.0075,
+    startCeiling: 0.05,
+    noiseRatio: 1.55,
+    sustainFloor: 0.005,
+    sustainRatio: 1.25,
+    maxDigitalBoost: 9.0,
+  },
+};
 
 function isTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false;
@@ -884,31 +958,13 @@ async function parseJsonResponseSafely(
 
 function canUseCloudMicFallback(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   return (
     typeof navigator.mediaDevices?.getUserMedia === 'function' &&
-    typeof MediaRecorder !== 'undefined'
+    typeof AudioCtx === 'function'
   );
-}
-
-function pickSupportedRecorderMime(): string {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
-    return 'audio/webm';
-  }
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-    'audio/ogg',
-  ];
-  for (const mime of candidates) {
-    try {
-      if (MediaRecorder.isTypeSupported(mime)) return mime;
-    } catch {
-      // ignore
-    }
-  }
-  return '';
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -956,33 +1012,138 @@ function encodePcm16MonoWav(samples: Float32Array, sampleRate: number): Blob {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-async function convertClipToWav16kBase64(
-  clip: Blob,
-  audioCtx: AudioContext
-): Promise<{ base64: string; mimeType: string } | null> {
-  try {
-    const rawBuf = await clip.arrayBuffer();
-    const decoded = await audioCtx.decodeAudioData(rawBuf.slice(0));
-    const targetRate = 16000;
-    const targetLen = Math.max(1, Math.ceil(decoded.duration * targetRate));
-    const OfflineCtx =
-      window.OfflineAudioContext ||
-      (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
-        .webkitOfflineAudioContext;
-    if (!OfflineCtx) return null;
-    const offline = new OfflineCtx(1, targetLen, targetRate);
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start(0);
-    const rendered = await offline.startRendering();
-    const mono = rendered.getChannelData(0);
-    const wavBlob = encodePcm16MonoWav(mono, targetRate);
-    const base64 = await blobToBase64(wavBlob);
-    return { base64, mimeType: 'audio/wav' };
-  } catch {
+/**
+ * Concatenates captured PCM Float32 chunks, trims dead silence (preserving clean 160ms/180ms
+ * speech padding), resamples to 16 kHz mono, and applies soft-knee loudness normalization so
+ * quiet far-field camera mic speech reaches crisp, intelligible broadcast levels without clipping.
+ */
+function buildNormalizedWav16kBlob(
+  chunks: Float32Array[],
+  inputSampleRate: number,
+  maxDigitalBoost: number
+): { blob: Blob; durationSec: number; peakBefore: number } | null {
+  let totalLen = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    totalLen += chunks[i].length;
+  }
+  if (totalLen < Math.floor(inputSampleRate * 0.2)) {
     return null;
   }
+
+  const merged = new Float32Array(totalLen);
+  let writePos = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    merged.set(chunks[i], writePos);
+    writePos += chunks[i].length;
+  }
+
+  // Remove DC offset common on USB webcam microphones
+  let sum = 0;
+  for (let i = 0; i < merged.length; i += 1) {
+    sum += merged[i];
+  }
+  const dcOffset = sum / merged.length;
+  let globalPeak = 0;
+  for (let i = 0; i < merged.length; i += 1) {
+    const centered = merged[i] - dcOffset;
+    merged[i] = centered;
+    const abs = Math.abs(centered);
+    if (abs > globalPeak) globalPeak = abs;
+  }
+  if (globalPeak < 0.002) {
+    return null;
+  }
+
+  // Trim excess leading/trailing silence while preserving 160ms pre-pad & 180ms post-pad
+  const frameSamples = Math.max(128, Math.floor(inputSampleRate * 0.02));
+  const trimGate = Math.max(0.004, globalPeak * 0.09);
+  let startSample = 0;
+  let endSample = merged.length;
+
+  for (let pos = 0; pos < merged.length; pos += frameSamples) {
+    const stop = Math.min(merged.length, pos + frameSamples);
+    let sq = 0;
+    for (let j = pos; j < stop; j += 1) sq += merged[j] * merged[j];
+    const rms = Math.sqrt(sq / (stop - pos));
+    if (rms >= trimGate) {
+      startSample = Math.max(0, pos - Math.floor(inputSampleRate * 0.16));
+      break;
+    }
+  }
+  for (let pos = merged.length; pos > startSample; pos -= frameSamples) {
+    const begin = Math.max(startSample, pos - frameSamples);
+    let sq = 0;
+    for (let j = begin; j < pos; j += 1) sq += merged[j] * merged[j];
+    const rms = Math.sqrt(sq / (pos - begin));
+    if (rms >= trimGate) {
+      endSample = Math.min(merged.length, pos + Math.floor(inputSampleRate * 0.18));
+      break;
+    }
+  }
+
+  const trimmed = merged.subarray(startSample, endSample);
+  if (trimmed.length < Math.floor(inputSampleRate * 0.18)) {
+    return null;
+  }
+
+  // Resample to 16 kHz mono with anti-aliased averaging / linear interpolation
+  const targetRate = 16000;
+  const ratio = inputSampleRate / targetRate;
+  const targetLen = Math.max(1, Math.floor(trimmed.length / ratio));
+  const resampled = new Float32Array(targetLen);
+  if (ratio > 1.05) {
+    for (let i = 0; i < targetLen; i += 1) {
+      const srcStart = Math.floor(i * ratio);
+      const srcEnd = Math.min(trimmed.length, Math.max(srcStart + 1, Math.floor((i + 1) * ratio)));
+      let acc = 0;
+      for (let j = srcStart; j < srcEnd; j += 1) acc += trimmed[j];
+      resampled[i] = acc / (srcEnd - srcStart);
+    }
+  } else {
+    for (let i = 0; i < targetLen; i += 1) {
+      const idx = i * ratio;
+      const i0 = Math.floor(idx);
+      const i1 = Math.min(trimmed.length - 1, i0 + 1);
+      const frac = idx - i0;
+      resampled[i] = trimmed[i0] * (1 - frac) + trimmed[i1] * frac;
+    }
+  }
+
+  // Compute peak & active RMS on resampled clip for soft-knee speech loudness normalization
+  let peak = 0;
+  let activeSq = 0;
+  let activeCount = 0;
+  for (let i = 0; i < resampled.length; i += 1) {
+    const a = Math.abs(resampled[i]);
+    if (a > peak) peak = a;
+    if (a > globalPeak * 0.12) {
+      activeSq += resampled[i] * resampled[i];
+      activeCount += 1;
+    }
+  }
+  const activeRms = activeCount > 0 ? Math.sqrt(activeSq / activeCount) : peak * 0.35;
+  const gainFromRms = activeRms > 0.001 ? 0.2 / activeRms : 1;
+  const gainFromPeak = peak > 0.001 ? 0.9 / peak : 1;
+  const targetGain = Math.max(1, Math.min(maxDigitalBoost, Math.min(gainFromRms, gainFromPeak * 1.45)));
+
+  // Apply gain with gentle tanh soft-limiter + 120ms clean silence lead-in/lead-out for SAPI/Whisper/Gemini
+  const padSamples = Math.floor(targetRate * 0.12);
+  const finalSamples = new Float32Array(padSamples + resampled.length + padSamples);
+  const fadeLen = Math.min(160, Math.floor(resampled.length * 0.1));
+  for (let i = 0; i < resampled.length; i += 1) {
+    let env = 1;
+    if (i < fadeLen) env = i / fadeLen;
+    else if (i > resampled.length - fadeLen) env = (resampled.length - i) / fadeLen;
+    const boosted = resampled[i] * targetGain * env;
+    // Soft-clip above 0.85 so plosives stay clear and never harshly clip
+    finalSamples[padSamples + i] = Math.abs(boosted) > 0.85 ? Math.tanh(boosted) : boosted;
+  }
+
+  return {
+    blob: encodePcm16MonoWav(finalSamples, targetRate),
+    durationSec: finalSamples.length / targetRate,
+    peakBefore: globalPeak,
+  };
 }
 
 export function useVoiceCommandListener({
@@ -1004,6 +1165,24 @@ export function useVoiceCommandListener({
   const [lastUnmatchedTranscript, setLastUnmatchedTranscript] = useState('');
   const [lastUnmatchedAt, setLastUnmatchedAt] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [micLevel, setMicLevel] = useState(0);
+  const [inputDevices, setInputDevices] = useState<VoiceAudioInputDevice[]>([]);
+  const [sensitivity, setSensitivityState] = useState<VoiceMicSensitivity>(() => {
+    try {
+      const saved = window.localStorage.getItem(VOICE_SENSITIVITY_STORAGE_KEY);
+      if (saved === 'standard' || saved === 'far_field' || saved === 'boost') return saved;
+      return 'far_field';
+    } catch {
+      return 'far_field';
+    }
+  });
+  const [selectedDeviceId, setSelectedDeviceIdState] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(VOICE_DEVICE_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   // Default Duck Audio to ON so loud speakers don't drown out spoken song names
   const [duckAudioWhileListening, setDuckAudioWhileListeningState] = useState<boolean>(() => {
     try {
@@ -1013,6 +1192,37 @@ export function useVoiceCommandListener({
       return true;
     }
   });
+
+  const sensitivityRef = useRef<VoiceMicSensitivity>(sensitivity);
+  sensitivityRef.current = sensitivity;
+  const selectedDeviceIdRef = useRef<string>(selectedDeviceId);
+  selectedDeviceIdRef.current = selectedDeviceId;
+  const cloudPreampGainRef = useRef<GainNode | null>(null);
+
+  const setSensitivity = useCallback((level: VoiceMicSensitivity) => {
+    sensitivityRef.current = level;
+    setSensitivityState(level);
+    try {
+      window.localStorage.setItem(VOICE_SENSITIVITY_STORAGE_KEY, level);
+    } catch {
+      // ignore
+    }
+    const gainNode = cloudPreampGainRef.current;
+    if (gainNode) {
+      gainNode.gain.value = SENSITIVITY_PROFILES[level].preampGain;
+    }
+  }, []);
+
+  const setSelectedDeviceId = useCallback((deviceId: string) => {
+    selectedDeviceIdRef.current = deviceId;
+    setSelectedDeviceIdState(deviceId);
+    try {
+      if (deviceId) window.localStorage.setItem(VOICE_DEVICE_STORAGE_KEY, deviceId);
+      else window.localStorage.removeItem(VOICE_DEVICE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const setDuckAudioWhileListening = useCallback((duck: boolean) => {
     setDuckAudioWhileListeningState(duck);
@@ -1040,9 +1250,10 @@ export function useVoiceCommandListener({
   onBeforeStartRef.current = onBeforeStart;
   onStatusNoticeRef.current = onStatusNotice;
 
-  // Cloud Mic fallback refs (getUserMedia + Web Audio VAD + MediaRecorder -> /api/voice/transcribe)
+  // Cloud Mic fallback refs (getUserMedia + Web Audio vocal conditioning + pre-roll PCM capture)
   const cloudStreamRef = useRef<MediaStream | null>(null);
   const cloudAudioCtxRef = useRef<AudioContext | null>(null);
+  const cloudProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const cloudVadTimerRef = useRef<number | null>(null);
   const cloudRecorderRef = useRef<MediaRecorder | null>(null);
   const cloudFetchAbortRef = useRef<AbortController | null>(null);
@@ -1097,6 +1308,17 @@ export function useVoiceCommandListener({
       cloudFetchAbortRef.current = null;
     }
     cloudTranscribingRef.current = false;
+    cloudPreampGainRef.current = null;
+    const proc = cloudProcessorRef.current;
+    cloudProcessorRef.current = null;
+    if (proc) {
+      proc.onaudioprocess = null;
+      try {
+        proc.disconnect();
+      } catch {
+        // ignore
+      }
+    }
     const rec = cloudRecorderRef.current;
     cloudRecorderRef.current = null;
     if (rec) {
@@ -1125,6 +1347,7 @@ export function useVoiceCommandListener({
         }
       });
     }
+    setMicLevel(0);
   }, []);
 
   const stopBrowserRecognition = useCallback(() => {
@@ -1156,6 +1379,7 @@ export function useVoiceCommandListener({
     stopCloudMicResources();
     setListening(false);
     setInterimTranscript('');
+    setMicLevel(0);
   }, [clearInterimTimer, clearRestartTimer, stopBrowserRecognition, stopCloudMicResources]);
 
   const startCloudMicSession = useCallback(
@@ -1179,29 +1403,54 @@ export function useVoiceCommandListener({
       setEngineMode('cloud');
       setError(null);
 
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: { ideal: 1 },
+      };
+      const preferredDevice = selectedDeviceIdRef.current.trim();
+      if (preferredDevice) {
+        audioConstraints.deviceId = { ideal: preferredDevice };
+      }
+
       let stream: MediaStream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       } catch (err) {
-        if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
-        const name = err instanceof Error ? err.name : '';
-        const msg =
-          name === 'NotAllowedError' || name === 'PermissionDeniedError'
-            ? 'Microphone access was blocked. Allow microphone permissions in your browser to use voice commands.'
-            : name === 'NotFoundError' || name === 'DevicesNotFoundError'
-              ? 'No microphone detected on this device.'
-              : 'Could not open your microphone. Check browser audio permissions and try again.';
-        setError(msg);
-        onStatusNoticeRef.current?.(msg, 'warning');
-        shouldListenRef.current = false;
-        setListening(false);
-        return;
+        // Retry with default microphone if the previously saved device was unplugged
+        if (preferredDevice) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+                channelCount: { ideal: 1 },
+              },
+            });
+          } catch (retryErr) {
+            err = retryErr;
+            stream = null as unknown as MediaStream;
+          }
+        } else {
+          stream = null as unknown as MediaStream;
+        }
+        if (!stream) {
+          if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+          const name = err instanceof Error ? err.name : '';
+          const msg =
+            name === 'NotAllowedError' || name === 'PermissionDeniedError'
+              ? 'Microphone access was blocked. Allow microphone permissions in your browser to use voice commands.'
+              : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+                ? 'No microphone detected on this device.'
+                : 'Could not open your microphone. Check browser audio permissions and try again.';
+          setError(msg);
+          onStatusNoticeRef.current?.(msg, 'warning');
+          shouldListenRef.current = false;
+          setListening(false);
+          return;
+        }
       }
 
       if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) {
@@ -1209,12 +1458,29 @@ export function useVoiceCommandListener({
         return;
       }
 
+      // Refresh available microphone device list now that permission is granted
+      if (typeof navigator.mediaDevices?.enumerateDevices === 'function') {
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((devices) => {
+            if (cloudSessionIdRef.current !== sessionId) return;
+            const mics = devices
+              .filter((d) => d.kind === 'audioinput')
+              .map((d, idx) => ({
+                deviceId: d.deviceId,
+                label: d.label?.trim() || `Microphone ${idx + 1}`,
+              }));
+            setInputDevices(mics);
+          })
+          .catch(() => {});
+      }
+
       cloudStreamRef.current = stream;
       setListening(true);
       setError(null);
       if (notifySwitch) {
         onStatusNoticeRef.current?.(
-          'Switched to built-in Cloud Mic — speak any command clearly.',
+          'Switched to built-in Camera/Far-Field Voice Mic — speak any command at normal volume.',
           'info'
         );
       }
@@ -1237,34 +1503,94 @@ export function useVoiceCommandListener({
         void audioCtx.resume().catch(() => {});
       }
 
+      // Camera / far-field vocal conditioning DSP chain:
+      // 1) High-pass 110 Hz (removes desk rumble, AC hum, PC fan drone, sub-bass speaker bleed)
+      // 2) Presence peaking EQ +4.5 dB @ 2.6 kHz (sharpens consonants s/t/k/p/sh blurred by webcam mics)
+      // 3) Low-pass 7.2 kHz (strips high-frequency camera hiss)
+      // 4) Preamp gain (auto-scaled by Mic Sensitivity profile)
+      // 5) Gentle vocal compressor (levels quiet far-field speech without clipping loud words)
       const source = audioCtx.createMediaStreamSource(stream);
+      const highpass = audioCtx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 110;
+      highpass.Q.value = 0.707;
+
+      const presence = audioCtx.createBiquadFilter();
+      presence.type = 'peaking';
+      presence.frequency.value = 2600;
+      presence.Q.value = 1.0;
+      presence.gain.value = 4.5;
+
+      const lowpass = audioCtx.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.value = 7200;
+      lowpass.Q.value = 0.707;
+
+      const preampGain = audioCtx.createGain();
+      preampGain.gain.value = SENSITIVITY_PROFILES[sensitivityRef.current].preampGain;
+      cloudPreampGainRef.current = preampGain;
+
+      const compressor = audioCtx.createDynamicsCompressor();
+      compressor.threshold.value = -26;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 4;
+      compressor.attack.value = 0.004;
+      compressor.release.value = 0.14;
+
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 1024;
-      source.connect(analyser);
-      const waveBuf = new Uint8Array(analyser.fftSize);
+      analyser.smoothingTimeConstant = 0.25;
 
-      const chosenMime = pickSupportedRecorderMime();
-      const MIN_TRANSCRIBE_COOLDOWN_MS = 2200;
+      // Continuous conditioned PCM ring buffer with ~500ms pre-roll so the opening syllable is NEVER clipped
+      const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+      cloudProcessorRef.current = processor;
+      const muteSink = audioCtx.createGain();
+      muteSink.gain.value = 0;
+
+      source.connect(highpass);
+      highpass.connect(presence);
+      presence.connect(lowpass);
+      lowpass.connect(preampGain);
+      preampGain.connect(compressor);
+      compressor.connect(analyser);
+      compressor.connect(processor);
+      processor.connect(muteSink);
+      muteSink.connect(audioCtx.destination);
+
+      const freqBuf = new Uint8Array(analyser.frequencyBinCount);
+      const sampleRate = audioCtx.sampleRate || 48000;
+      const binHz = sampleRate / analyser.fftSize;
+      const voiceLowBin = Math.max(1, Math.floor(280 / binHz));
+      const voiceHighBin = Math.min(freqBuf.length - 1, Math.ceil(3600 / binHz));
+
+      const preRollMaxSamples = Math.floor(sampleRate * 0.52);
+      const preRollQueue: Float32Array[] = [];
+      let preRollSamples = 0;
+      let capturedFrames: Float32Array[] = [];
+
+      const MIN_TRANSCRIBE_COOLDOWN_MS = 950;
       const IDLE_AUTO_STOP_MS = 180_000;
-      let noiseFloor = 0.015;
+      let noiseFloor = 0.008;
       let speechActive = false;
-      let sustainedLoudFrames = 0;
+      let sustainedVoiceFrames = 0;
       let speechStartedAt = 0;
       let lastVoiceAt = 0;
       let lastRequestAt = 0;
       let nextAllowedCaptureAt = 0;
       let consecutiveEmptyCount = 0;
       let lastMatchedOrSpokenAt = Date.now();
-      let chunks: Blob[] = [];
+      let lastMeterUpdateAt = 0;
 
-      const finalizeUtterance = (recordedChunks: Blob[], mimeUsed: string) => {
+      const finalizeUtterance = (pcmChunks: Float32Array[]) => {
         if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
-        if (recordedChunks.length === 0) {
+        if (pcmChunks.length === 0) {
           setInterimTranscript('');
           return;
         }
-        const clip = new Blob(recordedChunks, { type: mimeUsed || 'audio/webm' });
-        if (clip.size < 2200) {
+
+        const profile = SENSITIVITY_PROFILES[sensitivityRef.current];
+        const normalized = buildNormalizedWav16kBlob(pcmChunks, sampleRate, profile.maxDigitalBoost);
+        if (!normalized || normalized.durationSec < 0.35) {
           setInterimTranscript('');
           return;
         }
@@ -1284,13 +1610,10 @@ export function useVoiceCommandListener({
           cloudFetchAbortRef.current = controller;
           try {
             const inTauri = isTauriRuntime();
-            const wavConverted = inTauri ? await convertClipToWav16kBase64(clip, audioCtx) : null;
-            const base64 = wavConverted ? wavConverted.base64 : await blobToBase64(clip);
+            const base64 = await blobToBase64(normalized.blob);
             if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
 
-            const clipMimeType = wavConverted
-              ? wavConverted.mimeType
-              : clip.type || mimeUsed || 'audio/webm';
+            const clipMimeType = 'audio/wav';
             const endpoints = getVoiceTranscribeEndpoints();
             const hostedEndpoint = endpoints.find((url) => /^https?:\/\//i.test(url));
             let finalData: { transcript?: string; error?: string } | null = null;
@@ -1430,17 +1753,20 @@ export function useVoiceCommandListener({
                 setLastUnmatchedAt(Date.now());
               }
             } else {
-              // Ambient noise or music bleed triggered a clip with no human speech — raise floor & back off
+              // Gentle backoff on non-speech noise triggers so quiet spoken commands aren't locked out
               consecutiveEmptyCount += 1;
-              noiseFloor = Math.min(0.06, noiseFloor * 1.25 + 0.004);
-              const backoffMs = Math.min(12_000, MIN_TRANSCRIBE_COOLDOWN_MS * Math.pow(2, consecutiveEmptyCount - 1));
+              noiseFloor = Math.min(0.032, noiseFloor * 1.12 + 0.0015);
+              const backoffMs = Math.min(
+                4500,
+                MIN_TRANSCRIBE_COOLDOWN_MS + consecutiveEmptyCount * 650
+              );
               nextAllowedCaptureAt = Date.now() + backoffMs;
             }
           } catch (err) {
             if (controller.signal.aborted) return;
             if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
             setInterimTranscript('');
-            nextAllowedCaptureAt = Date.now() + 5000;
+            nextAllowedCaptureAt = Date.now() + 3500;
             const msg = err instanceof Error ? err.message : 'Could not transcribe voice command.';
             setError(msg);
           } finally {
@@ -1452,74 +1778,44 @@ export function useVoiceCommandListener({
         })();
       };
 
-      const startClip = () => {
-        if (!cloudStreamRef.current || cloudRecorderRef.current) return;
-        chunks = [];
-        let recorder: MediaRecorder;
-        try {
-          recorder = chosenMime
-            ? new MediaRecorder(cloudStreamRef.current, {
-                mimeType: chosenMime,
-                audioBitsPerSecond: 32000,
-              })
-            : new MediaRecorder(cloudStreamRef.current, { audioBitsPerSecond: 32000 });
-        } catch {
-          recorder = chosenMime
-            ? new MediaRecorder(cloudStreamRef.current, { mimeType: chosenMime })
-            : new MediaRecorder(cloudStreamRef.current);
-        }
-        const activeMime = recorder.mimeType || chosenMime || 'audio/webm';
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) {
-            chunks.push(ev.data);
-          }
-        };
-        recorder.onstop = () => {
-          if (cloudRecorderRef.current === recorder) {
-            cloudRecorderRef.current = null;
-          }
-          const captured = chunks;
-          chunks = [];
-          finalizeUtterance(captured, activeMime);
-        };
-        recorder.onerror = () => {
-          if (cloudRecorderRef.current === recorder) {
-            cloudRecorderRef.current = null;
-          }
-          chunks = [];
-          speechActive = false;
-          setInterimTranscript('');
-        };
-        cloudRecorderRef.current = recorder;
-        try {
-          recorder.start(250);
-          speechActive = true;
-          sustainedLoudFrames = 0;
-          speechStartedAt = Date.now();
-          lastVoiceAt = speechStartedAt;
-          setInterimTranscript('Hearing you…');
-        } catch {
-          cloudRecorderRef.current = null;
-          speechActive = false;
-        }
+      const startCaptureWithPreRoll = (now: number) => {
+        capturedFrames = preRollQueue.slice();
+        preRollQueue.length = 0;
+        preRollSamples = 0;
+        speechActive = true;
+        sustainedVoiceFrames = 0;
+        speechStartedAt = now;
+        lastVoiceAt = now;
+        setInterimTranscript('Hearing you…');
       };
 
-      const stopClip = () => {
+      const stopCaptureAndTranscribe = () => {
         speechActive = false;
-        sustainedLoudFrames = 0;
-        const recorder = cloudRecorderRef.current;
-        if (recorder && recorder.state !== 'inactive') {
-          try {
-            recorder.stop();
-          } catch {
-            cloudRecorderRef.current = null;
-          }
-        }
+        sustainedVoiceFrames = 0;
+        const collected = capturedFrames;
+        capturedFrames = [];
+        finalizeUtterance(collected);
       };
 
-      cloudVadTimerRef.current = window.setInterval(() => {
+      processor.onaudioprocess = (ev) => {
         if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(input.length);
+        copy.set(input);
+
+        let sq = 0;
+        for (let i = 0; i < copy.length; i += 1) {
+          sq += copy[i] * copy[i];
+        }
+        const rms = Math.sqrt(sq / copy.length);
+
         const now = Date.now();
+        if (now - lastMeterUpdateAt >= 85) {
+          lastMeterUpdateAt = now;
+          const visual = Math.min(1, Math.pow(rms / 0.14, 0.65));
+          setMicLevel(visual < 0.04 ? 0 : visual);
+        }
+
         if (!speechActive && !cloudTranscribingRef.current && now - lastMatchedOrSpokenAt >= IDLE_AUTO_STOP_MS) {
           shouldListenRef.current = false;
           stopCloudMicResources();
@@ -1529,39 +1825,62 @@ export function useVoiceCommandListener({
           return;
         }
 
-        analyser.getByteTimeDomainData(waveBuf);
-        let sq = 0;
-        for (let i = 0; i < waveBuf.length; i++) {
-          const v = (waveBuf[i] - 128) / 128;
-          sq += v * v;
+        // Measure speech-formant band (280 Hz – 3600 Hz) energy so low rumble/fan drone doesn't mask quiet speech
+        analyser.getByteFrequencyData(freqBuf);
+        let voiceBinSum = 0;
+        for (let b = voiceLowBin; b <= voiceHighBin; b += 1) {
+          voiceBinSum += freqBuf[b];
         }
-        const rms = Math.sqrt(sq / waveBuf.length);
+        const voiceBandAvg = voiceBinSum / Math.max(1, voiceHighBin - voiceLowBin + 1) / 255;
+
+        const profile = SENSITIVITY_PROFILES[sensitivityRef.current];
 
         if (!speechActive) {
-          // Gently adapt ambient noise floor while quiet
-          noiseFloor = noiseFloor * 0.92 + Math.min(rms, 0.05) * 0.08;
-          const startThreshold = Math.max(0.026, Math.min(0.095, noiseFloor * 2.6));
-          if (!cloudTranscribingRef.current && now >= nextAllowedCaptureAt && rms >= startThreshold) {
-            sustainedLoudFrames += 1;
-            // Require ~195ms (3 frames) of sustained vocal energy so clicks/drum hits never send requests
-            if (sustainedLoudFrames >= 3) {
-              startClip();
+          // Maintain rolling ~500ms pre-roll buffer while waiting for speech
+          preRollQueue.push(copy);
+          preRollSamples += copy.length;
+          while (preRollSamples > preRollMaxSamples && preRollQueue.length > 1) {
+            const dropped = preRollQueue.shift();
+            if (dropped) preRollSamples -= dropped.length;
+          }
+
+          // Gently track room noise floor (capped low so a sudden bump never blocks quiet speech)
+          const cappedRms = Math.min(rms, 0.032);
+          noiseFloor = noiseFloor * 0.94 + cappedRms * 0.06;
+
+          const startThreshold = Math.max(
+            profile.startFloor,
+            Math.min(profile.startCeiling, noiseFloor * profile.noiseRatio)
+          );
+          const hasVocalPresence = voiceBandAvg >= 0.035 || rms >= startThreshold * 1.35;
+
+          if (
+            !cloudTranscribingRef.current &&
+            now >= nextAllowedCaptureAt &&
+            rms >= startThreshold &&
+            hasVocalPresence
+          ) {
+            sustainedVoiceFrames += 1;
+            // ~85ms (2 frames @ 2048 samples) confirms speech; 500ms pre-roll guarantees 0ms clipped!
+            if (sustainedVoiceFrames >= 2) {
+              startCaptureWithPreRoll(now);
             }
           } else {
-            sustainedLoudFrames = 0;
+            sustainedVoiceFrames = 0;
           }
         } else {
-          const sustainThreshold = Math.max(0.016, noiseFloor * 1.75);
-          if (rms >= sustainThreshold) {
+          capturedFrames.push(copy);
+          const sustainThreshold = Math.max(profile.sustainFloor, noiseFloor * profile.sustainRatio);
+          if (rms >= sustainThreshold || voiceBandAvg >= 0.045) {
             lastVoiceAt = now;
           }
           const elapsed = now - speechStartedAt;
           const silenceFor = now - lastVoiceAt;
-          if ((elapsed >= 480 && silenceFor >= 880) || elapsed >= 6500) {
-            stopClip();
+          if ((elapsed >= 320 && silenceFor >= 720) || elapsed >= 7500) {
+            stopCaptureAndTranscribe();
           }
         }
-      }, 65);
+      };
     },
     [clearInterimTimer, clearRestartTimer, dispatchParsed, stopBrowserRecognition, stopCloudMicResources]
   );
@@ -1769,6 +2088,12 @@ export function useVoiceCommandListener({
     startSession();
   }, [language, startSession]);
 
+  // If the user switches input microphone while listening in Cloud/Camera Mic mode, reconnect cleanly
+  useEffect(() => {
+    if (!shouldListenRef.current || !preferCloudMicRef.current) return;
+    void startCloudMicSession(false);
+  }, [selectedDeviceId, startCloudMicSession]);
+
   useEffect(() => {
     return () => {
       stopListening();
@@ -1797,6 +2122,12 @@ export function useVoiceCommandListener({
     lastUnmatchedTranscript,
     lastUnmatchedAt,
     error,
+    micLevel,
+    sensitivity,
+    setSensitivity,
+    inputDevices,
+    selectedDeviceId,
+    setSelectedDeviceId,
     duckAudioWhileListening,
     setDuckAudioWhileListening,
     startListening,

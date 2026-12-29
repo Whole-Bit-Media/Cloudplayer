@@ -110,6 +110,7 @@ import {
   ViewportFormatShowcase,
 } from './components/ViewportFormatShowcase';
 import { WindowEdgeSnapper } from './components/WindowEdgeSnapper';
+import { GlassEdgeAccessRails } from './components/GlassEdgeAccessRails';
 import { BottomPartiHoverTab } from './components/BottomPartiHoverTab';
 import { VoiceCommandButton, VoiceCommandHud } from './components/VoiceCommandControl';
 import {
@@ -1474,7 +1475,7 @@ export default function App() {
   const collectGlassInteractiveRects = useCallback((): GlassInteractiveRect[] => {
     if (typeof document === 'undefined') return [];
     const nodes = document.querySelectorAll<HTMLElement>(
-      '[data-glass-interactive="true"], [data-glass-unlock-hud="true"], [data-queue-context-menu="true"], [data-selection-context-menu="true"], [data-sonic-chooser-menu="true"], .fazer-chameleon-panel, [role="dialog"]'
+      '[data-glass-interactive="true"], [data-glass-unlock-hud="true"], [data-glass-edge-rail="true"], [data-window-edge-rail="true"], [data-queue-context-menu="true"], [data-selection-context-menu="true"], [data-sonic-chooser-menu="true"], .fazer-chameleon-panel, [role="dialog"]'
     );
     const rects: GlassInteractiveRect[] = [];
     nodes.forEach((el) => {
@@ -5907,16 +5908,49 @@ export default function App() {
     }
   }, [compactChameleon, activeTab]);
 
-  const handleToggleLibraryLayout = () => {
-    setLibraryViewLayout((prev) => {
-      const next = prev === 'classic' ? 'split' : 'classic';
+  const handleSelectLibraryLayout = useCallback(
+    (layout: 'classic' | 'split', exitCompactAndUnlock = false) => {
+      setLibraryViewLayout(layout);
       try {
-        localStorage.setItem('fazer_library_layout_v1', next);
+        localStorage.setItem('fazer_library_layout_v1', layout);
       } catch {
         // Ignore storage quota errors
       }
-      return next;
-    });
+      if (exitCompactAndUnlock) {
+        const patch: Partial<SocialUserSettings> = {};
+        if (socialSettings.chameleonCompact) {
+          patch.chameleonCompact = false;
+        }
+        if (socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough) {
+          patch.chameleonClickThrough = false;
+        }
+        if (Object.keys(patch).length > 0) {
+          handleUpdateSocialSettings(patch);
+        }
+        showNotice(
+          layout === 'classic'
+            ? 'Switched to Classic layout — UI unlocked to configure'
+            : 'Switched to Split layout — UI unlocked to configure'
+        );
+      } else {
+        showNotice(layout === 'classic' ? 'Switched to Classic layout' : 'Switched to Split layout');
+      }
+    },
+    [
+      socialSettings.chameleonCompact,
+      socialSettings.chameleonEnabled,
+      socialSettings.chameleonClickThrough,
+      handleUpdateSocialSettings,
+      showNotice,
+    ]
+  );
+
+  const handleToggleLibraryLayout = () => {
+    const next: 'classic' | 'split' = libraryViewLayout === 'classic' ? 'split' : 'classic';
+    handleSelectLibraryLayout(
+      next,
+      Boolean(socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough)
+    );
   };
 
   const handlePullGlassFullscreen = useCallback(
@@ -6853,117 +6887,123 @@ export default function App() {
             onGoToAlbum={(t) => handleGoToTrackAlbum(t)}
           />
 
-          <button
-            type="button"
-            onClick={handleToggleLibraryLayout}
-            className={`hidden lg:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              libraryViewLayout === 'split'
-                ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
-                : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
-            }`}
-            title={
-              libraryViewLayout === 'classic'
-                ? 'Switch to Split-Apart Area List viewtype (keeps adaptive video-to-ad behavior)'
-                : 'Return to Classic viewtype (keeps adaptive video-to-ad behavior)'
-            }
-          >
-            <LayoutPanelLeft className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">
-              {libraryViewLayout === 'classic'
-                ? translateUi(socialSettings.uiLanguage ?? 'en', 'header.classic')
-                : translateUi(socialSettings.uiLanguage ?? 'en', 'header.split')}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const nextChameleon = !socialSettings.chameleonEnabled;
-              if (nextChameleon) {
-                requestGlassBrowserFullscreen();
-              }
-              handleUpdateSocialSettings({
-                chameleonEnabled: nextChameleon,
-                chameleonCompact: false,
-                ...(nextChameleon ? { chameleonClickThrough: true } : {}),
-              });
-            }}
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              socialSettings.chameleonEnabled
-                ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
-                : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
-            }`}
-            title="Toggle Chameleon translucent desktop mode (Click-Through turns on by default)"
-          >
-            <Eye className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">
-              {translateUi(socialSettings.uiLanguage ?? 'en', 'header.chameleon')}
-            </span>
-          </button>
-
-          <button
-            type="button"
+          <div
+            data-glass-interactive="true"
             data-glass-unlock-hud="true"
-            onClick={() => {
-              const next = !socialSettings.chameleonClickThrough;
-              handleUpdateSocialSettings({ chameleonClickThrough: next });
-              showNotice(
-                next
-                  ? socialSettings.chameleonEnabled
-                    ? 'Pass-Through ON — open glass clicks pass below (saved · Alt+Shift+G to toggle)'
-                    : 'Pass-Through saved ON — will engage automatically whenever you enter Glass mode'
-                  : 'Pass-Through OFF (saved)'
-              );
-            }}
-            className={`hidden lg:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough
-                ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.22)]'
-                : socialSettings.chameleonClickThrough
-                  ? 'bg-cyan-500/10 border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/15'
+            className="inline-flex items-center gap-1.5 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={handleToggleLibraryLayout}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                libraryViewLayout === 'split'
+                  ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
                   : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
-            }`}
-            title={
-              socialSettings.chameleonClickThrough
-                ? socialSettings.chameleonEnabled
-                  ? 'Pass-Through is ON & saved — clicking open glass passes through to apps below (Alt+Shift+G)'
-                  : 'Pass-Through is saved ON — activates automatically when entering Chameleon Glass'
-                : 'Enable Pass-Through in Chameleon Glass mode (saved across sessions · Alt+Shift+G)'
-            }
-            aria-pressed={socialSettings.chameleonClickThrough}
-          >
-            <MousePointerClick className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">
-              {socialSettings.chameleonClickThrough
-                ? translateUi(socialSettings.uiLanguage ?? 'en', 'header.passThruOn')
-                : translateUi(socialSettings.uiLanguage ?? 'en', 'header.passThru')}
-            </span>
-          </button>
+              }`}
+              title={
+                libraryViewLayout === 'classic'
+                  ? 'Classic layout — click to switch to Split layout (stays clickable even in Pass-Through)'
+                  : 'Split layout — click to return to Classic layout (stays clickable even in Pass-Through)'
+              }
+            >
+              <LayoutPanelLeft className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">
+                {libraryViewLayout === 'classic'
+                  ? translateUi(socialSettings.uiLanguage ?? 'en', 'header.classic')
+                  : translateUi(socialSettings.uiLanguage ?? 'en', 'header.split')}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            onClick={handleEnterReducedChameleon}
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
-              compactChameleon
-                ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
-                : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
-            }`}
-            title="Reduced Chameleon Mode: two movable opposite-side panels (Queue/Jam + Users/Ad) or single movable Visualizer/Images/Video stage. Double-click to return to Full UI."
-          >
-            <Columns2 className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">
-              {translateUi(socialSettings.uiLanguage ?? 'en', 'header.dualHud')}
-            </span>
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                const nextChameleon = !socialSettings.chameleonEnabled;
+                if (nextChameleon) {
+                  requestGlassBrowserFullscreen();
+                }
+                handleUpdateSocialSettings({
+                  chameleonEnabled: nextChameleon,
+                  chameleonCompact: false,
+                  ...(nextChameleon ? { chameleonClickThrough: true } : {}),
+                });
+              }}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                socialSettings.chameleonEnabled
+                  ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                  : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+              }`}
+              title="Toggle Chameleon translucent desktop mode (Click-Through turns on by default)"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">
+                {translateUi(socialSettings.uiLanguage ?? 'en', 'header.chameleon')}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
-            title={translateUi(socialSettings.uiLanguage ?? 'en', 'header.settings')}
-            aria-label={translateUi(socialSettings.uiLanguage ?? 'en', 'header.settings')}
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
+            <button
+              type="button"
+              data-glass-unlock-hud="true"
+              onClick={() => {
+                const next = !socialSettings.chameleonClickThrough;
+                handleUpdateSocialSettings({ chameleonClickThrough: next });
+                showNotice(
+                  next
+                    ? socialSettings.chameleonEnabled
+                      ? 'Pass-Through ON — open glass clicks pass below (hover any edge or Alt+Shift+G to reach UI)'
+                      : 'Pass-Through saved ON — will engage automatically whenever you enter Glass mode'
+                    : 'Pass-Through OFF (saved)'
+                );
+              }}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough
+                  ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 shadow-[0_0_12px_rgba(34,211,238,0.22)]'
+                  : socialSettings.chameleonClickThrough
+                    ? 'bg-cyan-500/10 border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/15'
+                    : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+              }`}
+              title={
+                socialSettings.chameleonClickThrough
+                  ? socialSettings.chameleonEnabled
+                    ? 'Pass-Through is ON & saved — hover any window edge or press Alt+Shift+G to reach UI'
+                    : 'Pass-Through is saved ON — activates automatically when entering Chameleon Glass'
+                  : 'Enable Pass-Through in Chameleon Glass mode (saved across sessions · Alt+Shift+G)'
+              }
+              aria-pressed={socialSettings.chameleonClickThrough}
+            >
+              <MousePointerClick className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">
+                {socialSettings.chameleonClickThrough
+                  ? translateUi(socialSettings.uiLanguage ?? 'en', 'header.passThruOn')
+                  : translateUi(socialSettings.uiLanguage ?? 'en', 'header.passThru')}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleEnterReducedChameleon}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                compactChameleon
+                  ? 'bg-[#E08E45]/15 border-[#E08E45]/60 text-[#E08E45]'
+                  : 'bg-[#171A21] border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6]'
+              }`}
+              title="Reduced Chameleon Mode: two movable opposite-side panels (Queue/Jam + Users/Ad) or single movable Visualizer/Images/Video stage. Double-click to return to Full UI."
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span className="hidden 2xl:inline">
+                {translateUi(socialSettings.uiLanguage ?? 'en', 'header.dualHud')}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 p-2 rounded-lg bg-[#171A21] border border-white/[0.08] text-[#9CA3AF] hover:text-[#F3F4F6] transition-colors"
+              title={translateUi(socialSettings.uiLanguage ?? 'en', 'header.settings')}
+              aria-label={translateUi(socialSettings.uiLanguage ?? 'en', 'header.settings')}
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
           {!IS_TAURI_DESKTOP ? (
             <button
@@ -9320,6 +9360,9 @@ export default function App() {
           onStageVideoModeChange={setMinimalStageOwnsVideo}
           onPullGlassFullscreen={() => handlePullGlassFullscreen()}
           fullscreenPullToken={glassFullscreenPullToken}
+          libraryViewLayout={libraryViewLayout}
+          onSelectLayout={handleSelectLibraryLayout}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
 
@@ -9436,12 +9479,35 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() =>
+                  handleSelectLibraryLayout(
+                    libraryViewLayout === 'classic' ? 'split' : 'classic',
+                    true
+                  )
+                }
+                className="px-2 py-0.5 rounded bg-white/[0.08] border border-white/15 text-[10px] font-semibold text-[#F3F4F6] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                title={`Currently ${libraryViewLayout === 'classic' ? 'Classic' : 'Split'} — click to switch layout and unlock UI`}
+              >
+                <LayoutPanelLeft className="w-3 h-3" />
+                <span>{libraryViewLayout === 'classic' ? 'Classic' : 'Split'}</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleEnterReducedChameleon}
                 className="px-2 py-0.5 rounded bg-[#E08E45]/20 border border-[#E08E45]/55 text-[10px] font-semibold text-[#F5CFA0] hover:bg-[#E08E45] hover:text-[#0B0C0E] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                 title="Reduce UI into movable opposite-side Dual Panels or single Stage window"
               >
                 <Columns2 className="w-3 h-3" />
                 <span>Dual HUD</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="p-1 rounded bg-white/[0.08] border border-white/15 text-[#D1D5DB] hover:bg-[#E08E45] hover:border-[#E08E45] hover:text-[#0B0C0E] transition-colors"
+                title="Open Settings to configure Chameleon, layouts, and audio"
+                aria-label="Open Settings"
+              >
+                <Settings className="w-3 h-3" />
               </button>
               <button
                 type="button"
@@ -11108,12 +11174,43 @@ export default function App() {
         blockedPrompt={voiceBlockedPrompt}
       />
 
-      {/* Window Edge-Snapping Zones (stays active in Parti mode; disabled only during native fullscreen or Chameleon glass) */}
+      {/* Window Edge-Snapping Zones (active in standard UI; GlassEdgeAccessRails takes over perimeter during Chameleon/Pass-Through) */}
       <WindowEdgeSnapper
         snapEdge={snapEdge}
         onChangeSnapEdge={setSnapEdge}
         onNotify={(msg) => showNotice(msg, 'info')}
         disabled={nativeFullscreen || socialSettings.chameleonEnabled}
+      />
+
+      {/* Interactive Perimeter Edge Access Rails & Slide-Out Dock (always reachable from all 4 window edges even in Pass-Through + Chameleon mode) */}
+      <GlassEdgeAccessRails
+        visible={!nativeFullscreen && socialSettings.chameleonEnabled}
+        socialSettings={socialSettings}
+        compactChameleon={compactChameleon}
+        libraryViewLayout={libraryViewLayout}
+        snapEdge={snapEdge}
+        currentTrackTitle={currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : null}
+        effectivePlaying={effectivePlaying}
+        onUpdateSocialSettings={handleUpdateSocialSettings}
+        onSelectLayout={handleSelectLibraryLayout}
+        onEnterDualHud={handleEnterReducedChameleon}
+        onEnterFullGlass={() => {
+          handleUpdateSocialSettings({ chameleonEnabled: true, chameleonCompact: false });
+        }}
+        onExitChameleon={handleExitChameleonToFullUi}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onTogglePlayPause={() => void player.togglePlayPause()}
+        onPrev={() => void player.prev()}
+        onNext={() => void player.next()}
+        onChangeSnapEdge={setSnapEdge}
+        onNotify={(msg) => showNotice(msg, 'info')}
+        onDockVisibilityChange={() => {
+          if (socialSettings.chameleonEnabled && socialSettings.chameleonClickThrough && isRunningInTauri()) {
+            window.requestAnimationFrame(() => {
+              void syncNativeGlassInteractiveRects(collectGlassInteractiveRects());
+            });
+          }
+        }}
       />
 
       {/* Bottom-Center Hover-Reveal Parti Tab (drops half-screen blind over upper UI so lower player stays interactive) */}

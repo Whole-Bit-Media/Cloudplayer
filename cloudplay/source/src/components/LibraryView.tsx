@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { translateUi, type UiLanguageCode } from '../i18n/translations';
 import {
   AlertCircle,
@@ -583,6 +584,14 @@ export function LibraryView({
   const [ytSearchAdding, setYtSearchAdding] = useState(false);
   const [searchDropdownOpen, setSearchDropdownOpen] = useState(false);
   const [searchHighlightIdx, setSearchHighlightIdx] = useState(0);
+  const [searchDropdownFilter, setSearchDropdownFilter] = useState<'all' | 'artists' | 'albums' | 'songs'>('all');
+  const [searchDropdownLayout, setSearchDropdownLayout] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+    isNarrow: boolean;
+  } | null>(null);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
   const [albumGenreMenuOpen, setAlbumGenreMenuOpen] = useState(false);
   const albumGenreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -751,11 +760,54 @@ export function LibraryView({
     if (searchQuery.trim().length > 0) {
       setSearchDropdownOpen(true);
       setSearchHighlightIdx(0);
+      setSearchDropdownFilter('all');
     } else {
       setSearchDropdownOpen(false);
       setSearchHighlightIdx(0);
+      setSearchDropdownFilter('all');
     }
   }, [searchQuery]);
+
+  // Keep the portal-mounted search results dropdown clamped cleanly inside the viewport
+  // so smaller or snapped windows never clip the left, right, or bottom edge.
+  useEffect(() => {
+    if (!searchDropdownOpen || searchQuery.trim().length === 0) {
+      setSearchDropdownLayout(null);
+      return;
+    }
+
+    const computeLayout = () => {
+      const box = searchBoxRef.current;
+      if (!box) return;
+      const rect = box.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const margin = vw < 480 ? 8 : 12;
+      const maxWidth = Math.max(240, vw - margin * 2);
+      const preferredWidth = vw < 640 ? maxWidth : Math.min(560, maxWidth);
+      const width = Math.min(preferredWidth, maxWidth);
+      const alignedLeft = rect.right - width;
+      const left = Math.max(margin, Math.min(alignedLeft, vw - width - margin));
+      const top = Math.max(margin, Math.min(rect.bottom + 6, vh - 190));
+      const availableBelow = vh - top - margin;
+      const maxHeight = Math.max(180, Math.min(520, availableBelow));
+      setSearchDropdownLayout({
+        top,
+        left,
+        width,
+        maxHeight,
+        isNarrow: width < 470,
+      });
+    };
+
+    computeLayout();
+    window.addEventListener('resize', computeLayout);
+    window.addEventListener('scroll', computeLayout, true);
+    return () => {
+      window.removeEventListener('resize', computeLayout);
+      window.removeEventListener('scroll', computeLayout, true);
+    };
+  }, [searchDropdownOpen, searchQuery]);
 
   useEffect(() => {
     if (!searchDropdownOpen) return;
@@ -763,6 +815,7 @@ export function LibraryView({
       const target = e.target as HTMLElement | null;
       if (searchBoxRef.current && target && searchBoxRef.current.contains(target)) return;
       if (
+        target?.closest('[data-search-dropdown="true"]') ||
         target?.closest('[data-selection-context-menu="true"]') ||
         target?.closest('[data-add-to-menu="true"]')
       ) {
@@ -1624,13 +1677,23 @@ export function LibraryView({
     dropdownSearchResults.length,
   ]);
 
+  const visibleSearchSections = useMemo(() => {
+    if (
+      searchDropdownFilter !== 'all' &&
+      orderedSearchSections.includes(searchDropdownFilter)
+    ) {
+      return [searchDropdownFilter];
+    }
+    return orderedSearchSections;
+  }, [orderedSearchSections, searchDropdownFilter]);
+
   const flatDropdownItems = useMemo(() => {
     const items: Array<
       | { kind: 'artist'; artist: (typeof dropdownMatchingArtists)[number] }
       | { kind: 'album'; album: (typeof dropdownMatchingAlbums)[number] }
       | { kind: 'song'; track: Track }
     > = [];
-    for (const sec of orderedSearchSections) {
+    for (const sec of visibleSearchSections) {
       if (sec === 'artists') {
         for (const artist of dropdownMatchingArtists) {
           items.push({ kind: 'artist', artist });
@@ -1646,12 +1709,12 @@ export function LibraryView({
       }
     }
     return items;
-  }, [orderedSearchSections, dropdownMatchingArtists, dropdownMatchingAlbums, dropdownSearchResults]);
+  }, [visibleSearchSections, dropdownMatchingArtists, dropdownMatchingAlbums, dropdownSearchResults]);
 
   // Keep the first item in the active highlighted category selected whenever search text or tab changes
   useEffect(() => {
     setSearchHighlightIdx(0);
-  }, [trimmedSearch, activeSearchCategory]);
+  }, [trimmedSearch, activeSearchCategory, searchDropdownFilter]);
 
   // Scroll back to top whenever an Artist or Album page is opened so the Artist Page header is immediately visible
   useEffect(() => {
@@ -3645,9 +3708,9 @@ export function LibraryView({
           )}
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-2.5 w-full sm:w-auto">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-2.5 w-full sm:w-auto">
           {/* Non-Disruptive Global Multi-Source Search Bar with Live Song Dropdown */}
-          <div ref={searchBoxRef} className="relative flex-1 sm:flex-initial sm:w-72">
+          <div ref={searchBoxRef} className="relative flex-1 min-w-[180px] sm:flex-initial sm:w-72">
             {searching ? (
               <Loader2 className="w-3.5 h-3.5 text-[#E08E45] animate-spin absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             ) : (
@@ -3745,7 +3808,7 @@ export function LibraryView({
               }
               aria-expanded={searchDropdownOpen && hasSearchQuery}
               aria-haspopup="listbox"
-              className="w-full rounded-lg bg-[#15181F] border border-white/[0.08] pl-9 pr-8 py-2 sm:py-1.5 text-xs text-[#F3F4F6] placeholder-[#6B7280] focus:outline-none focus:border-[#E08E45]"
+              className="w-full rounded-lg bg-[#15181F] border border-white/[0.1] pl-9 pr-8 py-2 sm:py-1.5 text-[13px] sm:text-xs text-[#F3F4F6] placeholder-[#9CA3AF] focus:outline-none focus:border-[#E08E45]"
             />
             {searchQuery && (
               <button
@@ -3754,270 +3817,273 @@ export function LibraryView({
                   onSearchChange('');
                   setSearchDropdownOpen(false);
                 }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#6B7280] hover:text-[#F3F4F6] hover:bg-white/[0.06]"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.08]"
                 aria-label="Clear search"
                 title="Clear search (Esc)"
               >
-                <X className="w-3 h-3" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
 
-            {/* Category-Aware Global Search Dropdown: highlights the active tab's category first */}
-            {searchDropdownOpen && hasSearchQuery && !isPastedYouTubeLink && (
-              <div
-                role="listbox"
-                aria-label="Search results"
-                className="absolute right-0 top-full mt-1.5 z-[75] w-[min(480px,calc(100vw-24px))] rounded-xl bg-[#111318] border border-[#E08E45]/50 shadow-[0_20px_54px_rgba(0,0,0,0.85)] overflow-hidden"
-              >
-                <div className="px-3 py-2 bg-[#161922] border-b border-white/[0.07] flex items-center justify-between gap-2 text-[11px]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="px-1.5 py-0.5 rounded bg-[#E08E45]/20 border border-[#E08E45]/45 text-[10px] font-semibold uppercase tracking-wider text-[#F5CFA0] shrink-0">
-                      {activeSearchCategory === 'artists'
-                        ? 'Artists'
-                        : activeSearchCategory === 'albums'
-                          ? 'Albums'
-                          : 'Songs'}
-                    </span>
-                    <span className="text-[#9CA3AF] truncate">
-                      {searching
-                        ? `Searching for "${trimmedSearch}"…`
-                        : [
-                            dropdownMatchingArtists.length > 0
-                              ? `${dropdownMatchingArtists.length} ${dropdownMatchingArtists.length === 1 ? 'artist' : 'artists'}`
-                              : null,
-                            dropdownMatchingAlbums.length > 0
-                              ? `${dropdownMatchingAlbums.length} ${dropdownMatchingAlbums.length === 1 ? 'album' : 'albums'}`
-                              : null,
-                            dropdownSearchResults.length > 0
-                              ? `${dropdownSearchResults.length} ${dropdownSearchResults.length === 1 ? 'song' : 'songs'}`
-                              : null,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ') || `No matches for "${trimmedSearch}"`}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSearchDropdownOpen(false)}
-                    className="text-[#6B7280] hover:text-[#F3F4F6] shrink-0"
-                    title="Close results"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+            {/* Category-Aware Global Search Dropdown rendered in a viewport-clamped portal so smaller windows never clip or squish results */}
+            {searchDropdownOpen &&
+              hasSearchQuery &&
+              !isPastedYouTubeLink &&
+              searchDropdownLayout &&
+              typeof document !== 'undefined' &&
+              createPortal(
+                <div
+                  role="listbox"
+                  aria-label="Search results"
+                  data-search-dropdown="true"
+                  style={{
+                    position: 'fixed',
+                    top: `${searchDropdownLayout.top}px`,
+                    left: `${searchDropdownLayout.left}px`,
+                    width: `${searchDropdownLayout.width}px`,
+                    maxHeight: `${searchDropdownLayout.maxHeight}px`,
+                  }}
+                  className="z-[130] flex flex-col rounded-xl bg-[#11141B] border border-[#E08E45]/55 shadow-[0_24px_64px_rgba(0,0,0,0.92)] ring-1 ring-black/60 overflow-hidden"
+                >
+                  <div className="px-3.5 py-2.5 bg-[#161B26] border-b border-white/[0.09] shrink-0 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Search className="w-3.5 h-3.5 text-[#E08E45] shrink-0" />
+                        <span className="text-[#E5E7EB] font-medium truncate">
+                          {searching
+                            ? `Searching for "${trimmedSearch}"…`
+                            : [
+                                dropdownMatchingArtists.length > 0
+                                  ? `${dropdownMatchingArtists.length} ${dropdownMatchingArtists.length === 1 ? 'artist' : 'artists'}`
+                                  : null,
+                                dropdownMatchingAlbums.length > 0
+                                  ? `${dropdownMatchingAlbums.length} ${dropdownMatchingAlbums.length === 1 ? 'album' : 'albums'}`
+                                  : null,
+                                dropdownSearchResults.length > 0
+                                  ? `${dropdownSearchResults.length} ${dropdownSearchResults.length === 1 ? 'song' : 'songs'}`
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || `No matches for "${trimmedSearch}"`}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSearchDropdownOpen(false)}
+                        className="p-1 rounded text-[#9CA3AF] hover:text-white hover:bg-white/[0.08] shrink-0"
+                        title="Close results (Esc)"
+                        aria-label="Close search results"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
 
-                {flatDropdownItems.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-xs text-[#9CA3AF]">
-                    {searching
-                      ? 'Searching connected sources…'
-                      : `No artists, albums, or songs found for "${trimmedSearch}"`}
-                  </div>
-                ) : (
-                  <div className="max-h-[420px] overflow-y-auto divide-y divide-white/[0.06]">
-                    {(() => {
-                      let runningIdx = 0;
-                      return orderedSearchSections.map((sectionKind, sectionOrderIdx) => {
-                        const isPrimaryCategory =
-                          sectionKind === activeSearchCategory ||
-                          (sectionOrderIdx === 0 && !orderedSearchSections.includes(activeSearchCategory));
-
-                        if (sectionKind === 'artists') {
-                          const startOffset = runningIdx;
-                          runningIdx += dropdownMatchingArtists.length;
+                    {orderedSearchSections.length > 1 && (
+                      <div
+                        className="flex items-center gap-1 overflow-x-auto no-scrollbar"
+                        role="tablist"
+                        aria-label="Filter search results by category"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={searchDropdownFilter === 'all'}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={() => setSearchDropdownFilter('all')}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            searchDropdownFilter === 'all'
+                              ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                              : 'bg-[#1D2331] text-[#D1D5DB] hover:text-white hover:bg-[#252C3D]'
+                          }`}
+                        >
+                          All
+                        </button>
+                        {orderedSearchSections.map((sec) => {
+                          const count =
+                            sec === 'artists'
+                              ? dropdownMatchingArtists.length
+                              : sec === 'albums'
+                                ? dropdownMatchingAlbums.length
+                                : dropdownSearchResults.length;
+                          const label =
+                            sec === 'artists' ? 'Artists' : sec === 'albums' ? 'Albums' : 'Songs';
+                          const active = searchDropdownFilter === sec;
                           return (
-                            <div
-                              key="search-sec-artists"
-                              className={
-                                isPrimaryCategory
-                                  ? 'bg-gradient-to-b from-[#E08E45]/[0.13] via-[#151822] to-[#12151E] border-b border-[#E08E45]/30'
-                                  : 'bg-[#12151D]'
-                              }
+                            <button
+                              key={`search-filter-${sec}`}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={() => setSearchDropdownFilter(sec)}
+                              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                active
+                                  ? 'bg-[#E08E45] text-[#0B0C0E] font-semibold'
+                                  : 'bg-[#1D2331] text-[#D1D5DB] hover:text-white hover:bg-[#252C3D]'
+                              }`}
                             >
+                              {label} ({count})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {flatDropdownItems.length === 0 ? (
+                    <div className="px-4 py-7 text-center text-sm text-[#CBD5E1]">
+                      {searching
+                        ? 'Searching connected sources…'
+                        : `No artists, albums, or songs found for "${trimmedSearch}"`}
+                    </div>
+                  ) : (
+                    <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain divide-y divide-white/[0.07]">
+                      {(() => {
+                        const isNarrow = searchDropdownLayout.isNarrow;
+                        let runningIdx = 0;
+                        return visibleSearchSections.map((sectionKind, sectionOrderIdx) => {
+                          const isPrimaryCategory =
+                            sectionKind === activeSearchCategory ||
+                            (sectionOrderIdx === 0 && !visibleSearchSections.includes(activeSearchCategory));
+
+                          if (sectionKind === 'artists') {
+                            const startOffset = runningIdx;
+                            runningIdx += dropdownMatchingArtists.length;
+                            return (
                               <div
-                                className={`px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider border-b flex items-center justify-between ${
+                                key="search-sec-artists"
+                                className={
                                   isPrimaryCategory
-                                    ? 'text-[#F5CFA0] border-[#E08E45]/25 bg-[#E08E45]/10 font-semibold'
-                                    : 'text-[#9CA3AF] border-white/[0.05] bg-[#13161E]'
-                                }`}
+                                    ? 'bg-gradient-to-b from-[#E08E45]/[0.11] via-[#141824] to-[#11141B]'
+                                    : 'bg-[#12161F]'
+                                }
                               >
-                                <span className="inline-flex items-center gap-1.5">
-                                  <User className="w-3 h-3 text-[#E08E45]" />
-                                  <span>
-                                    Artists{isPrimaryCategory ? ' · Top Category' : ''}
+                                <div
+                                  className={`px-3.5 py-2 text-[11px] font-medium uppercase tracking-wider border-b flex items-center justify-between gap-2 ${
+                                    isPrimaryCategory
+                                      ? 'text-[#F5CFA0] border-[#E08E45]/25 bg-[#E08E45]/10'
+                                      : 'text-[#CBD5E1] border-white/[0.06] bg-[#151924]'
+                                  }`}
+                                >
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <User className="w-3.5 h-3.5 text-[#E08E45]" />
+                                    <span>Artists</span>
                                   </span>
-                                </span>
-                                <span className={isPrimaryCategory ? 'text-[#E08E45]' : 'text-[#6B7280]'}>
-                                  Click to Open Artist Page
-                                </span>
-                              </div>
-                              {dropdownMatchingArtists.map((artist, aIdx) => {
-                                const combinedIdx = startOffset + aIdx;
-                                const isHighlighted = combinedIdx === searchHighlightIdx;
-                                const photoUrl = artistPhotos[artist.key] || artist.artworkUrl;
-                                return (
-                                  <button
-                                    key={`search-artist-${artist.key}`}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={isHighlighted}
-                                    onMouseEnter={() => setSearchHighlightIdx(combinedIdx)}
-                                    onMouseDown={(e) => e.stopPropagation()}
-                                    onClick={(e) => {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      setSearchDropdownOpen(false);
-                                      onVisitArtist(artist.name, null);
-                                    }}
-                                    className={`group w-full px-3 flex items-center gap-3 text-left transition-all border-l-2 ${
-                                      isPrimaryCategory ? 'py-2.5' : 'py-2'
-                                    } ${
-                                      isHighlighted
-                                        ? 'bg-[#E08E45]/20 border-[#E08E45]'
-                                        : isPrimaryCategory
-                                          ? 'border-[#E08E45]/45 hover:bg-[#E08E45]/14 hover:border-[#E08E45]'
-                                          : 'border-transparent hover:bg-white/[0.05]'
-                                    }`}
-                                  >
-                                    <div
-                                      className={`${
-                                        isPrimaryCategory ? 'w-10 h-10 ring-1 ring-[#E08E45]/40' : 'w-8 h-8'
-                                      } rounded-full bg-[#181B24] border border-white/[0.12] overflow-hidden shrink-0 flex items-center justify-center shadow-sm`}
-                                      style={!photoUrl ? { background: artistGradient(artist.name) } : undefined}
-                                    >
-                                      {photoUrl ? (
-                                        <img
-                                          src={photoUrl}
-                                          alt={artist.name}
-                                          referrerPolicy="no-referrer"
-                                          className="w-full h-full object-cover"
-                                        />
-                                      ) : (
-                                        <span className="text-[11px] font-display font-bold text-white/90">
-                                          {artistInitials(artist.name)}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="min-w-0 flex-1">
-                                      <div
-                                        className={`${
-                                          isPrimaryCategory ? 'text-[13px]' : 'text-xs'
-                                        } font-semibold text-white truncate`}
-                                      >
-                                        {artist.name}
-                                      </div>
-                                      <div className="text-[10.5px] font-mono text-[#9CA3AF] truncate">
-                                        Artist · {artist.albumNames.size}{' '}
-                                        {artist.albumNames.size === 1 ? 'album' : 'albums'} ·{' '}
-                                        {artist.trackCount}{' '}
-                                        {artist.trackCount === 1 ? 'track' : 'tracks'}
-                                      </div>
-                                    </div>
-                                    <span
-                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10.5px] font-semibold transition-all shrink-0 ${
-                                        isHighlighted || (isPrimaryCategory && aIdx === 0)
-                                          ? 'bg-[#E08E45] text-[#0B0C0E] shadow-[0_0_14px_rgba(224,142,69,0.35)]'
-                                          : 'bg-[#1B2030] border border-white/10 text-[#F5CFA0] group-hover:bg-[#E08E45] group-hover:text-[#0B0C0E]'
+                                  {!isNarrow && (
+                                    <span className={isPrimaryCategory ? 'text-[#F5CFA0]/85 text-[10.5px] normal-case' : 'text-[#9CA3AF] text-[10.5px] normal-case'}>
+                                      Open Artist Page
+                                    </span>
+                                  )}
+                                </div>
+                                {dropdownMatchingArtists.map((artist, aIdx) => {
+                                  const combinedIdx = startOffset + aIdx;
+                                  const isHighlighted = combinedIdx === searchHighlightIdx;
+                                  const photoUrl = artistPhotos[artist.key] || artist.artworkUrl;
+                                  return (
+                                    <button
+                                      key={`search-artist-${artist.key}`}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={isHighlighted}
+                                      onMouseEnter={() => setSearchHighlightIdx(combinedIdx)}
+                                      onMouseDown={(e) => e.stopPropagation()}
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setSearchDropdownOpen(false);
+                                        onVisitArtist(artist.name, null);
+                                      }}
+                                      className={`group w-full px-3.5 py-2.5 flex items-center gap-3 text-left transition-colors border-l-2 ${
+                                        isHighlighted
+                                          ? 'bg-[#E08E45]/22 border-[#E08E45]'
+                                          : isPrimaryCategory
+                                            ? 'border-[#E08E45]/45 hover:bg-[#E08E45]/14 hover:border-[#E08E45]'
+                                            : 'border-transparent hover:bg-white/[0.06]'
                                       }`}
                                     >
-                                      <span>Artist Page</span>
-                                      <ChevronRight className="w-3 h-3" />
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          );
-                        }
-
-                        if (sectionKind === 'albums') {
-                          const startOffset = runningIdx;
-                          runningIdx += dropdownMatchingAlbums.length;
-                          return (
-                            <div
-                              key="search-sec-albums"
-                              className={
-                                isPrimaryCategory
-                                  ? 'bg-gradient-to-b from-[#E08E45]/[0.13] via-[#151822] to-[#12151E] border-b border-[#E08E45]/30'
-                                  : 'bg-[#12151D]'
-                              }
-                            >
-                              <div
-                                className={`px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider border-b flex items-center justify-between ${
-                                  isPrimaryCategory
-                                    ? 'text-[#F5CFA0] border-[#E08E45]/25 bg-[#E08E45]/10 font-semibold'
-                                    : 'text-[#9CA3AF] border-white/[0.05] bg-[#13161E]'
-                                }`}
-                              >
-                                <span className="inline-flex items-center gap-1.5">
-                                  <Disc3 className="w-3 h-3 text-[#E08E45]" />
-                                  <span>
-                                    Albums{isPrimaryCategory ? ' · Top Category' : ''}
-                                  </span>
-                                </span>
-                                <span className={isPrimaryCategory ? 'text-[#E08E45]' : 'text-[#6B7280]'}>
-                                  Click to Open Album
-                                </span>
-                              </div>
-                              {dropdownMatchingAlbums.map((alb, albIdx) => {
-                                const combinedIdx = startOffset + albIdx;
-                                const isHighlighted = combinedIdx === searchHighlightIdx;
-                                return (
-                                  <div
-                                    key={`search-album-${alb.key}`}
-                                    role="option"
-                                    aria-selected={isHighlighted}
-                                    onMouseEnter={() => setSearchHighlightIdx(combinedIdx)}
-                                    onMouseDown={(e) => e.stopPropagation()}
-                                    onClick={(e) => {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      setSearchDropdownOpen(false);
-                                      onVisitArtist(alb.artist, alb.name);
-                                    }}
-                                    className={`group w-full px-3 flex items-center gap-3 text-left transition-all cursor-pointer border-l-2 ${
-                                      isPrimaryCategory ? 'py-2.5' : 'py-2'
-                                    } ${
-                                      isHighlighted
-                                        ? 'bg-[#E08E45]/20 border-[#E08E45]'
-                                        : isPrimaryCategory
-                                          ? 'border-[#E08E45]/45 hover:bg-[#E08E45]/14 hover:border-[#E08E45]'
-                                          : 'border-transparent hover:bg-white/[0.05]'
-                                    }`}
-                                  >
-                                    <div
-                                      className={`${
-                                        isPrimaryCategory ? 'w-10 h-10 ring-1 ring-[#E08E45]/40' : 'w-8 h-8'
-                                      } rounded-md bg-[#181B24] border border-white/[0.12] overflow-hidden shrink-0 flex items-center justify-center shadow-sm`}
-                                      style={!alb.artworkUrl ? { background: artistGradient(alb.name) } : undefined}
-                                    >
-                                      {alb.artworkUrl ? (
-                                        <img
-                                          src={alb.artworkUrl}
-                                          alt={alb.name}
-                                          referrerPolicy="no-referrer"
-                                          className="w-full h-full object-cover"
-                                        />
-                                      ) : (
-                                        <Disc3 className="w-4 h-4 text-white/75" />
-                                      )}
-                                    </div>
-                                    <div className="min-w-0 flex-1">
                                       <div
-                                        className={`${
-                                          isPrimaryCategory ? 'text-[13px]' : 'text-xs'
-                                        } font-semibold text-white truncate`}
+                                        className="w-10 h-10 rounded-full bg-[#181B24] border border-white/[0.14] overflow-hidden shrink-0 flex items-center justify-center shadow-sm"
+                                        style={!photoUrl ? { background: artistGradient(artist.name) } : undefined}
                                       >
-                                        {alb.name}
+                                        {photoUrl ? (
+                                          <img
+                                            src={photoUrl}
+                                            alt={artist.name}
+                                            referrerPolicy="no-referrer"
+                                            className="w-full h-full object-cover"
+                                          />
+                                        ) : (
+                                          <span className="text-xs font-display font-bold text-white/90">
+                                            {artistInitials(artist.name)}
+                                          </span>
+                                        )}
                                       </div>
-                                      <div className="text-[10.5px] text-[#9CA3AF] truncate">
-                                        {alb.artist} ·{' '}
-                                        <span className="font-mono tabular-nums">
-                                          {alb.tracks.length}{' '}
-                                          {alb.tracks.length === 1 ? 'track' : 'tracks'}
-                                        </span>
+                                      <div className="min-w-0 flex-1">
+                                        <div className="text-sm font-semibold text-[#F9FAFB] leading-snug line-clamp-2 break-words">
+                                          {artist.name}
+                                        </div>
+                                        <div className="text-xs text-[#CBD5E1] mt-0.5 truncate">
+                                          {artist.albumNames.size}{' '}
+                                          {artist.albumNames.size === 1 ? 'album' : 'albums'} ·{' '}
+                                          {artist.trackCount}{' '}
+                                          {artist.trackCount === 1 ? 'track' : 'tracks'}
+                                        </div>
                                       </div>
-                                    </div>
-                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors shrink-0 ${
+                                          isHighlighted || (isPrimaryCategory && aIdx === 0)
+                                            ? 'bg-[#E08E45] text-[#0B0C0E]'
+                                            : 'bg-[#1D2333] border border-white/12 text-[#F5CFA0] group-hover:bg-[#E08E45] group-hover:text-[#0B0C0E]'
+                                        }`}
+                                      >
+                                        <span>{isNarrow ? 'Open' : 'Artist'}</span>
+                                        <ChevronRight className="w-3.5 h-3.5" />
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          }
+
+                          if (sectionKind === 'albums') {
+                            const startOffset = runningIdx;
+                            runningIdx += dropdownMatchingAlbums.length;
+                            return (
+                              <div
+                                key="search-sec-albums"
+                                className={
+                                  isPrimaryCategory
+                                    ? 'bg-gradient-to-b from-[#E08E45]/[0.11] via-[#141824] to-[#11141B]'
+                                    : 'bg-[#12161F]'
+                                }
+                              >
+                                <div
+                                  className={`px-3.5 py-2 text-[11px] font-medium uppercase tracking-wider border-b flex items-center justify-between gap-2 ${
+                                    isPrimaryCategory
+                                      ? 'text-[#F5CFA0] border-[#E08E45]/25 bg-[#E08E45]/10'
+                                      : 'text-[#CBD5E1] border-white/[0.06] bg-[#151924]'
+                                  }`}
+                                >
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <Disc3 className="w-3.5 h-3.5 text-[#E08E45]" />
+                                    <span>Albums</span>
+                                  </span>
+                                  {!isNarrow && (
+                                    <span className={isPrimaryCategory ? 'text-[#F5CFA0]/85 text-[10.5px] normal-case' : 'text-[#9CA3AF] text-[10.5px] normal-case'}>
+                                      Click row to open album
+                                    </span>
+                                  )}
+                                </div>
+                                {dropdownMatchingAlbums.map((alb, albIdx) => {
+                                  const combinedIdx = startOffset + albIdx;
+                                  const isHighlighted = combinedIdx === searchHighlightIdx;
+                                  const actionButtons = (
+                                    <div
+                                      className={`flex items-center gap-1.5 shrink-0 ${
+                                        isNarrow ? 'mt-2 pl-[52px] flex-wrap' : ''
+                                      }`}
+                                    >
                                       <button
                                         type="button"
                                         onPointerDown={(e) => e.stopPropagation()}
@@ -4032,7 +4098,7 @@ export function LibraryView({
                                           );
                                           setSearchDropdownOpen(false);
                                         }}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10.5px] font-bold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#F09D52] transition-colors shadow-sm"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold bg-[#E08E45] text-[#0B0C0E] hover:bg-[#F09D52] transition-colors shadow-sm"
                                         title={`Play "${alb.name}" now`}
                                         aria-label={`Play album ${alb.name}`}
                                       >
@@ -4052,7 +4118,7 @@ export function LibraryView({
                                             { label: alb.name, kind: 'album', mode: 'next' }
                                           );
                                         }}
-                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10.5px] font-semibold border transition-colors ${
+                                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors ${
                                           recentlyQueuedKey === `search-alb-queue:${alb.key}`
                                             ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
                                             : 'bg-[#172133] border-sky-400/45 text-sky-200 hover:bg-sky-500/25 hover:text-white'
@@ -4073,187 +4139,136 @@ export function LibraryView({
                                         )}
                                       </button>
                                       <span
-                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-medium transition-all ${
+                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium transition-colors ${
                                           isHighlighted || (isPrimaryCategory && albIdx === 0)
                                             ? 'bg-white/15 text-white'
-                                            : 'bg-[#1B2030] border border-white/10 text-[#D1D5DB] group-hover:text-white'
+                                            : 'bg-[#1D2333] border border-white/12 text-[#E5E7EB] group-hover:text-white'
                                         }`}
                                       >
                                         <span>Tracks</span>
-                                        <ChevronRight className="w-3 h-3" />
+                                        <ChevronRight className="w-3.5 h-3.5" />
                                       </span>
                                     </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          );
-                        }
+                                  );
 
-                        // Songs section
-                        const startOffset = runningIdx;
-                        runningIdx += dropdownSearchResults.length;
-                        return (
-                          <div
-                            key="search-sec-songs"
-                            className={
-                              isPrimaryCategory
-                                ? 'bg-gradient-to-b from-[#E08E45]/[0.11] via-[#131620] to-[#111318]'
-                                : ''
-                            }
-                          >
+                                  return (
+                                    <div
+                                      key={`search-album-${alb.key}`}
+                                      role="option"
+                                      aria-selected={isHighlighted}
+                                      onMouseEnter={() => setSearchHighlightIdx(combinedIdx)}
+                                      onMouseDown={(e) => e.stopPropagation()}
+                                      onClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setSearchDropdownOpen(false);
+                                        onVisitArtist(alb.artist, alb.name);
+                                      }}
+                                      className={`group w-full px-3.5 py-2.5 text-left transition-colors cursor-pointer border-l-2 ${
+                                        isNarrow ? 'flex flex-col' : 'flex items-center gap-3'
+                                      } ${
+                                        isHighlighted
+                                          ? 'bg-[#E08E45]/22 border-[#E08E45]'
+                                          : isPrimaryCategory
+                                            ? 'border-[#E08E45]/45 hover:bg-[#E08E45]/14 hover:border-[#E08E45]'
+                                            : 'border-transparent hover:bg-white/[0.06]'
+                                      }`}
+                                    >
+                                      <div className="flex items-start gap-3 min-w-0 flex-1">
+                                        <div
+                                          className="w-10 h-10 rounded-md bg-[#181B24] border border-white/[0.14] overflow-hidden shrink-0 flex items-center justify-center shadow-sm mt-0.5"
+                                          style={!alb.artworkUrl ? { background: artistGradient(alb.name) } : undefined}
+                                        >
+                                          {alb.artworkUrl ? (
+                                            <img
+                                              src={alb.artworkUrl}
+                                              alt={alb.name}
+                                              referrerPolicy="no-referrer"
+                                              className="w-full h-full object-cover"
+                                            />
+                                          ) : (
+                                            <Disc3 className="w-4 h-4 text-white/80" />
+                                          )}
+                                        </div>
+                                        <div className="min-w-0 flex-1">
+                                          <div className="text-sm font-semibold text-[#F9FAFB] leading-snug line-clamp-2 break-words">
+                                            {alb.name}
+                                          </div>
+                                          <div className="text-xs text-[#CBD5E1] mt-0.5 truncate">
+                                            {alb.artist} ·{' '}
+                                            <span className="font-mono tabular-nums text-[#E5E7EB]">
+                                              {alb.tracks.length}{' '}
+                                              {alb.tracks.length === 1 ? 'track' : 'tracks'}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                      {actionButtons}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            );
+                          }
+
+                          // Songs section
+                          const startOffset = runningIdx;
+                          runningIdx += dropdownSearchResults.length;
+                          return (
                             <div
-                              className={`px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider border-b flex items-center justify-between ${
+                              key="search-sec-songs"
+                              className={
                                 isPrimaryCategory
-                                  ? 'text-[#F5CFA0] border-[#E08E45]/25 bg-[#E08E45]/10 font-semibold'
-                                  : 'text-[#9CA3AF] border-white/[0.05] bg-[#13161E]'
-                              }`}
+                                  ? 'bg-gradient-to-b from-[#E08E45]/[0.09] via-[#131722] to-[#11141B]'
+                                  : 'bg-[#11141B]'
+                              }
                             >
-                              <span className="inline-flex items-center gap-1.5">
-                                <Music2 className="w-3 h-3 text-[#E08E45]" />
-                                <span>
-                                  Songs{isPrimaryCategory ? ' · Top Category' : ''}
+                              <div
+                                className={`px-3.5 py-2 text-[11px] font-medium uppercase tracking-wider border-b flex items-center justify-between gap-2 ${
+                                  isPrimaryCategory
+                                    ? 'text-[#F5CFA0] border-[#E08E45]/25 bg-[#E08E45]/10'
+                                    : 'text-[#CBD5E1] border-white/[0.06] bg-[#151924]'
+                                }`}
+                              >
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Music2 className="w-3.5 h-3.5 text-[#E08E45]" />
+                                  <span>Songs</span>
                                 </span>
-                              </span>
-                              <span className={isPrimaryCategory ? 'text-[#E08E45]' : 'text-[#6B7280]'}>
-                                Click to Play or Queue
-                              </span>
-                            </div>
-                            {dropdownSearchResults.map((track, idx) => {
-                              const combinedIdx = startOffset + idx;
-                              const isHighlighted = combinedIdx === searchHighlightIdx;
-                              const isCurrent = currentTrack?.id === track.id;
-                              const isVideo = isVideoTrack(track);
-                              const origin = getTrackOriginLabel(track);
-                              return (
-                                <div
-                                  key={`search-hit-${track.id}-${idx}`}
-                                  role="option"
-                                  aria-selected={isHighlighted}
-                                  draggable={!isImageTrack(track)}
-                                  onDragStart={(e) => {
-                                    if (!isImageTrack(track)) handleTrackDragStart(e, track, 'library');
-                                  }}
-                                  onDragEnd={handleTrackDragEnd}
-                                  onMouseEnter={() => setSearchHighlightIdx(combinedIdx)}
-                                  onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
-                                  onClick={() => {
-                                    if (onSelectSearchTrack) {
-                                      onSelectSearchTrack(track);
-                                    } else if (isImageTrack(track)) {
-                                      onOpenImage(track);
-                                    } else {
-                                      onPlayTrack(track);
-                                    }
-                                    setSearchDropdownOpen(false);
-                                  }}
-                                  className={`group px-3 flex items-center gap-2.5 cursor-pointer transition-all border-l-2 ${
-                                    isPrimaryCategory && idx === 0 ? 'py-2.5' : 'py-2'
-                                  } ${
-                                    isHighlighted
-                                      ? 'bg-[#E08E45]/20 border-[#E08E45]'
-                                      : isPrimaryCategory
-                                        ? 'border-[#E08E45]/35 hover:bg-[#E08E45]/12 hover:border-[#E08E45]'
-                                        : 'border-transparent hover:bg-white/[0.04]'
-                                  }`}
-                                >
+                                {!isNarrow && (
+                                  <span className={isPrimaryCategory ? 'text-[#F5CFA0]/85 text-[10.5px] normal-case' : 'text-[#9CA3AF] text-[10.5px] normal-case'}>
+                                    Click row to play
+                                  </span>
+                                )}
+                              </div>
+                              {dropdownSearchResults.map((track, idx) => {
+                                const combinedIdx = startOffset + idx;
+                                const isHighlighted = combinedIdx === searchHighlightIdx;
+                                const isCurrent = currentTrack?.id === track.id;
+                                const isVideo = isVideoTrack(track);
+                                const origin = getTrackOriginLabel(track);
+                                const durLabel = formatDuration(track.durationSec, track.isLiveStream);
+
+                                const songActions = (
                                   <div
-                                    className={`${
-                                      isPrimaryCategory && idx === 0
-                                        ? 'w-10 h-10 ring-1 ring-[#E08E45]/40'
-                                        : 'w-9 h-9'
-                                    } rounded-md bg-[#181B24] border border-white/[0.08] overflow-hidden shrink-0 flex items-center justify-center relative`}
+                                    className={`flex items-center gap-1.5 shrink-0 ${
+                                      isNarrow ? 'mt-2 pl-[52px] flex-wrap' : ''
+                                    }`}
                                   >
-                                    {track.artworkUrl ? (
-                                      <img
-                                        src={track.artworkUrl}
-                                        alt={track.title}
-                                        referrerPolicy="no-referrer"
-                                        className="w-full h-full object-cover"
-                                      />
-                                    ) : isVideo ? (
-                                      <Film className="w-4 h-4 text-[#6B7280]" />
-                                    ) : (
-                                      <Disc3 className="w-4 h-4 text-[#6B7280]" />
-                                    )}
-                                  </div>
-
-                                  <div className="min-w-0 flex-1">
-                                    <div className="flex items-center gap-1.5 min-w-0">
-                                      <span
-                                        className={`${
-                                          isPrimaryCategory && idx === 0 ? 'text-[13px]' : 'text-xs'
-                                        } font-semibold truncate ${
-                                          isCurrent ? 'text-[#E08E45]' : 'text-[#F3F4F6]'
-                                        }`}
-                                      >
-                                        {track.title}
+                                    {!isNarrow && (
+                                      <span className="font-mono text-[11px] tabular-nums text-[#9CA3AF] mr-0.5">
+                                        {durLabel}
                                       </span>
-                                      {isVideo && (
-                                        <span className="px-1 py-0.5 rounded bg-white/[0.07] text-[9px] font-mono uppercase text-[#9CA3AF] shrink-0">
-                                          VID
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="text-[11px] text-[#9CA3AF] truncate flex items-center gap-1 min-w-0">
-                                      <button
-                                        type="button"
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        onMouseDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          setSearchDropdownOpen(false);
-                                          onVisitArtist(track.artist, null);
-                                        }}
-                                        className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                                        title={`Go to artist: ${track.artist}`}
-                                      >
-                                        {track.artist}
-                                      </button>
-                                      <span className="text-[#4B5563] shrink-0" aria-hidden="true">·</span>
-                                      <button
-                                        type="button"
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        onMouseDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          setSearchDropdownOpen(false);
-                                          onVisitArtist(
-                                            track.artist,
-                                            (track.album || origin.primary || 'Singles & Loose Tracks').trim()
-                                          );
-                                        }}
-                                        className="text-[#6B7280] hover:text-[#E08E45] hover:underline underline-offset-2 truncate shrink"
-                                        title={`Open album: ${track.album || origin.primary}`}
-                                      >
-                                        {origin.primary}
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <span className="font-mono text-[10px] tabular-nums text-[#6B7280] hidden sm:inline">
-                                      {formatDuration(track.durationSec, track.isLiveStream)}
-                                    </span>
-                                    {!isImageTrack(track) && (
-                                      <button
-                                        type="button"
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        onMouseDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          onOpenAddToMenu(track, e.currentTarget.getBoundingClientRect());
-                                        }}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#171A22] border border-white/[0.1] text-[10px] font-medium text-[#D1D5DB] hover:text-[#0B0C0E] hover:bg-[#E08E45] hover:border-[#E08E45] transition-colors"
-                                        title="Add to playlist"
-                                        aria-label={`Add ${track.title} to playlist`}
-                                      >
-                                        <Plus className="w-3 h-3" />
-                                        <span className="hidden sm:inline">Playlist</span>
-                                      </button>
                                     )}
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                                        isHighlighted || (isPrimaryCategory && idx === 0)
+                                          ? 'bg-[#E08E45] text-[#0B0C0E]'
+                                          : 'bg-[#1D2333] text-[#F3F4F6] group-hover:bg-[#E08E45] group-hover:text-[#0B0C0E]'
+                                      }`}
+                                    >
+                                      <Play className="w-3 h-3 fill-current" />
+                                      <span>Play</span>
+                                    </span>
                                     {!isImageTrack(track) && onQueueSearchTrackNext && (
                                       <button
                                         type="button"
@@ -4263,36 +4278,154 @@ export function LibraryView({
                                           e.stopPropagation();
                                           onQueueSearchTrackNext(track);
                                         }}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#171A22] border border-white/[0.1] text-[10px] font-medium text-[#D1D5DB] hover:text-[#0B0C0E] hover:bg-[#E08E45] hover:border-[#E08E45] transition-colors"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#1A202E] border border-white/[0.12] text-xs font-medium text-[#E5E7EB] hover:text-[#0B0C0E] hover:bg-[#E08E45] hover:border-[#E08E45] transition-colors"
                                         title="Queue Up Next"
                                         aria-label={`Queue ${track.title} up next`}
                                       >
-                                        <ListPlus className="w-3 h-3" />
+                                        <ListPlus className="w-3.5 h-3.5" />
                                         <span>Queue</span>
                                       </button>
                                     )}
-                                    <span
-                                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10.5px] font-semibold transition-all ${
-                                        isHighlighted || (isPrimaryCategory && idx === 0)
-                                          ? 'bg-[#E08E45] text-[#0B0C0E] shadow-[0_0_14px_rgba(224,142,69,0.35)]'
-                                          : 'bg-[#171A22] text-[#D1D5DB] group-hover:bg-[#E08E45] group-hover:text-[#0B0C0E]'
-                                      }`}
-                                    >
-                                      <Play className="w-2.5 h-2.5 fill-current" />
-                                      <span>Play</span>
-                                    </span>
+                                    {!isImageTrack(track) && (
+                                      <button
+                                        type="button"
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        onMouseDown={(e) => e.stopPropagation()}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onOpenAddToMenu(track, e.currentTarget.getBoundingClientRect());
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#1A202E] border border-white/[0.12] text-xs font-medium text-[#E5E7EB] hover:text-[#0B0C0E] hover:bg-[#E08E45] hover:border-[#E08E45] transition-colors"
+                                        title="Add to playlist"
+                                        aria-label={`Add ${track.title} to playlist`}
+                                      >
+                                        <Plus className="w-3.5 h-3.5" />
+                                        {isNarrow && <span>Playlist</span>}
+                                      </button>
+                                    )}
+                                    {isNarrow && durLabel && durLabel !== '0:00' && (
+                                      <span className="ml-auto font-mono text-[11px] tabular-nums text-[#9CA3AF]">
+                                        {durLabel}
+                                      </span>
+                                    )}
                                   </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        );
-                      });
-                    })()}
-                  </div>
-                )}
-              </div>
-            )}
+                                );
+
+                                return (
+                                  <div
+                                    key={`search-hit-${track.id}-${idx}`}
+                                    role="option"
+                                    aria-selected={isHighlighted}
+                                    draggable={!isImageTrack(track)}
+                                    onDragStart={(e) => {
+                                      if (!isImageTrack(track)) handleTrackDragStart(e, track, 'library');
+                                    }}
+                                    onDragEnd={handleTrackDragEnd}
+                                    onMouseEnter={() => setSearchHighlightIdx(combinedIdx)}
+                                    onContextMenu={(e) => handleTrackRowContextMenu(e, track)}
+                                    onClick={() => {
+                                      if (onSelectSearchTrack) {
+                                        onSelectSearchTrack(track);
+                                      } else if (isImageTrack(track)) {
+                                        onOpenImage(track);
+                                      } else {
+                                        onPlayTrack(track);
+                                      }
+                                      setSearchDropdownOpen(false);
+                                    }}
+                                    className={`group px-3.5 py-2.5 cursor-pointer transition-colors border-l-2 ${
+                                      isNarrow ? 'flex flex-col' : 'flex items-center gap-3'
+                                    } ${
+                                      isHighlighted
+                                        ? 'bg-[#E08E45]/22 border-[#E08E45]'
+                                        : isPrimaryCategory
+                                          ? 'border-[#E08E45]/35 hover:bg-[#E08E45]/12 hover:border-[#E08E45]'
+                                          : 'border-transparent hover:bg-white/[0.06]'
+                                    }`}
+                                  >
+                                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                                      <div className="w-10 h-10 rounded-md bg-[#181B24] border border-white/[0.12] overflow-hidden shrink-0 flex items-center justify-center relative mt-0.5">
+                                        {track.artworkUrl ? (
+                                          <img
+                                            src={track.artworkUrl}
+                                            alt={track.title}
+                                            referrerPolicy="no-referrer"
+                                            className="w-full h-full object-cover"
+                                          />
+                                        ) : isVideo ? (
+                                          <Film className="w-4 h-4 text-[#9CA3AF]" />
+                                        ) : (
+                                          <Disc3 className="w-4 h-4 text-[#9CA3AF]" />
+                                        )}
+                                      </div>
+
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-start gap-1.5 min-w-0">
+                                          <span
+                                            className={`text-sm font-semibold leading-snug line-clamp-2 break-words ${
+                                              isCurrent ? 'text-[#E08E45]' : 'text-[#F9FAFB]'
+                                            }`}
+                                          >
+                                            {track.title}
+                                          </span>
+                                          {isVideo && (
+                                            <span className="px-1 py-0.5 rounded bg-white/[0.09] text-[10px] font-mono uppercase text-[#D1D5DB] shrink-0 mt-0.5">
+                                              VID
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="text-xs text-[#CBD5E1] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                                          <button
+                                            type="button"
+                                            onPointerDown={(e) => e.stopPropagation()}
+                                            onMouseDown={(e) => e.stopPropagation()}
+                                            onClick={(e) => {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              setSearchDropdownOpen(false);
+                                              onVisitArtist(track.artist, null);
+                                            }}
+                                            className="hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-full text-left"
+                                            title={`Go to artist: ${track.artist}`}
+                                          >
+                                            {track.artist}
+                                          </button>
+                                          <span className="text-[#6B7280] shrink-0" aria-hidden="true">·</span>
+                                          <button
+                                            type="button"
+                                            onPointerDown={(e) => e.stopPropagation()}
+                                            onMouseDown={(e) => e.stopPropagation()}
+                                            onClick={(e) => {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              setSearchDropdownOpen(false);
+                                              onVisitArtist(
+                                                track.artist,
+                                                (track.album || origin.primary || 'Singles & Loose Tracks').trim()
+                                              );
+                                            }}
+                                            className="text-[#9CA3AF] hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-full text-left"
+                                            title={`Open album: ${track.album || origin.primary}`}
+                                          >
+                                            {origin.primary}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    {songActions}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        });
+                      })()}
+                    </div>
+                  )}
+                </div>,
+                document.body
+              )}
           </div>
 
           {/* Single Randomize / In Order Toggle Button + Adjacent Allowed Types Radio Dropdown */}
@@ -7334,10 +7467,10 @@ export function LibraryView({
                       </div>
                     </td>
 
-                    <td className={`${rowPadClass} pl-3 pr-2 sm:px-3 max-w-[220px] sm:max-w-[300px]`}>
-                      <div className="flex items-center gap-3 min-w-0 select-none">
+                    <td className={`${rowPadClass} pl-3 pr-2 sm:px-3 w-full max-w-0 sm:w-auto sm:max-w-[340px]`}>
+                      <div className="flex items-start sm:items-center gap-3 min-w-0 select-none">
                         <div
-                          className={`${thumbSizeClass} rounded bg-[#181B22] border overflow-hidden shrink-0 flex items-center justify-center pointer-events-none ${
+                          className={`${thumbSizeClass} rounded bg-[#181B22] border overflow-hidden shrink-0 flex items-center justify-center pointer-events-none mt-0.5 sm:mt-0 ${
                             isCurrent ? 'border-[#E08E45] shadow-md' : 'border-white/[0.07]'
                           }`}
                         >
@@ -7386,18 +7519,21 @@ export function LibraryView({
                           title={!image ? 'Click to select/unselect · Double-click or Play icon to play · Drag to any playlist · Shift+Click/Drag or Ctrl+Click for multiple' : `View ${track.title}`}
                         >
                           <div
-                            className={`${titleSizeClass} truncate flex items-center gap-2 ${
-                              isCurrent ? 'text-[#E08E45] font-bold' : 'text-[#F3F4F6] font-medium'
+                            className={`${titleSizeClass} flex items-start sm:items-center gap-2 ${
+                              isCurrent ? 'text-[#E08E45] font-bold' : 'text-[#F9FAFB] font-medium'
                             }`}
                           >
-                            <span className="truncate">{track.title}</span>
+                            <span className="line-clamp-2 sm:line-clamp-1 break-words leading-snug">
+                              {track.title}
+                            </span>
                             {isCurrent && (
-                              <span className="text-[9px] font-mono uppercase tracking-wider text-[#E08E45] shrink-0">
+                              <span className="text-[10px] font-mono uppercase tracking-wider text-[#E08E45] shrink-0">
                                 {isPlaying ? 'Now Playing' : 'Loaded'}
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] font-mono text-[#6B7280] truncate flex items-center gap-1 flex-wrap">
+                          {/* Dedicated crisp artist & album line when Artist/Album columns are hidden on smaller windows */}
+                          <div className="md:hidden text-xs text-[#CBD5E1] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                             <button
                               type="button"
                               draggable={false}
@@ -7406,16 +7542,12 @@ export function LibraryView({
                                 e.stopPropagation();
                                 onVisitArtist(track.artist, null);
                               }}
-                              className="sm:hidden font-sans text-[#9CA3AF] hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-[140px]"
+                              className="sm:hidden hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-full text-left"
                               title={`Go to artist: ${track.artist}`}
                             >
                               {track.artist}
                             </button>
-                            <span className="sm:hidden">·</span>
-                            <span>
-                              {image ? `IMAGE · ${track.format || 'IMG'}` : video ? `VIDEO · ${track.format || 'VID'}` : track.format || 'AUDIO'}
-                              {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
-                            </span>
+                            <span className="sm:hidden text-[#6B7280]" aria-hidden="true">·</span>
                             <button
                               type="button"
                               draggable={false}
@@ -7427,11 +7559,20 @@ export function LibraryView({
                                   (track.album || origin.primary || 'Singles & Loose Tracks').trim()
                                 );
                               }}
-                              className="md:hidden font-sans text-[#9CA3AF] hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-[160px]"
+                              className="text-[#9CA3AF] hover:text-[#E08E45] hover:underline underline-offset-2 truncate max-w-full text-left"
                               title={`Open album: ${track.album || origin.primary}`}
                             >
-                              · {origin.primary}
+                              {origin.primary}
                             </button>
+                          </div>
+                          <div className="text-[11px] font-mono text-[#9CA3AF] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span>
+                              {image ? `IMAGE · ${track.format || 'IMG'}` : video ? `VIDEO · ${track.format || 'VID'}` : track.format || 'AUDIO'}
+                              {track.bitrateKbps ? ` · ${track.bitrateKbps} kbps` : ''}
+                            </span>
+                            <span className="sm:hidden tabular-nums text-[#CBD5E1]">
+                              · {formatDuration(track.durationSec, track.isLiveStream)}
+                            </span>
                             {track.isVariousArtists
                               ? ' · Various'
                               : track.isUntitledOrNumbered
