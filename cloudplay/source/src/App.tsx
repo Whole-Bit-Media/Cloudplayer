@@ -3232,13 +3232,22 @@ export default function App() {
   }, []);
 
   // Whenever a local album or artist is selected anywhere in the app, crawl its local folder for cover artwork
+  // and silently re-crawl persisted local folders if stale so any previously missed songs appear immediately
   useEffect(() => {
     if (selectedAlbum) {
       void localProvider.crawlFolderArtworkForAlbum(selectedArtist, selectedAlbum);
+      void localProvider
+        .rescanPersistedFoldersIfStale({ cooldownMs: 180_000 })
+        .then((res) => {
+          if (res.addedCount > 0 || res.repairedCount > 0) {
+            void player.refreshCatalog();
+          }
+        })
+        .catch(() => {});
     } else if (selectedArtist) {
       void localProvider.crawlFolderArtworkForArtist(selectedArtist, 6);
     }
-  }, [localProvider, selectedArtist, selectedAlbum]);
+  }, [localProvider, player, selectedArtist, selectedAlbum]);
 
   // Whenever a local song is chosen / loaded as currentTrack without artwork, crawl its local folder for an image
   useEffect(() => {
@@ -3612,7 +3621,9 @@ export default function App() {
       window.removeEventListener('fazer:pass-through-disabled', onNativePassThroughDisabled);
   }, [handleUpdateSocialSettings, showNotice]);
 
-  // Non-blocking remote source discovery search (local/catalog results update synchronously on every keystroke)
+  // Non-blocking remote source discovery search + throttled local folder re-crawl
+  // (local/catalog results update synchronously on every keystroke; if local folders haven't been
+  // crawled recently, a search silently re-crawls them in the background to locate any missed tracks)
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q || activeTab === 'images') {
@@ -3620,10 +3631,24 @@ export default function App() {
       setSearching(false);
       return;
     }
+    const isYouTubeUrl =
+      /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch|playlist|shorts|live|embed)|music\.youtube\.com\/)/i.test(
+        q
+      ) || /^(?:PL|OLAK5uy_|UU|LL|RD|FL)[a-zA-Z0-9_-]{6,120}$/.test(q);
     let cancelled = false;
     setSearchResults(null);
     setSearching(true);
     const timer = window.setTimeout(async () => {
+      if (!isYouTubeUrl) {
+        void localProvider
+          .rescanPersistedFoldersIfStale({ cooldownMs: 180_000 })
+          .then((res) => {
+            if (!cancelled && (res.addedCount > 0 || res.repairedCount > 0)) {
+              void player.refreshCatalog();
+            }
+          })
+          .catch(() => {});
+      }
       try {
         const remote = await player.searchRemoteSources(q, sourceFilterId);
         if (!cancelled) {
@@ -3641,7 +3666,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, player, sourceFilterId, activeTab]);
+  }, [searchQuery, player, localProvider, sourceFilterId, activeTab]);
 
   const handleAddYouTubeLinks = async (
     mode: 'queue-next' | 'play-now' | 'library-only',

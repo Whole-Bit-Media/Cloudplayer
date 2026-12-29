@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { translateUi, type UiLanguageCode } from '../i18n/translations';
 import {
   AlertCircle,
@@ -838,6 +838,109 @@ export function LibraryView({
     [fullCatalog, uniqueTracks]
   );
 
+  const getNormalizedTrackFolder = useCallback((t: Track): string => {
+    const raw = (t.sourceOrigin || '').trim();
+    if (raw) return raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+    const rel = (t.localRelativePath || '').replace(/\\/g, '/').trim();
+    const slash = rel.lastIndexOf('/');
+    return slash > 0 ? rel.slice(0, slash).toLowerCase() : '';
+  }, []);
+
+  /**
+   * Single source of truth for resolving every playable track belonging to an album.
+   * Used by Search dropdown counts, Albums grid, Artist page, and the opened Album Window
+   * so the displayed track count NEVER disagrees with the tracks shown in the Album Window.
+   */
+  const resolveAlbumTracksFromPool = useCallback(
+    (pool: Track[], artist: string | null | undefined, album: string): Track[] => {
+      const targetAlbumLower = album.trim().toLowerCase();
+      if (!targetAlbumLower) return [];
+      const isGenericAlbum =
+        targetAlbumLower === 'singles & loose tracks' ||
+        targetAlbumLower === 'untitled' ||
+        targetAlbumLower === 'unknown album' ||
+        targetAlbumLower === 'youtube video' ||
+        targetAlbumLower === 'youtube playlist';
+
+      const matchesAlbum = (t: Track) => {
+        const alb = (t.album || 'Singles & Loose Tracks').trim().toLowerCase();
+        if (alb === targetAlbumLower) return true;
+        if (isGenericAlbum) return false;
+        const orig = (t.sourceOrigin || '').trim().toLowerCase();
+        const origLeaf = orig.split('/').pop() || '';
+        const originPrimary = getTrackOriginLabel(t).primary.trim().toLowerCase();
+        return (
+          (orig.length > 0 && (orig === targetAlbumLower || origLeaf === targetAlbumLower)) ||
+          (originPrimary.length > 0 && originPrimary === targetAlbumLower)
+        );
+      };
+
+      const rawAllAlbumMatches = pool.filter(matchesAlbum);
+      const nonImageAlbumMatches = rawAllAlbumMatches.filter((t) => !isImageTrack(t));
+      const albumPool = nonImageAlbumMatches.length > 0 ? nonImageAlbumMatches : rawAllAlbumMatches;
+      if (albumPool.length === 0) return [];
+
+      const selectedArtistKey = artist ? normalizeArtistKey(artist) : '';
+      const isVarious =
+        !selectedArtistKey ||
+        selectedArtistKey === 'various artists' ||
+        selectedArtistKey === 'various' ||
+        selectedArtistKey === 'unknown artist';
+
+      let matched: Track[];
+      if (isGenericAlbum) {
+        matched = selectedArtistKey
+          ? albumPool.filter(
+              (t) => normalizeArtistKey(t.artist || 'Unknown Artist') === selectedArtistKey
+            )
+          : albumPool;
+        if (matched.length === 0) matched = albumPool;
+      } else if (isVarious) {
+        matched = albumPool;
+      } else {
+        const directArtistMatches = albumPool.filter((t) => {
+          const tKey = normalizeArtistKey(t.artist || 'Unknown Artist');
+          return (
+            tKey === selectedArtistKey ||
+            tKey.includes(selectedArtistKey) ||
+            selectedArtistKey.includes(tKey)
+          );
+        });
+        if (directArtistMatches.length > 0) {
+          // Include sibling tracks in the EXACT same local album folder even if one track has
+          // a guest feature or un-tagged "Unknown Artist" so no album song appears erased.
+          const matchedFolders = new Set<string>();
+          for (const t of directArtistMatches) {
+            const f = getNormalizedTrackFolder(t);
+            if (f) matchedFolders.add(f);
+          }
+          if (matchedFolders.size > 0) {
+            const directSet = new Set(directArtistMatches);
+            matched = albumPool.filter((t) => {
+              if (directSet.has(t)) return true;
+              const f = getNormalizedTrackFolder(t);
+              return Boolean(f && matchedFolders.has(f));
+            });
+          } else {
+            matched = directArtistMatches;
+          }
+        } else {
+          matched = albumPool;
+        }
+      }
+
+      const seen = new Set<string>();
+      const out: Track[] = [];
+      for (const t of matched) {
+        if (seen.has(t.id)) continue;
+        seen.add(t.id);
+        out.push(t);
+      }
+      return out;
+    },
+    [getNormalizedTrackFolder]
+  );
+
   // Keep latest full catalog accessible to the proactive 10-minute album artwork crawler
   catalogForCrawlerRef.current = catalogPool;
 
@@ -1035,9 +1138,18 @@ export function LibraryView({
       }
     >();
     for (const t of uniqueTracks) {
+      if (isImageTrack(t)) continue;
       const artist = (t.artist || 'Unknown Artist').trim();
       const albumName = (t.album || 'Singles & Loose Tracks').trim();
-      const key = `${normalizeArtistKey(artist)}::${albumName.toLowerCase()}`;
+      const folderNorm = getNormalizedTrackFolder(t);
+      const isGeneric =
+        albumName.toLowerCase() === 'singles & loose tracks' ||
+        albumName.toLowerCase() === 'local imports' ||
+        albumName.toLowerCase() === 'unknown album';
+      const key =
+        !isGeneric && folderNorm && t.sourceId === 'local'
+          ? `folder:${folderNorm}::${albumName.toLowerCase()}`
+          : `${normalizeArtistKey(artist)}::${albumName.toLowerCase()}`;
       const artKey = normalizeAlbumArtKey(artist, albumName);
       const artCandidate = t.artworkUrl || webAlbumArtwork[artKey];
       const trackCreatedTs = getTrackCreationTimestamp(t);
@@ -1055,8 +1167,12 @@ export function LibraryView({
           releaseYear: trackYear,
         };
         map.set(key, entry);
+      } else if (hasUnknownOrGenericArtist(entry.artist) && !hasUnknownOrGenericArtist(artist)) {
+        entry.artist = artist;
       }
-      entry.tracks.push(t);
+      if (!entry.tracks.some((existing) => existing.id === t.id)) {
+        entry.tracks.push(t);
+      }
       entry.sources.add(t.sourceOrigin || t.sourceName);
       if (!entry.artworkUrl && artCandidate) entry.artworkUrl = artCandidate;
       if (trackCreatedTs > entry.createdAt) {
@@ -1093,7 +1209,7 @@ export function LibraryView({
     return entries.sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
     );
-  }, [uniqueTracks, webAlbumArtwork, subtabSortMode, subtabShuffleSeed]);
+  }, [uniqueTracks, webAlbumArtwork, subtabSortMode, subtabShuffleSeed, getNormalizedTrackFolder]);
 
   // Strict genre-eligible pool: excludes numbered/untitled files, unknown artists, images, and uncategorized files;
   // when True Sonic Detection is active, also respects acoustic DSP & Ambient-rescue fingerprints!
@@ -1196,6 +1312,7 @@ export function LibraryView({
       { name: string; tracks: Track[]; sources: Set<string>; artworkUrl?: string; createdAt: number; releaseYear?: number }
     >();
     for (const t of selectedArtistTracks) {
+      if (isImageTrack(t)) continue;
       const albumName = (t.album || 'Singles & Loose Tracks').trim();
       const artCandidate = t.artworkUrl || webAlbumArtwork[normalizeAlbumArtKey(selectedArtist, albumName)];
       const createdTs = getTrackCreationTimestamp(t);
@@ -1212,7 +1329,9 @@ export function LibraryView({
         };
         map.set(albumName, entry);
       }
-      entry.tracks.push(t);
+      if (!entry.tracks.some((existing) => existing.id === t.id)) {
+        entry.tracks.push(t);
+      }
       entry.sources.add(t.sourceOrigin || t.sourceName);
       if (!entry.artworkUrl && artCandidate) entry.artworkUrl = artCandidate;
       if (createdTs > entry.createdAt) {
@@ -1282,9 +1401,12 @@ export function LibraryView({
         score: number;
       }
     >();
+    const seenTrackIds = new Set<string>();
 
     const considerTrack = (t: Track) => {
       if (isImageTrack(t)) return;
+      if (seenTrackIds.has(t.id)) return;
+      seenTrackIds.add(t.id);
       const rawArtist = (t.artist || '').trim();
       if (!rawArtist) return;
       const lower = rawArtist.toLowerCase();
@@ -1332,24 +1454,25 @@ export function LibraryView({
       .slice(0, 6);
   }, [hasSearchQuery, isPastedYouTubeLink, forcedSubtab, trimmedSearch, catalogPool, dropdownSearchResults]);
 
-  // Matching Albums surfaced in the search dropdown so searching under Albums (or any view)
-  // lets the user jump straight to the Album Page or queue it in one click.
+  // Matching Albums surfaced in the search dropdown — resolved through the exact same
+  // resolveAlbumTracksFromPool() helper as the Album Window so counts ALWAYS match 1-to-1.
   const dropdownMatchingAlbums = useMemo(() => {
     if (!hasSearchQuery || isPastedYouTubeLink || forcedSubtab === 'images') return [];
     const qLower = trimmedSearch.toLowerCase();
-    const map = new Map<
+    const candidates = new Map<
       string,
       {
         key: string;
         name: string;
         artist: string;
-        tracks: Track[];
         artworkUrl?: string;
         score: number;
+        fromCatalog: boolean;
+        remoteTracks: Track[];
       }
     >();
 
-    const considerTrack = (t: Track) => {
+    const considerTrack = (t: Track, fromCatalog: boolean) => {
       if (isImageTrack(t)) return;
       const rawAlbum = (t.album || '').trim();
       if (!rawAlbum || rawAlbum.toLowerCase() === 'singles & loose tracks') return;
@@ -1364,44 +1487,112 @@ export function LibraryView({
       else if (artLower.startsWith(qLower) || artLower.includes(qLower)) score = 1;
       else return;
 
-      const key = `${normalizeArtistKey(rawArtist)}::${albLower}`;
-      let entry = map.get(key);
+      const folderNorm = getNormalizedTrackFolder(t);
+      const key =
+        fromCatalog && folderNorm && t.sourceId === 'local'
+          ? `folder:${folderNorm}::${albLower}`
+          : `${normalizeArtistKey(rawArtist)}::${albLower}`;
+      let entry = candidates.get(key);
       if (!entry) {
         entry = {
           key,
           name: rawAlbum,
           artist: rawArtist,
-          tracks: [],
-          artworkUrl: t.artworkUrl,
+          artworkUrl: t.artworkUrl || webAlbumArtwork[normalizeAlbumArtKey(rawArtist, rawAlbum)],
           score,
+          fromCatalog,
+          remoteTracks: [],
         };
-        map.set(key, entry);
-      } else if (score > entry.score) {
-        entry.score = score;
+        candidates.set(key, entry);
+      } else {
+        if (score > entry.score) entry.score = score;
+        if (fromCatalog) entry.fromCatalog = true;
+        if (hasUnknownOrGenericArtist(entry.artist) && !hasUnknownOrGenericArtist(rawArtist)) {
+          entry.artist = rawArtist;
+        }
+        if (!entry.artworkUrl && t.artworkUrl) {
+          entry.artworkUrl = t.artworkUrl;
+        }
       }
-      if (!entry.tracks.some((existing) => existing.id === t.id)) {
-        entry.tracks.push(t);
-      }
-      if (!entry.artworkUrl && t.artworkUrl) {
-        entry.artworkUrl = t.artworkUrl;
+      if (!fromCatalog && !entry.remoteTracks.some((existing) => existing.id === t.id)) {
+        entry.remoteTracks.push(t);
       }
     };
 
     for (let i = 0; i < catalogPool.length; i++) {
-      considerTrack(catalogPool[i]);
+      considerTrack(catalogPool[i], true);
     }
     for (let i = 0; i < dropdownSearchResults.length; i++) {
-      considerTrack(dropdownSearchResults[i]);
+      considerTrack(dropdownSearchResults[i], false);
     }
 
-    return Array.from(map.values())
+    // Resolve each album's exact playable tracks using the exact same resolver as the Album Window
+    const resolvedBySignature = new Map<
+      string,
+      {
+        key: string;
+        name: string;
+        artist: string;
+        tracks: Track[];
+        artworkUrl?: string;
+        score: number;
+      }
+    >();
+
+    for (const cand of candidates.values()) {
+      const catalogTracks = resolveAlbumTracksFromPool(catalogPool, cand.artist, cand.name);
+      const resolvedTracks =
+        catalogTracks.length > 0
+          ? catalogTracks
+          : resolveAlbumTracksFromPool(cand.remoteTracks, cand.artist, cand.name);
+      if (resolvedTracks.length === 0) continue;
+
+      const sig = resolvedTracks
+        .map((t) => t.id)
+        .sort()
+        .join('|');
+      const artworkUrl =
+        cand.artworkUrl ||
+        resolvedTracks.find((t) => t.artworkUrl)?.artworkUrl ||
+        webAlbumArtwork[normalizeAlbumArtKey(cand.artist, cand.name)];
+
+      const existing = resolvedBySignature.get(sig);
+      if (!existing) {
+        resolvedBySignature.set(sig, {
+          key: cand.key,
+          name: cand.name,
+          artist: cand.artist,
+          tracks: resolvedTracks,
+          artworkUrl,
+          score: cand.score,
+        });
+      } else {
+        if (cand.score > existing.score) existing.score = cand.score;
+        if (hasUnknownOrGenericArtist(existing.artist) && !hasUnknownOrGenericArtist(cand.artist)) {
+          existing.artist = cand.artist;
+        }
+        if (!existing.artworkUrl && artworkUrl) existing.artworkUrl = artworkUrl;
+      }
+    }
+
+    return Array.from(resolvedBySignature.values())
       .sort((a, b) => {
         if (b.score !== a.score) return b.score - a.score;
         if (b.tracks.length !== a.tracks.length) return b.tracks.length - a.tracks.length;
         return a.name.localeCompare(b.name);
       })
       .slice(0, 6);
-  }, [hasSearchQuery, isPastedYouTubeLink, forcedSubtab, trimmedSearch, catalogPool, dropdownSearchResults]);
+  }, [
+    hasSearchQuery,
+    isPastedYouTubeLink,
+    forcedSubtab,
+    trimmedSearch,
+    catalogPool,
+    dropdownSearchResults,
+    getNormalizedTrackFolder,
+    resolveAlbumTracksFromPool,
+    webAlbumArtwork,
+  ]);
 
   // Determine which search category the user is currently browsing under so it is promoted
   // to the top of the dropdown and highlighted as the primary click target.
@@ -1516,66 +1707,20 @@ export function LibraryView({
   const baseFilteredTracks = useMemo(() => {
     void sonicRev;
     if (selectedArtist || selectedAlbum) {
-      let list = selectedArtist ? selectedArtistTracks : catalogPool;
       if (selectedAlbum) {
-        const targetAlbumLower = selectedAlbum.trim().toLowerCase();
-        const isGenericAlbumName =
-          targetAlbumLower === 'singles & loose tracks' ||
-          targetAlbumLower === 'untitled' ||
-          targetAlbumLower === 'unknown album' ||
-          targetAlbumLower === 'youtube video' ||
-          targetAlbumLower === 'youtube playlist';
-        const matchesAlbum = (t: Track) => {
-          const alb = (t.album || 'Singles & Loose Tracks').trim().toLowerCase();
-          const orig = (t.sourceOrigin || '').trim().toLowerCase();
-          const originPrimary = getTrackOriginLabel(t).primary.trim().toLowerCase();
-          return (
-            alb === targetAlbumLower ||
-            (orig.length > 0 && orig === targetAlbumLower) ||
-            (originPrimary.length > 0 && originPrimary === targetAlbumLower)
+        const fromCatalog = resolveAlbumTracksFromPool(catalogPool, selectedArtist, selectedAlbum);
+        if (fromCatalog.length > 0) return fromCatalog;
+        if (dropdownSearchResults.length > 0) {
+          const fromSearch = resolveAlbumTracksFromPool(
+            dropdownSearchResults,
+            selectedArtist,
+            selectedAlbum
           );
-        };
-        const artistMatches = list.filter(matchesAlbum);
-        if (!isGenericAlbumName) {
-          const selectedArtistKey = selectedArtist ? normalizeArtistKey(selectedArtist) : '';
-          const isVarious =
-            !selectedArtistKey ||
-            selectedArtistKey === 'various artists' ||
-            selectedArtistKey === 'various' ||
-            selectedArtistKey === 'unknown artist';
-          const catalogAlbumMatches = catalogPool.filter((t) => {
-            if (!matchesAlbum(t)) return false;
-            if (isVarious) return true;
-            const tKey = normalizeArtistKey(t.artist || 'Unknown Artist');
-            return (
-              tKey === selectedArtistKey ||
-              tKey.includes(selectedArtistKey) ||
-              selectedArtistKey.includes(tKey)
-            );
-          });
-          if (catalogAlbumMatches.length > artistMatches.length) {
-            list = catalogAlbumMatches;
-          } else if (artistMatches.length > 0) {
-            list = artistMatches;
-          } else {
-            const anyCatalogMatches = catalogPool.filter(matchesAlbum);
-            if (anyCatalogMatches.length > 0) {
-              list = anyCatalogMatches;
-            }
-          }
-        } else if (artistMatches.length > 0) {
-          list = artistMatches;
-        } else {
-          const catalogMatches = catalogPool.filter(matchesAlbum);
-          if (catalogMatches.length > 0) {
-            list = catalogMatches;
-          }
+          if (fromSearch.length > 0) return fromSearch;
         }
-        // When an album is explicitly selected, always show all playable tracks on that album
-        // (never hide album tracks behind active sonic/genre filters or video/YouTube type exclusions).
-        const nonImage = list.filter((t) => !isImageTrack(t));
-        return nonImage.length > 0 ? nonImage : list;
+        return [];
       }
+      const list = selectedArtist ? selectedArtistTracks : catalogPool;
       return list.filter((t) =>
         isImageTrack(t) || isVideoTrack(t)
           ? allowedTypes.length === 0
@@ -1649,6 +1794,8 @@ export function LibraryView({
     genreEligibleTracks,
     selectedArtistTracks,
     catalogPool,
+    dropdownSearchResults,
+    resolveAlbumTracksFromPool,
     activePlaylist,
     subtab,
     selectedArtist,
@@ -3116,26 +3263,25 @@ export function LibraryView({
     const fromArtist = artistAlbums.find(
       (a) => a.name.trim().toLowerCase() === targetLower
     );
-    if (fromArtist) return fromArtist;
     const fromAll = allAlbums.find(
       (a) => a.name.trim().toLowerCase() === targetLower
     );
-    if (fromAll) return fromAll;
+    const base = fromArtist ?? fromAll;
     if (baseFilteredTracks.length > 0) {
-      const sources = new Set<string>();
-      let artworkUrl: string | undefined;
+      const sources = new Set<string>(base ? Array.from(base.sources) : []);
+      let artworkUrl = base?.artworkUrl;
       for (const t of baseFilteredTracks) {
         sources.add(t.sourceOrigin || t.sourceName);
         if (!artworkUrl && t.artworkUrl) artworkUrl = t.artworkUrl;
       }
       return {
-        name: selectedAlbum,
+        name: base?.name ?? selectedAlbum,
         tracks: baseFilteredTracks,
         sources,
         artworkUrl,
       };
     }
-    return null;
+    return base ?? null;
   }, [selectedAlbum, artistAlbums, allAlbums, baseFilteredTracks]);
 
   const selectedAlbumGenreInfo = useMemo(() => {

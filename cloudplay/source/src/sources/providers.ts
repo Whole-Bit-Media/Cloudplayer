@@ -285,6 +285,13 @@ export class LocalFileProvider implements MusicSourceProvider {
   private periodicCrawlTimer: number | null = null;
   private periodicCrawlKickoffTimer: number | null = null;
   private periodicCrawlRunning = false;
+  private folderLastCrawledAt = new Map<string, number>();
+  private lastFullFolderRescanAt = 0;
+  private inFlightFolderRescan: Promise<{
+    rescanned: boolean;
+    addedCount: number;
+    repairedCount: number;
+  }> | null = null;
 
   private cacheImageObjectUrl(id: string, url: string): string {
     const existing = this.imageObjectUrls.get(id);
@@ -1313,10 +1320,18 @@ export class LocalFileProvider implements MusicSourceProvider {
     })();
   }
 
-  private makeFingerprint(name: string, size?: number, lastModified?: number): string {
+  private makeFingerprint(
+    name: string,
+    size?: number,
+    lastModified?: number,
+    relPath?: string
+  ): string {
     const normName = name.trim().toLowerCase();
     if (typeof size === 'number' && size > 0 && typeof lastModified === 'number' && lastModified > 0) {
       return `sig:${normName}:${size}:${lastModified}`;
+    }
+    if (relPath && relPath.trim()) {
+      return `path:${relPath.replace(/\\/g, '/').trim().toLowerCase()}`;
     }
     return `name:${normName}`;
   }
@@ -1343,6 +1358,9 @@ export class LocalFileProvider implements MusicSourceProvider {
     this.folderCoverHandles.clear();
     this.emptyFolderCrawls.clear();
     this.inFlightFolderCrawls.clear();
+    this.folderLastCrawledAt.clear();
+    this.lastFullFolderRescanAt = 0;
+    this.inFlightFolderRescan = null;
     this.tracks = [];
     this.trackIds.clear();
     this.fileFingerprints.clear();
@@ -1419,7 +1437,9 @@ export class LocalFileProvider implements MusicSourceProvider {
       if (rec.file) {
         this.fileFingerprints.add(this.makeFingerprint(rec.file.name, rec.file.size, rec.file.lastModified));
       } else if (rec.handle) {
-        this.fileFingerprints.add(this.makeFingerprint(rec.handle.name));
+        const storedRelPath =
+          rec.track.localRelativePath || extractLocalRelPathFromTrackId(rec.id) || undefined;
+        this.fileFingerprints.add(this.makeFingerprint(rec.handle.name, undefined, undefined, storedRelPath));
       }
       this.tracks.push(track);
       if (rec.handle) this.handles.set(rec.id, rec.handle);
@@ -1643,6 +1663,187 @@ export class LocalFileProvider implements MusicSourceProvider {
     return { added, skippedDuplicates };
   }
 
+  private async resolveFolderKey(rootDir: ReadOnlyDirectoryHandle): Promise<string> {
+    const baseKey = `folder:${rootDir.name}`;
+    const existing = this.folderHandles.get(baseKey);
+    if (!existing) return baseKey;
+    if (typeof existing.isSameEntry === 'function') {
+      try {
+        if (await existing.isSameEntry(rootDir)) return baseKey;
+      } catch {
+        // Fall through to check other entries
+      }
+      for (const [k, handle] of this.folderHandles.entries()) {
+        if (k === baseKey || typeof handle.isSameEntry !== 'function') continue;
+        try {
+          if (await handle.isSameEntry(rootDir)) return k;
+        } catch {
+          // Ignore
+        }
+      }
+      // Different folder with the same leaf name: preserve both handles without overwriting
+      let suffix = 2;
+      while (this.folderHandles.has(`${baseKey}#${suffix}`)) {
+        suffix += 1;
+      }
+      return `${baseKey}#${suffix}`;
+    }
+    return baseKey;
+  }
+
+  /**
+   * Resiliently walks a ReadOnlyDirectoryHandle with per-directory error isolation so a single
+   * locked or unreadable subfolder never aborts the scan or drops subsequent albums/tracks.
+   * Also repairs missing file handles on previously persisted tracks when re-crawling.
+   */
+  private async scanDirectoryHandle(
+    rootDir: ReadOnlyDirectoryHandle,
+    folderKey: string,
+    options?: {
+      onProgress?: (stats: { scannedFiles: number; addedTracks: number }) => void;
+      repairExisting?: boolean;
+    }
+  ): Promise<{ added: Track[]; repairedCount: number; scannedFiles: number }> {
+    const added: Track[] = [];
+    const toPersist: PersistedLocalTrackRecord[] = [];
+    const now = Date.now();
+    let scannedFiles = 0;
+    let repairedCount = 0;
+    let opsSinceYield = 0;
+    const FLUSH_BATCH = 250;
+
+    const flushPersistBatch = () => {
+      if (toPersist.length > 0) {
+        void savePersistedTracks(toPersist.splice(0, toPersist.length));
+      }
+    };
+
+    const walk = async (dir: ReadOnlyDirectoryHandle, prefix: string): Promise<void> => {
+      let iter: AsyncIterator<ReadOnlyFileHandle | ReadOnlyDirectoryHandle> | null = null;
+      try {
+        iter = dir.values()[Symbol.asyncIterator]();
+      } catch (err) {
+        console.warn('[CloudPlay] Skipping unreadable folder during scan:', prefix, err);
+        return;
+      }
+
+      while (true) {
+        let step: IteratorResult<ReadOnlyFileHandle | ReadOnlyDirectoryHandle>;
+        try {
+          step = await iter.next();
+        } catch (err) {
+          console.warn('[CloudPlay] Folder iteration interrupted; continuing remaining folders:', prefix, err);
+          break;
+        }
+        if (step.done) break;
+        const entry = step.value;
+
+        opsSinceYield += 1;
+        if (opsSinceYield >= 120) {
+          opsSinceYield = 0;
+          options?.onProgress?.({ scannedFiles, addedTracks: added.length });
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+
+        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.kind === 'directory') {
+          if (entry.name.startsWith('.') || /^album artwork$/i.test(entry.name)) continue;
+          try {
+            await walk(entry, relPath);
+          } catch (err) {
+            console.warn('[CloudPlay] Skipping subfolder after error:', relPath, err);
+          }
+          continue;
+        }
+
+        scannedFiles += 1;
+        if (entry.name.startsWith('._')) continue;
+        if (!LOCAL_MEDIA_EXTS.test(entry.name)) continue;
+
+        const id = `local-handle:${relPath}`;
+        if (this.trackIds.has(id)) {
+          if (options?.repairExisting) {
+            const hadHandle = this.handles.has(id);
+            const existingTrack = this.tracks.find((t) => t.id === id);
+            this.handles.set(id, entry);
+            this.trackFolderKeys.set(id, folderKey);
+            let repairedTrack = !hadHandle;
+            if (existingTrack) {
+              if (!existingTrack.localRelativePath) {
+                existingTrack.localRelativePath = relPath;
+                repairedTrack = true;
+              }
+              if (!existingTrack.localFileName) {
+                existingTrack.localFileName = entry.name;
+                repairedTrack = true;
+              }
+              if (!existingTrack.sourceOrigin && relPath.includes('/')) {
+                existingTrack.sourceOrigin = relPath.slice(0, relPath.lastIndexOf('/'));
+                repairedTrack = true;
+              }
+              if (repairedTrack) {
+                repairedCount += 1;
+                toPersist.push({
+                  id,
+                  track: { ...existingTrack, artworkUrl: undefined },
+                  handle: entry,
+                  folderKey,
+                });
+                if (toPersist.length >= FLUSH_BATCH) flushPersistBatch();
+              }
+            }
+          }
+          continue;
+        }
+
+        const meta = parseLocalAudioPath(relPath, entry.name);
+        if (meta.mediaKind === 'image') {
+          const parentFolder = getParentFolderPath(relPath);
+          if (parentFolder) {
+            this.registerFolderCoverCandidate(parentFolder, entry.name, { handle: entry });
+          }
+        }
+        this.handles.set(id, entry);
+        this.trackFolderKeys.set(id, folderKey);
+        this.trackIds.add(id);
+        this.fileFingerprints.add(this.makeFingerprint(entry.name, undefined, undefined, relPath));
+
+        const track: Track = {
+          id,
+          sourceId: this.descriptor.id,
+          sourceName: this.descriptor.name,
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          genre: meta.genre,
+          genreSource: meta.genreSource,
+          format: meta.format,
+          mediaKind: meta.mediaKind,
+          addedAt: now,
+          releaseYear: meta.releaseYear,
+          createdAt: meta.createdAt,
+          isUntitledOrNumbered: meta.isUntitledOrNumbered,
+          isVariousArtists: meta.isVariousArtists,
+          localRelativePath: relPath,
+          localFileName: entry.name,
+          sourceOrigin: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : rootDir.name,
+        };
+        this.tracks.push(track);
+        added.push(track);
+        toPersist.push({ id, track, handle: entry, folderKey });
+        if (toPersist.length >= FLUSH_BATCH) {
+          flushPersistBatch();
+        }
+      }
+    };
+
+    await walk(rootDir, rootDir.name);
+    this.folderLastCrawledAt.set(folderKey, Date.now());
+    options?.onProgress?.({ scannedFiles, addedTracks: added.length });
+    flushPersistBatch();
+    return { added, repairedCount, scannedFiles };
+  }
+
   /**
    * Lazily scans a read-only FileSystemDirectoryHandle in non-blocking batches and persists
    * the folder & file handles in IndexedDB without copying files or displacing existing tracks.
@@ -1651,88 +1852,105 @@ export class LocalFileProvider implements MusicSourceProvider {
     rootDir: ReadOnlyDirectoryHandle,
     onProgress?: (stats: { scannedFiles: number; addedTracks: number }) => void
   ): Promise<Track[]> {
-    const folderKey = `folder:${rootDir.name}`;
+    const folderKey = await this.resolveFolderKey(rootDir);
     this.folderHandles.set(folderKey, rootDir);
     void savePersistedFolder({ key: folderKey, name: rootDir.name, handle: rootDir });
 
-    const added: Track[] = [];
-    const toPersist: PersistedLocalTrackRecord[] = [];
-    const now = Date.now();
-    let scannedFiles = 0;
-    let opsSinceYield = 0;
+    const { added, repairedCount } = await this.scanDirectoryHandle(rootDir, folderKey, {
+      onProgress,
+      repairExisting: true,
+    });
+    this.lastFullFolderRescanAt = Date.now();
 
-    const walk = async (dir: ReadOnlyDirectoryHandle, prefix: string): Promise<void> => {
-      for await (const entry of dir.values()) {
-        opsSinceYield += 1;
-        if (opsSinceYield >= 120) {
-          opsSinceYield = 0;
-          onProgress?.({ scannedFiles, addedTracks: added.length });
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-        }
-
-        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.kind === 'directory') {
-          if (entry.name.startsWith('.') || /^album artwork$/i.test(entry.name)) continue;
-          await walk(entry, relPath);
-        } else {
-          scannedFiles += 1;
-          if (entry.name.startsWith('._')) continue;
-          if (!LOCAL_MEDIA_EXTS.test(entry.name)) continue;
-
-          const id = `local-handle:${relPath}`;
-          if (this.trackIds.has(id)) continue;
-
-          const meta = parseLocalAudioPath(relPath, entry.name);
-          if (meta.mediaKind === 'image') {
-            const parentFolder = getParentFolderPath(relPath);
-            if (parentFolder) {
-              this.registerFolderCoverCandidate(parentFolder, entry.name, { handle: entry });
-            }
-          }
-          this.handles.set(id, entry);
-          this.trackFolderKeys.set(id, folderKey);
-          this.trackIds.add(id);
-          this.fileFingerprints.add(this.makeFingerprint(entry.name));
-
-          const track: Track = {
-            id,
-            sourceId: this.descriptor.id,
-            sourceName: this.descriptor.name,
-            title: meta.title,
-            artist: meta.artist,
-            album: meta.album,
-            genre: meta.genre,
-            genreSource: meta.genreSource,
-            format: meta.format,
-            mediaKind: meta.mediaKind,
-            addedAt: now,
-            releaseYear: meta.releaseYear,
-            createdAt: meta.createdAt,
-            isUntitledOrNumbered: meta.isUntitledOrNumbered,
-            isVariousArtists: meta.isVariousArtists,
-            localRelativePath: relPath,
-            localFileName: entry.name,
-            sourceOrigin: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : rootDir.name,
-          };
-          this.tracks.push(track);
-          added.push(track);
-          toPersist.push({ id, track, handle: entry, folderKey });
-        }
-      }
-    };
-
-    await walk(rootDir, rootDir.name);
-    onProgress?.({ scannedFiles, addedTracks: added.length });
-    if (toPersist.length > 0) {
-      void savePersistedTracks(toPersist);
-    }
-    if (added.length > 0) {
+    if (added.length > 0 || repairedCount > 0) {
       this.emptyFolderCrawls.clear();
       this.periodicWebCrawledAlbums.clear();
-      this.enrichTracksInBackground(added);
+      if (added.length > 0) {
+        this.enrichTracksInBackground(added);
+      }
       this.startPeriodicArtworkCrawler();
+      if (repairedCount > 0 && added.length === 0) {
+        this.onMetadataUpdatedCb?.();
+      }
     }
     return deduplicateTracks(added);
+  }
+
+  /**
+   * Silently re-crawls persisted local folders (strictly zero-prompt: only folders whose
+   * read permission is already granted) when they haven't been crawled within `cooldownMs`.
+   * Discovers newly added or previously missed files and repairs stale file handles.
+   */
+  async rescanPersistedFoldersIfStale(options?: {
+    cooldownMs?: number;
+    force?: boolean;
+  }): Promise<{ rescanned: boolean; addedCount: number; repairedCount: number }> {
+    if (this.folderHandles.size === 0) {
+      return { rescanned: false, addedCount: 0, repairedCount: 0 };
+    }
+    if (this.inFlightFolderRescan) {
+      return this.inFlightFolderRescan;
+    }
+
+    const cooldownMs = options?.cooldownMs ?? 180_000;
+    const force = Boolean(options?.force);
+    const now = Date.now();
+    if (!force && this.lastFullFolderRescanAt > 0 && now - this.lastFullFolderRescanAt < cooldownMs) {
+      return { rescanned: false, addedCount: 0, repairedCount: 0 };
+    }
+
+    const run = (async () => {
+      let rescanned = false;
+      const allAdded: Track[] = [];
+      let totalRepaired = 0;
+
+      for (const [folderKey, rootDir] of this.folderHandles.entries()) {
+        const lastAt = this.folderLastCrawledAt.get(folderKey) ?? 0;
+        if (!force && lastAt > 0 && Date.now() - lastAt < cooldownMs) {
+          continue;
+        }
+        try {
+          if (typeof rootDir.queryPermission === 'function') {
+            const perm = await rootDir.queryPermission({ mode: 'read' });
+            if (perm !== 'granted') continue;
+          }
+        } catch {
+          continue;
+        }
+
+        rescanned = true;
+        const { added, repairedCount } = await this.scanDirectoryHandle(rootDir, folderKey, {
+          repairExisting: true,
+        });
+        if (added.length > 0) allAdded.push(...added);
+        totalRepaired += repairedCount;
+      }
+
+      if (rescanned) {
+        this.lastFullFolderRescanAt = Date.now();
+      }
+      if (allAdded.length > 0 || totalRepaired > 0) {
+        this.emptyFolderCrawls.clear();
+        this.periodicWebCrawledAlbums.clear();
+        if (allAdded.length > 0) {
+          this.enrichTracksInBackground(allAdded);
+        }
+        this.onMetadataUpdatedCb?.();
+      }
+
+      return {
+        rescanned,
+        addedCount: allAdded.length,
+        repairedCount: totalRepaired,
+      };
+    })();
+
+    this.inFlightFolderRescan = run;
+    try {
+      return await run;
+    } finally {
+      this.inFlightFolderRescan = null;
+    }
   }
 
   async listTracks(): Promise<Track[]> {
@@ -1786,19 +2004,166 @@ export class LocalFileProvider implements MusicSourceProvider {
   }
 
   /**
+   * Attempts to re-locate a local file handle inside persisted ReadOnlyDirectoryHandles
+   * when an individual file handle is missing or went stale (e.g. restored session or moved folder).
+   */
+  private async relocateFileHandleFromFolders(
+    track: Track,
+    allowPermissionRequest: boolean
+  ): Promise<ReadOnlyFileHandle | null> {
+    if (this.folderHandles.size === 0) return null;
+
+    const rawRel =
+      track.localRelativePath ||
+      extractLocalRelPathFromTrackId(track.id) ||
+      (track.sourceOrigin && track.localFileName
+        ? `${track.sourceOrigin}/${track.localFileName}`
+        : track.localFileName || '');
+    const normRel = rawRel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const segments = normRel.split('/').filter(Boolean);
+    const targetFileName = (track.localFileName || segments[segments.length - 1] || '').trim();
+    if (!targetFileName) return null;
+
+    const candidateRoots: Array<{ key: string; handle: ReadOnlyDirectoryHandle }> = [];
+    const knownFolderKey = this.trackFolderKeys.get(track.id);
+    if (knownFolderKey) {
+      const h = this.folderHandles.get(knownFolderKey);
+      if (h) candidateRoots.push({ key: knownFolderKey, handle: h });
+    }
+    for (const [k, h] of this.folderHandles.entries()) {
+      if (k === knownFolderKey) continue;
+      if (segments.length > 1 && h.name.toLowerCase() === segments[0].toLowerCase()) {
+        candidateRoots.unshift({ key: k, handle: h });
+      } else {
+        candidateRoots.push({ key: k, handle: h });
+      }
+    }
+
+    const resolveDirChild = async (
+      parent: ReadOnlyDirectoryHandle,
+      seg: string
+    ): Promise<ReadOnlyDirectoryHandle | null> => {
+      if (typeof parent.getDirectoryHandle === 'function') {
+        try {
+          return await parent.getDirectoryHandle(seg);
+        } catch {
+          // Fall back to case-insensitive scan
+        }
+      }
+      try {
+        const lower = seg.toLowerCase();
+        for await (const entry of parent.values()) {
+          if (entry.kind === 'directory' && entry.name.toLowerCase() === lower) {
+            return entry;
+          }
+        }
+      } catch {
+        // Ignore unreadable folder
+      }
+      return null;
+    };
+
+    const resolveFileChild = async (
+      dir: ReadOnlyDirectoryHandle,
+      fileName: string
+    ): Promise<ReadOnlyFileHandle | null> => {
+      if (typeof dir.getFileHandle === 'function') {
+        try {
+          return await dir.getFileHandle(fileName);
+        } catch {
+          // Fall back to case-insensitive scan
+        }
+      }
+      try {
+        const lower = fileName.toLowerCase();
+        for await (const entry of dir.values()) {
+          if (entry.kind === 'file' && entry.name.toLowerCase() === lower) {
+            return entry;
+          }
+        }
+      } catch {
+        // Ignore
+      }
+      return null;
+    };
+
+    for (const root of candidateRoots) {
+      try {
+        if (typeof root.handle.queryPermission === 'function') {
+          let perm = await root.handle.queryPermission({ mode: 'read' });
+          if (
+            perm !== 'granted' &&
+            allowPermissionRequest &&
+            typeof root.handle.requestPermission === 'function'
+          ) {
+            perm = await root.handle.requestPermission({ mode: 'read' });
+          }
+          if (perm !== 'granted') continue;
+        }
+      } catch {
+        continue;
+      }
+
+      const dirSegments = segments.length > 1 ? segments.slice(0, -1) : [];
+      const startIdx =
+        dirSegments.length > 0 && dirSegments[0].toLowerCase() === root.handle.name.toLowerCase()
+          ? 1
+          : 0;
+      let curDir: ReadOnlyDirectoryHandle | null = root.handle;
+      for (let i = startIdx; i < dirSegments.length; i++) {
+        curDir = await resolveDirChild(curDir, dirSegments[i]);
+        if (!curDir) break;
+      }
+      if (!curDir) continue;
+
+      const found = await resolveFileChild(curDir, targetFileName);
+      if (found) {
+        this.handles.set(track.id, found);
+        this.trackFolderKeys.set(track.id, root.key);
+        const storedTrack = this.tracks.find((t) => t.id === track.id);
+        if (storedTrack) {
+          void savePersistedTracks([
+            {
+              id: track.id,
+              track: { ...storedTrack, artworkUrl: undefined },
+              handle: found,
+              folderKey: root.key,
+            },
+          ]);
+        }
+        return found;
+      }
+    }
+    return null;
+  }
+
+  /**
    * Resolves the raw local File object for live peer-to-peer streaming to another online FAZE user.
    */
   async resolveRawFile(trackId: string): Promise<File | null> {
     const direct = this.files.get(trackId);
     if (direct) return direct;
-    const handle = this.handles.get(trackId);
-    if (!handle) return null;
-    try {
-      await this.ensureHandleReadPermission(trackId, handle);
-      return await handle.getFile();
-    } catch {
-      return null;
+    let handle = this.handles.get(trackId);
+    const storedTrack = this.tracks.find((t) => t.id === trackId);
+    if (handle) {
+      try {
+        await this.ensureHandleReadPermission(trackId, handle);
+        return await handle.getFile();
+      } catch {
+        handle = undefined;
+      }
     }
+    if (!handle && storedTrack) {
+      const relocated = await this.relocateFileHandleFromFolders(storedTrack, false);
+      if (relocated) {
+        try {
+          return await relocated.getFile();
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -1975,15 +2340,38 @@ export class LocalFileProvider implements MusicSourceProvider {
 
   async getStreamUrl(track: Track): Promise<StreamResolution> {
     const storedTrack = this.tracks.find((t) => t.id === track.id) ?? track;
-    const handle = this.handles.get(track.id);
+    let handle = this.handles.get(track.id);
     if (handle) {
-      await this.ensureHandleReadPermission(track.id, handle);
-      const file = await handle.getFile();
-      // Folder read permission is now guaranteed; silently crawl its folder for cover art if missing
+      try {
+        await this.ensureHandleReadPermission(track.id, handle);
+        const file = await handle.getFile();
+        // Folder read permission is now guaranteed; silently crawl its folder for cover art if missing
+        if (storedTrack.mediaKind !== 'image' && !storedTrack.artworkUrl) {
+          const cacheKey = getTrackArtworkCacheKey(storedTrack);
+          const folderPath = storedTrack.sourceOrigin || getParentFolderPath(storedTrack.localRelativePath);
+          this.emptyFolderCrawls.delete(`${cacheKey}::${folderPath.toLowerCase()}`);
+          void this.crawlFolderArtworkForTrack(storedTrack);
+        }
+        return {
+          url: URL.createObjectURL(file),
+          revokeOnCleanup: true,
+        };
+      } catch (err) {
+        // Attempt silent relocation from persisted folder handle before failing
+        const relocated = await this.relocateFileHandleFromFolders(storedTrack, true);
+        if (relocated) {
+          const file = await relocated.getFile();
+          return {
+            url: URL.createObjectURL(file),
+            revokeOnCleanup: true,
+          };
+        }
+        throw err;
+      }
+    }
+    const file = this.files.get(track.id);
+    if (file) {
       if (storedTrack.mediaKind !== 'image' && !storedTrack.artworkUrl) {
-        const cacheKey = getTrackArtworkCacheKey(storedTrack);
-        const folderPath = storedTrack.sourceOrigin || getParentFolderPath(storedTrack.localRelativePath);
-        this.emptyFolderCrawls.delete(`${cacheKey}::${folderPath.toLowerCase()}`);
         void this.crawlFolderArtworkForTrack(storedTrack);
       }
       return {
@@ -1991,15 +2379,16 @@ export class LocalFileProvider implements MusicSourceProvider {
         revokeOnCleanup: true,
       };
     }
-    const file = this.files.get(track.id);
-    if (!file) throw new Error('Local file handle expired; re-add folder to restore playback.');
-    if (storedTrack.mediaKind !== 'image' && !storedTrack.artworkUrl) {
-      void this.crawlFolderArtworkForTrack(storedTrack);
+    // Final fallback: attempt to locate the file directly inside persisted local folders
+    handle = (await this.relocateFileHandleFromFolders(storedTrack, true)) ?? undefined;
+    if (handle) {
+      const recoveredFile = await handle.getFile();
+      return {
+        url: URL.createObjectURL(recoveredFile),
+        revokeOnCleanup: true,
+      };
     }
-    return {
-      url: URL.createObjectURL(file),
-      revokeOnCleanup: true,
-    };
+    throw new Error('Local file handle expired; re-add folder to restore playback.');
   }
 }
 

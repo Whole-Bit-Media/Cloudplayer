@@ -16,6 +16,11 @@ export interface ReadOnlyDirectoryHandle {
     name: string,
     options?: { create?: boolean }
   ) => Promise<ReadOnlyDirectoryHandle>;
+  getFileHandle?: (
+    name: string,
+    options?: { create?: boolean }
+  ) => Promise<ReadOnlyFileHandle>;
+  isSameEntry?: (other: ReadOnlyDirectoryHandle | ReadOnlyFileHandle) => Promise<boolean>;
   queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
   requestPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
 }
