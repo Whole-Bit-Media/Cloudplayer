@@ -402,10 +402,11 @@ export const RightStudioRail: React.FC<RightStudioRailProps> = ({
                   <button
                     type="button"
                     onClick={onDetachVideo}
-                    className="p-1 rounded text-[#E08E45] hover:text-white hover:bg-white/10 transition-colors"
-                    title="Pull video out into a separate movable window across all modes"
+                    className="px-1.5 py-0.5 rounded text-[10px] font-medium text-[#E08E45] hover:text-white bg-[#E08E45]/12 hover:bg-white/10 border border-[#E08E45]/35 inline-flex items-center gap-1 transition-colors"
+                    title="Detach video into a movable, corner-mountable window across all modes (including Chameleon)"
                   >
                     <ExternalLink className="w-3 h-3" />
+                    <span>Detach</span>
                   </button>
                 )}
                 <button

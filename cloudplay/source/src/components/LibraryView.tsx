@@ -755,6 +755,44 @@ export function LibraryView({
     setVisibleCount(200);
   }, [activePlaylist?.id, sourceFilter, subtab, selectedArtist, selectedAlbum, selectedGenre, columnSortKey, columnSortDir, columnSortSeed, subtabSortMode, subtabShuffleSeed]);
 
+  // Decouple raw keystrokes from full App-tree re-renders so typing is always 60fps instant
+  const [localSearchText, setLocalSearchText] = useState<string>(searchQuery);
+  const searchDebounceRef = useRef<number | null>(null);
+  const lastEmittedSearchRef = useRef<string>(searchQuery);
+
+  useEffect(() => {
+    if (searchQuery !== lastEmittedSearchRef.current) {
+      lastEmittedSearchRef.current = searchQuery;
+      setLocalSearchText(searchQuery);
+    }
+  }, [searchQuery]);
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const commitSearchText = (nextVal: string, immediate = false) => {
+    setLocalSearchText(nextVal);
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    if (immediate || nextVal.trim().length === 0) {
+      lastEmittedSearchRef.current = nextVal;
+      onSearchChange(nextVal);
+      return;
+    }
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
+      lastEmittedSearchRef.current = nextVal;
+      onSearchChange(nextVal);
+    }, 85);
+  };
+
   // Open search dropdown automatically whenever a search query is typed/updated; close on outside click
   useEffect(() => {
     if (searchQuery.trim().length > 0) {
@@ -1507,8 +1545,24 @@ export function LibraryView({
       .slice(0, 6);
   }, [hasSearchQuery, isPastedYouTubeLink, forcedSubtab, trimmedSearch, catalogPool, dropdownSearchResults]);
 
+  // Pre-indexed map of lowercase album name -> tracks (built once per catalog change for O(1) search lookup)
+  const catalogTracksByAlbumLower = useMemo(() => {
+    const map = new Map<string, Track[]>();
+    for (let i = 0; i < catalogPool.length; i++) {
+      const t = catalogPool[i];
+      if (isImageTrack(t)) continue;
+      const albLower = (t.album || '').trim().toLowerCase();
+      if (!albLower || albLower === 'singles & loose tracks') continue;
+      const bucket = map.get(albLower);
+      if (bucket) bucket.push(t);
+      else map.set(albLower, [t]);
+    }
+    return map;
+  }, [catalogPool]);
+
   // Matching Albums surfaced in the search dropdown — resolved through the exact same
-  // resolveAlbumTracksFromPool() helper as the Album Window so counts ALWAYS match 1-to-1.
+  // resolveAlbumTracksFromPool() helper as the Album Window so counts ALWAYS match 1-to-1,
+  // using O(1) album bucket lookups and bounding to top candidates so keystrokes stay <1ms.
   const dropdownMatchingAlbums = useMemo(() => {
     if (!hasSearchQuery || isPastedYouTubeLink || forcedSubtab === 'images') return [];
     const qLower = trimmedSearch.toLowerCase();
@@ -1517,6 +1571,7 @@ export function LibraryView({
       {
         key: string;
         name: string;
+        albLower: string;
         artist: string;
         artworkUrl?: string;
         score: number;
@@ -1550,6 +1605,7 @@ export function LibraryView({
         entry = {
           key,
           name: rawAlbum,
+          albLower,
           artist: rawArtist,
           artworkUrl: t.artworkUrl || webAlbumArtwork[normalizeAlbumArtKey(rawArtist, rawAlbum)],
           score,
@@ -1579,7 +1635,15 @@ export function LibraryView({
       considerTrack(dropdownSearchResults[i], false);
     }
 
-    // Resolve each album's exact playable tracks using the exact same resolver as the Album Window
+    // Sort candidates FIRST and only resolve the top 18 albums (we display top 6)
+    const topCandidates = Array.from(candidates.values())
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.name.localeCompare(b.name);
+      })
+      .slice(0, 18);
+
+    // Resolve each top album's exact playable tracks via its O(1) album bucket
     const resolvedBySignature = new Map<
       string,
       {
@@ -1592,8 +1656,10 @@ export function LibraryView({
       }
     >();
 
-    for (const cand of candidates.values()) {
-      const catalogTracks = resolveAlbumTracksFromPool(catalogPool, cand.artist, cand.name);
+    for (const cand of topCandidates) {
+      const bucket = catalogTracksByAlbumLower.get(cand.albLower) ?? [];
+      const catalogTracks =
+        bucket.length > 0 ? resolveAlbumTracksFromPool(bucket, cand.artist, cand.name) : [];
       const resolvedTracks =
         catalogTracks.length > 0
           ? catalogTracks
@@ -1641,6 +1707,7 @@ export function LibraryView({
     forcedSubtab,
     trimmedSearch,
     catalogPool,
+    catalogTracksByAlbumLower,
     dropdownSearchResults,
     getNormalizedTrackFolder,
     resolveAlbumTracksFromPool,
@@ -3718,18 +3785,18 @@ export function LibraryView({
             )}
             <input
               type="text"
-              value={searchQuery}
+              value={localSearchText}
               onFocus={() => {
-                if (searchQuery.trim().length > 0) setSearchDropdownOpen(true);
+                if (localSearchText.trim().length > 0) setSearchDropdownOpen(true);
               }}
-              onChange={(e) => onSearchChange(e.target.value)}
+              onChange={(e) => commitSearchText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   if (searchDropdownOpen) {
                     setSearchDropdownOpen(false);
-                  } else if (searchQuery) {
-                    onSearchChange('');
+                  } else if (localSearchText || searchQuery) {
+                    commitSearchText('', true);
                   }
                   return;
                 }
@@ -3752,13 +3819,16 @@ export function LibraryView({
                   return;
                 }
                 if (e.key === 'Enter') {
+                  if (localSearchText !== searchQuery) {
+                    commitSearchText(localSearchText, true);
+                  }
                   if (onAddYouTubeLinks && isPastedYouTubeLink) {
                     e.preventDefault();
                     setYtSearchAdding(true);
-                    void onAddYouTubeLinks(searchQuery, 'play-now')
+                    void onAddYouTubeLinks(localSearchText || searchQuery, 'play-now')
                       .then((ok) => {
                         if (ok) {
-                          onSearchChange('');
+                          commitSearchText('', true);
                           setSearchDropdownOpen(false);
                         }
                       })
@@ -3810,11 +3880,11 @@ export function LibraryView({
               aria-haspopup="listbox"
               className="w-full rounded-lg bg-[#15181F] border border-white/[0.1] pl-9 pr-8 py-2 sm:py-1.5 text-[13px] sm:text-xs text-[#F3F4F6] placeholder-[#9CA3AF] focus:outline-none focus:border-[#E08E45]"
             />
-            {searchQuery && (
+            {(localSearchText || searchQuery) && (
               <button
                 type="button"
                 onClick={() => {
-                  onSearchChange('');
+                  commitSearchText('', true);
                   setSearchDropdownOpen(false);
                 }}
                 className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#9CA3AF] hover:text-[#F3F4F6] hover:bg-white/[0.08]"

@@ -177,52 +177,50 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
           </div>
 
           <div className="flex flex-col gap-1.5 rounded-lg bg-[#0B0E16] border border-white/[0.07] px-2.5 py-2 text-[10.5px]">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[#9CA3AF] font-medium shrink-0">Mic Engine:</span>
-              <div className="inline-flex items-center gap-1">
-                {(
-                  [
-                    { id: 'auto', label: 'Auto' },
-                    { id: 'browser', label: 'Browser (Classic)' },
-                    { id: 'cloud', label: 'Direct / Cloud' },
-                  ] as const
-                ).map((opt) => {
-                  const disabled = opt.id === 'browser' && !voice.hasBrowserSpeech;
-                  const active = voice.enginePreference === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => voice.setEnginePreference(opt.id)}
-                      title={
-                        disabled
-                          ? 'Browser Web Speech API is not exposed in this window'
-                          : opt.id === 'browser'
-                            ? 'Use earlier lightweight Browser Web Speech API directly'
-                            : opt.id === 'cloud'
-                              ? 'Use Direct shared-mode mic capture with Cloud/Offline transcription'
-                              : 'Use Browser Classic when available, otherwise Direct/Offline mic'
-                      }
-                      className={`px-2 py-0.5 rounded border text-[10px] font-medium transition-colors ${
-                        disabled
-                          ? 'opacity-40 cursor-not-allowed bg-white/[0.02] border-white/[0.05] text-[#6B7280]'
-                          : active
-                            ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
-                            : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3AF] hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-              {voice.inputDevices.length > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#9CA3AF] font-medium shrink-0">
+                Mic Method Ladder (start at M1):
+              </span>
+              <button
+                type="button"
+                onClick={() => voice.tryNextMethod()}
+                className="px-2 py-0.5 rounded bg-[#E08E45]/18 hover:bg-[#E08E45]/30 border border-[#E08E45]/50 text-[#F5CFA0] text-[10px] font-semibold transition-colors"
+                title="Step to the next microphone recognition method and start listening"
+              >
+                Try Next Method →
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              {voice.availableMethods.map((m) => {
+                const active = voice.activeMethod === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={!m.available}
+                    onClick={() => voice.selectMethod(m.id)}
+                    title={m.available ? m.description : `${m.label} is not available in this browser`}
+                    className={`px-2 py-1 rounded border text-left text-[10px] font-medium transition-colors truncate ${
+                      !m.available
+                        ? 'opacity-40 cursor-not-allowed bg-white/[0.02] border-white/[0.05] text-[#6B7280]'
+                        : active
+                          ? 'bg-[#E08E45]/20 border-[#E08E45]/60 text-[#F5CFA0]'
+                          : 'bg-white/[0.04] border-white/[0.08] text-[#9CA3AF] hover:text-white'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+            {voice.inputDevices.length > 1 && (
+              <div className="flex items-center gap-2 pt-1 border-t border-white/[0.06]">
+                <span className="text-[#9CA3AF] font-medium shrink-0">Input Mic:</span>
                 <select
                   value={voice.selectedDeviceId}
                   onChange={(e) => voice.setSelectedDeviceId(e.target.value)}
                   aria-label="Select microphone input device"
-                  className="ml-auto max-w-[180px] px-1.5 py-0.5 rounded bg-[#090B10] border border-white/[0.12] text-[10px] text-[#E5E7EB] focus:outline-none focus:border-[#E08E45]"
+                  className="flex-1 min-w-0 px-1.5 py-0.5 rounded bg-[#090B10] border border-white/[0.12] text-[10px] text-[#E5E7EB] focus:outline-none focus:border-[#E08E45]"
                 >
                   <option value="">System Default Mic</option>
                   {voice.inputDevices.map((dev) => (
@@ -231,10 +229,10 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
                     </option>
                   ))}
                 </select>
-              )}
-            </div>
+              </div>
+            )}
 
-            {voice.engineMode === 'cloud' && (
+            {voice.activeMethod === 'direct_pcm' && (
               <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
                 <span className="text-[#9CA3AF] font-medium shrink-0">Mic Gain:</span>
                 <div className="inline-flex items-center gap-1">
@@ -341,9 +339,9 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
               <span className="w-2 h-2 rounded-full bg-red-400 animate-pulse" />
               <Mic className="w-3 h-3" />
               <span className="text-[11px]">
-                {voice.engineMode === 'browser' ? 'Listening · Classic' : 'Listening · Direct'}
+                {voice.availableMethods.find((m) => m.id === voice.activeMethod)?.shortLabel || 'Listening'}
               </span>
-              {voice.engineMode === 'cloud' && (
+              {voice.activeMethod === 'direct_pcm' && (
                 <span
                   className="inline-flex items-end gap-[2px] h-3 ml-0.5"
                   aria-hidden="true"
@@ -391,6 +389,14 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
                 className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-400/40 text-[10px] font-semibold shrink-0"
               >
                 Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => voice.tryNextMethod()}
+                className="px-1.5 py-0.5 rounded bg-[#E08E45]/25 hover:bg-[#E08E45]/40 text-[#F5CFA0] border border-[#E08E45]/50 text-[10px] font-semibold shrink-0"
+                title="Try the next microphone recognition method"
+              >
+                Next Method
               </button>
             </div>
           ) : voice.interimTranscript ? (
@@ -441,6 +447,17 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
           )}
         </div>
 
+        {voice.listening && (
+          <button
+            type="button"
+            onClick={() => voice.tryNextMethod()}
+            className="px-1.5 py-0.5 rounded-full bg-white/[0.06] hover:bg-[#E08E45]/25 text-[#D1D5DB] hover:text-[#F5CFA0] border border-white/10 text-[10px] font-medium shrink-0"
+            title="Switch to the next mic recognition method (M1 → M2 → M3 → M4)"
+          >
+            Next
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => onToggleGuide(!guideOpen)}
@@ -450,7 +467,7 @@ export const VoiceCommandHud: React.FC<VoiceCommandHudProps> = ({
               : 'text-[#9CA3AF] hover:text-white hover:bg-white/10'
           }`}
           aria-label="Show voice commands list"
-          title="Voice commands list & settings"
+          title="Voice commands list & mic methods"
         >
           <HelpCircle className="w-3.5 h-3.5" />
         </button>

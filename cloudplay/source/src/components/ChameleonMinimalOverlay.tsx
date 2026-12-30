@@ -2104,7 +2104,7 @@ export function ChameleonMinimalOverlay({
                         title={
                           videoDetached
                             ? 'Re-dock video back into the UI'
-                            : 'Pull video out as a separate movable window across all UI modes'
+                            : 'Detach video into a movable, corner-mountable window across all modes'
                         }
                       >
                         {videoDetached ? (
@@ -2115,7 +2115,7 @@ export function ChameleonMinimalOverlay({
                         ) : (
                           <>
                             <ExternalLink className="w-3 h-3" />
-                            <span>Pull Out</span>
+                            <span>Detach</span>
                           </>
                         )}
                       </button>

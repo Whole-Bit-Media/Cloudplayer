@@ -807,7 +807,21 @@ export interface UseVoiceCommandListenerOptions {
 
 export type VoiceMicEngineMode = 'browser' | 'cloud';
 export type VoiceMicEnginePreference = 'auto' | 'browser' | 'cloud';
+export type VoiceMicMethod =
+  | 'browser_classic'
+  | 'browser_single'
+  | 'media_recorder'
+  | 'direct_pcm';
 export type VoiceMicSensitivity = 'standard' | 'far_field' | 'boost';
+
+export interface VoiceMethodDescriptor {
+  id: VoiceMicMethod;
+  step: number;
+  label: string;
+  shortLabel: string;
+  description: string;
+  available: boolean;
+}
 
 export interface VoiceAudioInputDevice {
   deviceId: string;
@@ -821,6 +835,10 @@ export interface VoiceCommandListenerState {
   engineMode: VoiceMicEngineMode;
   enginePreference: VoiceMicEnginePreference;
   setEnginePreference: (pref: VoiceMicEnginePreference) => void;
+  activeMethod: VoiceMicMethod;
+  availableMethods: VoiceMethodDescriptor[];
+  selectMethod: (method: VoiceMicMethod) => void;
+  tryNextMethod: () => VoiceMicMethod;
   interimTranscript: string;
   lastTranscript: string;
   lastMatchedLabel: string;
@@ -847,7 +865,7 @@ export interface VoiceCommandListenerState {
 const VOICE_DUCK_STORAGE_KEY = 'cloudplay_voice_duck_v1';
 const VOICE_SENSITIVITY_STORAGE_KEY = 'cloudplay_voice_sensitivity_v2';
 const VOICE_DEVICE_STORAGE_KEY = 'cloudplay_voice_device_v1';
-const VOICE_ENGINE_PREF_STORAGE_KEY = 'cloudplay_voice_engine_pref_v1';
+const VOICE_METHOD_STORAGE_KEY = 'cloudplay_voice_method_v3';
 const VOICE_SHARE_MIC_STORAGE_KEY = 'cloudplay_voice_share_mic_blur_v1';
 
 interface SensitivityProfile {
@@ -1169,30 +1187,82 @@ export function useVoiceCommandListener({
   onStatusNotice,
 }: UseVoiceCommandListenerOptions): VoiceCommandListenerState {
   const hasBrowserSpeech = Boolean(getSpeechRecognitionCtor());
-  const supported = Boolean(hasBrowserSpeech || canUseCloudMicFallback());
-  const [enginePreference, setEnginePreferenceState] = useState<VoiceMicEnginePreference>(() => {
+  const hasMediaRecorder =
+    typeof window !== 'undefined' &&
+    typeof MediaRecorder !== 'undefined' &&
+    canUseCloudMicFallback();
+  const hasDirectPcm = canUseCloudMicFallback();
+  const supported = Boolean(hasBrowserSpeech || hasMediaRecorder || hasDirectPcm);
+
+  const availableMethods: VoiceMethodDescriptor[] = [
+    {
+      id: 'browser_classic',
+      step: 1,
+      label: 'Method 1 · Original Browser Mic',
+      shortLabel: 'M1 · Classic',
+      description: 'Original lightweight browser Web Speech API (continuous, no backend or Tauri required)',
+      available: hasBrowserSpeech,
+    },
+    {
+      id: 'browser_single',
+      step: 2,
+      label: 'Method 2 · Single-Phrase Mic',
+      shortLabel: 'M2 · Single',
+      description: 'Browser Web Speech one phrase at a time (best for shared mics & Safari/WebView)',
+      available: hasBrowserSpeech,
+    },
+    {
+      id: 'media_recorder',
+      step: 3,
+      label: 'Method 3 · Simple Clip Recorder',
+      shortLabel: 'M3 · Clip',
+      description: 'Plain browser MediaRecorder sent to the web transcription route (no DSP/Tauri)',
+      available: hasMediaRecorder,
+    },
+    {
+      id: 'direct_pcm',
+      step: 4,
+      label: isTauriRuntime() ? 'Method 4 · Desktop Direct WAV' : 'Method 4 · Direct WAV Mic',
+      shortLabel: 'M4 · Direct',
+      description: isTauriRuntime()
+        ? 'Direct WAV capture with native desktop / offline fallback'
+        : 'Direct WAV capture with voice-activity detection',
+      available: hasDirectPcm,
+    },
+  ];
+
+  const getDefaultMethod = (): VoiceMicMethod => {
+    if (hasBrowserSpeech) return 'browser_classic';
+    if (hasMediaRecorder) return 'media_recorder';
+    return 'direct_pcm';
+  };
+
+  const [activeMethod, setActiveMethodState] = useState<VoiceMicMethod>(() => {
     try {
-      const saved = window.localStorage.getItem(VOICE_ENGINE_PREF_STORAGE_KEY);
-      if (saved === 'auto' || saved === 'browser' || saved === 'cloud') return saved;
-      return 'auto';
+      const saved = window.localStorage.getItem(VOICE_METHOD_STORAGE_KEY);
+      if (
+        (saved === 'browser_classic' || saved === 'browser_single') &&
+        hasBrowserSpeech
+      ) {
+        return saved;
+      }
+      if (saved === 'media_recorder' && hasMediaRecorder) return saved;
+      if (saved === 'direct_pcm' && hasDirectPcm) return saved;
     } catch {
-      return 'auto';
+      // ignore
     }
+    return getDefaultMethod();
   });
 
-  const shouldUseCloudForPref = useCallback(
-    (pref: VoiceMicEnginePreference): boolean => {
-      if (pref === 'cloud') return true;
-      if (pref === 'browser') return !getSpeechRecognitionCtor();
-      // 'auto': prefer earlier classic Browser Web Speech whenever available outside Tauri
-      return !getSpeechRecognitionCtor() || isTauriRuntime();
-    },
-    []
-  );
+  const activeMethodRef = useRef<VoiceMicMethod>(activeMethod);
+  activeMethodRef.current = activeMethod;
+
+  const enginePreference: VoiceMicEnginePreference =
+    activeMethod === 'browser_classic' || activeMethod === 'browser_single' ? 'browser' : 'cloud';
 
   const [listening, setListening] = useState(false);
   const [engineMode, setEngineMode] = useState<VoiceMicEngineMode>(() =>
-    shouldUseCloudForPref(enginePreference) ? 'cloud' : 'browser'
+    activeMethod === 'browser_classic' || activeMethod === 'browser_single' ? 'browser' : 'cloud'
   );
   const [interimTranscript, setInterimTranscript] = useState('');
   const [lastTranscript, setLastTranscript] = useState('');
@@ -1241,8 +1311,6 @@ export function useVoiceCommandListener({
   sensitivityRef.current = sensitivity;
   const selectedDeviceIdRef = useRef<string>(selectedDeviceId);
   selectedDeviceIdRef.current = selectedDeviceId;
-  const enginePreferenceRef = useRef<VoiceMicEnginePreference>(enginePreference);
-  enginePreferenceRef.current = enginePreference;
   const releaseOnBlurRef = useRef<boolean>(releaseOnBlur);
   releaseOnBlurRef.current = releaseOnBlur;
   const pausedForBlurRef = useRef<boolean>(false);
@@ -1289,7 +1357,9 @@ export function useVoiceCommandListener({
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const shouldListenRef = useRef(false);
-  const preferCloudMicRef = useRef<boolean>(shouldUseCloudForPref(enginePreference));
+  const preferCloudMicRef = useRef<boolean>(
+    activeMethod === 'media_recorder' || activeMethod === 'direct_pcm'
+  );
   const browserNetworkFailCountRef = useRef(0);
   const browserContentionCountRef = useRef(0);
   const restartTimerRef = useRef<number | null>(null);
@@ -1978,16 +2048,216 @@ export function useVoiceCommandListener({
     [clearInterimTimer, clearRestartTimer, dispatchParsed, stopBrowserRecognition, stopCloudMicResources]
   );
 
-  const startSession = useCallback(() => {
-    const Ctor = getSpeechRecognitionCtor();
-    const useCloud = !Ctor || preferCloudMicRef.current;
-    if (useCloud) {
-      if (canUseCloudMicFallback()) {
-        void startCloudMicSession(false);
+  // Method 3: Plain browser MediaRecorder -> /api/voice/transcribe (no ScriptProcessor, no DSP, no Tauri required)
+  const startMediaRecorderSession = useCallback(async () => {
+    stopBrowserRecognition();
+    stopCloudMicResources();
+    clearRestartTimer();
+    clearInterimTimer();
+
+    if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined' || !canUseCloudMicFallback()) {
+      setError('Simple MediaRecorder is unavailable in this browser. Try another mic method.');
+      shouldListenRef.current = false;
+      setListening(false);
+      return;
+    }
+
+    const sessionId = ++cloudSessionIdRef.current;
+    setEngineMode('cloud');
+    setError(null);
+
+    const preferredDevice = selectedDeviceIdRef.current.trim();
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: preferredDevice ? { deviceId: { ideal: preferredDevice } } : true,
+      });
+    } catch (err) {
+      if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+      const name = err instanceof Error ? err.name : '';
+      const msg =
+        name === 'NotAllowedError' || name === 'PermissionDeniedError'
+          ? 'Microphone access was blocked. Allow microphone permission in your browser.'
+          : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+            ? 'No microphone detected on this device.'
+            : 'Could not open microphone. Try another mic method.';
+      setError(msg);
+      onStatusNoticeRef.current?.(msg, 'warning');
+      shouldListenRef.current = false;
+      setListening(false);
+      return;
+    }
+
+    if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    cloudStreamRef.current = stream;
+    setListening(true);
+    setError(null);
+
+    const preferredMime =
+      typeof MediaRecorder.isTypeSupported === 'function'
+        ? [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/mp4',
+            'audio/ogg;codecs=opus',
+          ].find((m) => MediaRecorder.isTypeSupported(m))
+        : undefined;
+
+    const recordOneClip = () => {
+      if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+      const activeStream = cloudStreamRef.current;
+      if (!activeStream) return;
+
+      const chunks: Blob[] = [];
+      let recorder: MediaRecorder;
+      try {
+        recorder = preferredMime
+          ? new MediaRecorder(activeStream, { mimeType: preferredMime })
+          : new MediaRecorder(activeStream);
+      } catch {
+        setError('Could not start browser clip recorder. Try another mic method.');
+        shouldListenRef.current = false;
+        setListening(false);
+        stopCloudMicResources();
         return;
       }
+
+      cloudRecorderRef.current = recorder;
+      setInterimTranscript('Listening (speak your command)…');
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        if (cloudRecorderRef.current === recorder) cloudRecorderRef.current = null;
+        if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+        const mimeType = recorder.mimeType || preferredMime || 'audio/webm';
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size < 1200) {
+          restartTimerRef.current = window.setTimeout(recordOneClip, 250);
+          return;
+        }
+
+        setInterimTranscript('Recognizing clip…');
+        void (async () => {
+          const controller = new AbortController();
+          cloudFetchAbortRef.current = controller;
+          try {
+            const base64 = await blobToBase64(blob);
+            if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+            const endpoints = getVoiceTranscribeEndpoints();
+            let transcript = '';
+            let backendOk = false;
+
+            for (const endpoint of endpoints) {
+              try {
+                const res = await fetch(endpoint, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  credentials: endpoint.startsWith('/') ? 'same-origin' : 'omit',
+                  body: JSON.stringify({
+                    audioBase64: base64,
+                    mimeType,
+                    language: languageRef.current,
+                  }),
+                  signal: controller.signal,
+                });
+                const parsed = await parseJsonResponseSafely(res);
+                if (parsed.okJson && parsed.data && res.ok) {
+                  backendOk = true;
+                  transcript = String(parsed.data.transcript || '').trim();
+                  break;
+                }
+              } catch {
+                // try next endpoint
+              }
+            }
+
+            if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+            if (!backendOk) {
+              setError('Voice transcription server is unavailable here. Try Method 1 or Method 2.');
+              setInterimTranscript('');
+              shouldListenRef.current = false;
+              setListening(false);
+              stopCloudMicResources();
+              return;
+            }
+
+            setInterimTranscript('');
+            if (transcript) {
+              const action = parseVoiceCommand(transcript);
+              if (action) {
+                dispatchParsed(action, transcript);
+              } else {
+                setLastTranscript(transcript);
+                setLastUnmatchedTranscript(transcript);
+                setLastUnmatchedAt(Date.now());
+              }
+            }
+            if (shouldListenRef.current && cloudSessionIdRef.current === sessionId) {
+              restartTimerRef.current = window.setTimeout(recordOneClip, 220);
+            }
+          } catch {
+            if (!shouldListenRef.current || cloudSessionIdRef.current !== sessionId) return;
+            setInterimTranscript('');
+            restartTimerRef.current = window.setTimeout(recordOneClip, 500);
+          } finally {
+            if (cloudFetchAbortRef.current === controller) cloudFetchAbortRef.current = null;
+          }
+        })();
+      };
+
+      try {
+        recorder.start();
+      } catch {
+        setError('Could not record audio clip. Try another mic method.');
+        shouldListenRef.current = false;
+        setListening(false);
+        stopCloudMicResources();
+        return;
+      }
+
+      // Clean 3.5-second utterance window
+      restartTimerRef.current = window.setTimeout(() => {
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }, 3500);
+    };
+
+    recordOneClip();
+  }, [clearInterimTimer, clearRestartTimer, dispatchParsed, stopBrowserRecognition, stopCloudMicResources]);
+
+  const startSession = useCallback(() => {
+    const method = activeMethodRef.current;
+
+    if (method === 'media_recorder') {
+      preferCloudMicRef.current = true;
+      void startMediaRecorderSession();
+      return;
+    }
+
+    if (method === 'direct_pcm') {
+      preferCloudMicRef.current = true;
+      void startCloudMicSession(false);
+      return;
+    }
+
+    // Method 1 (browser_classic) & Method 2 (browser_single):
+    // Pure, original Browser Web Speech API — zero Tauri gating, zero DSP/AudioContext, zero backend dependency
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
       const msg =
-        'Browser speech recognition is unavailable here — use the quick voice command bar or Chrome/Safari/Edge.';
+        'This browser does not expose Web SpeechRecognition. Click "Try Next Method" to use the Clip Recorder.';
       setError(msg);
       onStatusNoticeRef.current?.(msg, 'warning');
       setListening(false);
@@ -1995,6 +2265,7 @@ export function useVoiceCommandListener({
       return;
     }
 
+    preferCloudMicRef.current = false;
     clearRestartTimer();
     clearInterimTimer();
     executedResultActionsRef.current.clear();
@@ -2002,8 +2273,9 @@ export function useVoiceCommandListener({
     stopBrowserRecognition();
     setEngineMode('browser');
 
+    const singlePhraseMode = method === 'browser_single';
     const rec = new Ctor();
-    rec.continuous = true;
+    rec.continuous = !singlePhraseMode;
     rec.interimResults = true;
     rec.maxAlternatives = 5;
     rec.lang = uiLanguageToSpeechLocale(language);
@@ -2029,39 +2301,20 @@ export function useVoiceCommandListener({
         if (res.isFinal) {
           clearInterimTimer();
           setInterimTranscript('');
-          const prevExec = executedResultActionsRef.current.get(i);
-          if (prevExec?.isFinal) {
-            continue;
-          }
           const { action, matchedText, primaryText } = parseResultAlternatives(res);
-          // Allow a richer isFinal command (e.g. "play Bohemian Rhapsody" after early interim "play") to supersede!
-          const canSupersede =
-            !prevExec ||
-            (action !== null &&
-              (action.type !== prevExec.type ||
-                ((action.type === 'play_query' || action.type === 'play_album' || action.type === 'search') &&
-                  matchedText.length > prevExec.textLen + 2)));
-
-          if (action && canSupersede) {
+          if (action) {
             executedResultActionsRef.current.set(i, {
               type: action.type,
               isFinal: true,
               textLen: matchedText.length,
             });
             dispatchParsed(action, matchedText);
-          } else if (!prevExec && primaryText) {
-            executedResultActionsRef.current.set(i, {
-              type: 'play_resume',
-              isFinal: true,
-              textLen: primaryText.length,
-            });
+          } else if (primaryText) {
             setLastTranscript(primaryText);
             setLastUnmatchedTranscript(primaryText);
             setLastUnmatchedAt(Date.now());
           }
         } else {
-          const prevExec = executedResultActionsRef.current.get(i);
-          if (prevExec?.isFinal) continue;
           const piece = res[0]?.transcript?.trim() ?? '';
           if (piece) {
             interimDisplay = interimDisplay ? `${interimDisplay} ${piece}` : piece;
@@ -2075,9 +2328,8 @@ export function useVoiceCommandListener({
         setInterimTranscript(interimDisplay);
       }
 
-      // Generous stabilized interim fallback: prefers Chrome's isFinal, and holds long enough for
-      // a natural burst/gush of words or a repeat without prematurely cutting off mid-phrase.
-      if (latestInterimRes && latestInterimIdx >= 0) {
+      // Lightweight fallback only if the browser stalls on an interim result without firing isFinal
+      if (!singlePhraseMode && latestInterimRes && latestInterimIdx >= 0) {
         const prevExec = executedResultActionsRef.current.get(latestInterimIdx);
         const parsedInterim = parseResultAlternatives(latestInterimRes);
         clearInterimTimer();
@@ -2091,9 +2343,6 @@ export function useVoiceCommandListener({
             if (!shouldListenRef.current) return;
             const currentExec = executedResultActionsRef.current.get(idxToCommit);
             if (currentExec?.isFinal) return;
-            if (currentExec && currentExec.type === actionToCommit.type && textToCommit.length <= currentExec.textLen + 2) {
-              return;
-            }
             executedResultActionsRef.current.set(idxToCommit, {
               type: actionToCommit.type,
               isFinal: false,
@@ -2108,31 +2357,20 @@ export function useVoiceCommandListener({
 
     rec.onerror = (ev) => {
       const code = ev.error;
-      if (code === 'no-speech') {
-        return;
-      }
-      if (code === 'aborted' || code === 'audio-capture') {
-        // Polite mic-sharing handling (e.g. when Antigravity or another desktop app shares/claims the mic)
-        browserContentionCountRef.current += 1;
-        if (browserContentionCountRef.current >= 3) {
-          const msg =
-            code === 'audio-capture'
-              ? 'Microphone is busy in another app (e.g. Antigravity) or unavailable. Click Retry when ready.'
-              : 'Mic paused because another app (e.g. Antigravity) is using it. Click Retry or enable Share Mic.';
-          setError(msg);
-          onStatusNoticeRef.current?.(msg, 'warning');
-          shouldListenRef.current = false;
-          stopBrowserRecognition();
-          clearRestartTimer();
-          setListening(false);
-          setInterimTranscript('');
-          return;
-        }
-        setInterimTranscript('Mic busy (shared app) — waiting…');
+      if (code === 'no-speech' || code === 'aborted') {
+        // Original simple behavior: ignore idle pauses/aborts and let onend restart cleanly
         return;
       }
       if (code === 'not-allowed' || code === 'service-not-allowed') {
-        const msg = 'Microphone access was blocked. Allow microphone permissions in your browser to use voice commands.';
+        const msg = 'Microphone access was blocked. Allow mic permission in your browser, or click Try Next Method.';
+        setError(msg);
+        onStatusNoticeRef.current?.(msg, 'warning');
+        shouldListenRef.current = false;
+        setListening(false);
+        return;
+      }
+      if (code === 'audio-capture') {
+        const msg = 'Could not capture audio from your microphone. Check your mic or click Try Next Method.';
         setError(msg);
         onStatusNoticeRef.current?.(msg, 'warning');
         shouldListenRef.current = false;
@@ -2140,24 +2378,14 @@ export function useVoiceCommandListener({
         return;
       }
       if (code === 'network') {
-        browserNetworkFailCountRef.current += 1;
-        // Only auto-fallback to Cloud Mic when Engine is set to Auto; keep user's explicit Browser choice intact
-        if (enginePreferenceRef.current === 'auto' && canUseCloudMicFallback()) {
-          preferCloudMicRef.current = true;
-          stopBrowserRecognition();
-          clearRestartTimer();
-          void startCloudMicSession(true);
-          return;
-        }
-        const msg =
-          'Browser speech service cannot reach the network. Switch Engine to Direct/Cloud Mic or use Chrome/Edge.';
+        const msg = 'Browser speech service could not connect. Click Try Next Method to test another mic method.';
         setError(msg);
         onStatusNoticeRef.current?.(msg, 'warning');
         shouldListenRef.current = false;
         setListening(false);
         return;
       }
-      setError(`Voice mic issue: ${code}`);
+      setError(`Browser mic error (${code}). Click Try Next Method.`);
     };
 
     rec.onend = () => {
@@ -2167,16 +2395,11 @@ export function useVoiceCommandListener({
       clearInterimTimer();
       setInterimTranscript('');
       if (shouldListenRef.current && !preferCloudMicRef.current) {
-        // Polite backoff when mic is contended by another app (Antigravity) so we never hammer OS audio
-        const delayMs =
-          browserContentionCountRef.current > 0
-            ? Math.min(3500, 1100 * browserContentionCountRef.current)
-            : 320;
         restartTimerRef.current = window.setTimeout(() => {
           if (shouldListenRef.current && !preferCloudMicRef.current) {
             startSession();
           }
-        }, delayMs);
+        }, 220);
       } else if (!shouldListenRef.current) {
         setListening(false);
       }
@@ -2187,13 +2410,10 @@ export function useVoiceCommandListener({
       rec.start();
       setListening(true);
     } catch {
-      if (enginePreferenceRef.current === 'auto' && canUseCloudMicFallback()) {
-        preferCloudMicRef.current = true;
-        void startCloudMicSession(true);
-      } else {
-        shouldListenRef.current = false;
-        setListening(false);
-      }
+      const msg = 'Could not start Browser Speech API. Click Try Next Method to try the next option.';
+      setError(msg);
+      shouldListenRef.current = false;
+      setListening(false);
     }
   }, [
     clearInterimTimer,
@@ -2201,43 +2421,86 @@ export function useVoiceCommandListener({
     dispatchParsed,
     language,
     startCloudMicSession,
+    startMediaRecorderSession,
     stopBrowserRecognition,
     stopCloudMicResources,
   ]);
 
-  const setEnginePreference = useCallback(
-    (pref: VoiceMicEnginePreference) => {
-      enginePreferenceRef.current = pref;
-      setEnginePreferenceState(pref);
-      const nextCloud = shouldUseCloudForPref(pref);
-      preferCloudMicRef.current = nextCloud;
-      setEngineMode(nextCloud ? 'cloud' : 'browser');
+  const selectMethod = useCallback(
+    (method: VoiceMicMethod) => {
+      activeMethodRef.current = method;
+      setActiveMethodState(method);
+      const isCloud = method === 'media_recorder' || method === 'direct_pcm';
+      preferCloudMicRef.current = isCloud;
+      setEngineMode(isCloud ? 'cloud' : 'browser');
       try {
-        window.localStorage.setItem(VOICE_ENGINE_PREF_STORAGE_KEY, pref);
+        window.localStorage.setItem(VOICE_METHOD_STORAGE_KEY, method);
       } catch {
         // ignore
       }
+      setError(null);
       if (shouldListenRef.current) {
-        setError(null);
-        browserContentionCountRef.current = 0;
         startSession();
       }
     },
-    [shouldUseCloudForPref, startSession]
+    [startSession]
   );
 
-  const startListening = useCallback(() => {
-    // Unlock audio graph & media elements inside this trusted click gesture
-    // so subsequent async voice commands like "play" are never autoplay-blocked.
+  const tryNextMethod = useCallback((): VoiceMicMethod => {
+    const order: VoiceMicMethod[] = [
+      'browser_classic',
+      'browser_single',
+      'media_recorder',
+      'direct_pcm',
+    ];
+    const usable = order.filter((id) => {
+      if (id === 'browser_classic' || id === 'browser_single') return Boolean(getSpeechRecognitionCtor());
+      if (id === 'media_recorder') {
+        return typeof window !== 'undefined' && typeof MediaRecorder !== 'undefined' && canUseCloudMicFallback();
+      }
+      return canUseCloudMicFallback();
+    });
+    const curIdx = usable.indexOf(activeMethodRef.current);
+    const next = usable.length > 0 ? usable[(curIdx + 1) % usable.length] : 'browser_classic';
+    activeMethodRef.current = next;
+    setActiveMethodState(next);
+    const isCloud = next === 'media_recorder' || next === 'direct_pcm';
+    preferCloudMicRef.current = isCloud;
+    setEngineMode(isCloud ? 'cloud' : 'browser');
+    try {
+      window.localStorage.setItem(VOICE_METHOD_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
     onBeforeStartRef.current?.();
-    pausedForBlurRef.current = false;
-    browserContentionCountRef.current = 0;
-    // Re-evaluate engine preference on fresh start so a past transient network hiccup never traps Browser users in Cloud mode
-    preferCloudMicRef.current = shouldUseCloudForPref(enginePreferenceRef.current);
     setError(null);
     shouldListenRef.current = true;
     startSession();
-  }, [shouldUseCloudForPref, startSession]);
+    return next;
+  }, [startSession]);
+
+  const setEnginePreference = useCallback(
+    (pref: VoiceMicEnginePreference) => {
+      if (pref === 'cloud') {
+        selectMethod('media_recorder');
+      } else {
+        selectMethod('browser_classic');
+      }
+    },
+    [selectMethod]
+  );
+
+  const startListening = useCallback(() => {
+    onBeforeStartRef.current?.();
+    pausedForBlurRef.current = false;
+    browserContentionCountRef.current = 0;
+    const isCloud =
+      activeMethodRef.current === 'media_recorder' || activeMethodRef.current === 'direct_pcm';
+    preferCloudMicRef.current = isCloud;
+    setError(null);
+    shouldListenRef.current = true;
+    startSession();
+  }, [startSession]);
 
   const toggleListening = useCallback(() => {
     if (shouldListenRef.current || listening) {
@@ -2299,11 +2562,15 @@ export function useVoiceCommandListener({
     startSession();
   }, [language, startSession]);
 
-  // If the user switches input microphone while listening in Cloud/Direct Mic mode, reconnect cleanly
+  // If the user switches input microphone while listening in Method 3 or 4, reconnect cleanly
   useEffect(() => {
-    if (!shouldListenRef.current || !preferCloudMicRef.current) return;
-    void startCloudMicSession(false);
-  }, [selectedDeviceId, startCloudMicSession]);
+    if (!shouldListenRef.current) return;
+    if (activeMethodRef.current === 'media_recorder') {
+      void startMediaRecorderSession();
+    } else if (activeMethodRef.current === 'direct_pcm') {
+      void startCloudMicSession(false);
+    }
+  }, [selectedDeviceId, startCloudMicSession, startMediaRecorderSession]);
 
   useEffect(() => {
     return () => {
@@ -2329,6 +2596,10 @@ export function useVoiceCommandListener({
     engineMode,
     enginePreference,
     setEnginePreference,
+    activeMethod,
+    availableMethods,
+    selectMethod,
+    tryNextMethod,
     interimTranscript,
     lastTranscript,
     lastMatchedLabel,

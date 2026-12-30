@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   AudioWaveform,
@@ -102,8 +102,8 @@ import { ToolbarFazeAdvancer } from './components/ToolbarFazeAdvancer';
 import { CalibrationAndMuseModal, CalibrationStudioTab } from './components/CalibrationAndMuseModal';
 import { TopLeftMiniVisuals, VisualMixRoomCommand } from './components/TopLeftMiniVisuals';
 import { TrackRecoveryDrawer } from './components/TrackRecoveryDrawer';
-import { TrayHoverWidget } from './components/TrayHoverWidget';
 import { VisualizerStage } from './components/VisualizerStage';
+import { useIsMobileViewport } from './utils/useFloatingWindow';
 import {
   isInsideViewportPreview,
   ViewportFormatId,
@@ -615,6 +615,7 @@ export default function App() {
         ? 'playing'
         : 'none';
   const [videoDetached, setVideoDetached] = useState(false);
+  const isMobileViewport = useIsMobileViewport();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [trackRecoveryOpen, setTrackRecoveryOpen] = useState(false);
@@ -3625,21 +3626,20 @@ export default function App() {
   }, [handleUpdateSocialSettings, showNotice]);
 
   // Non-blocking remote source discovery search + throttled local folder re-crawl
-  // (local/catalog results update synchronously on every keystroke; if local folders haven't been
-  // crawled recently, a search silently re-crawls them in the background to locate any missed tracks)
+  // Local/catalog results update instantly via WeakMap index; remote API search & stale folder
+  // re-crawl wait briefly after typing pauses and require >= 2 chars so typing never stalls.
   useEffect(() => {
     const q = searchQuery.trim();
-    if (!q || activeTab === 'images') {
-      setSearchResults(null);
-      setSearching(false);
-      return;
-    }
     const isYouTubeUrl =
       /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch|playlist|shorts|live|embed)|music\.youtube\.com\/)/i.test(
         q
       ) || /^(?:PL|OLAK5uy_|UU|LL|RD|FL)[a-zA-Z0-9_-]{6,120}$/.test(q);
+    if (!q || activeTab === 'images' || (!isYouTubeUrl && q.length < 2)) {
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
     let cancelled = false;
-    setSearchResults(null);
     setSearching(true);
     const timer = window.setTimeout(async () => {
       if (!isYouTubeUrl) {
@@ -3664,7 +3664,7 @@ export default function App() {
           setSearching(false);
         }
       }
-    }, 280);
+    }, 450);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -4878,22 +4878,30 @@ export default function App() {
     return sourceFilterId ? player.getTracksForSource(sourceFilterId) : catalog;
   }, [activeTab, activePlaylist, sourceFilterId, catalog, player]);
 
+  const playableCatalogPool = useMemo(
+    () => catalog.filter((t) => t.mediaKind !== 'image'),
+    [catalog]
+  );
+  const imageCatalogSearchPool = useMemo(
+    () => catalog.filter((t) => t.mediaKind === 'image'),
+    [catalog]
+  );
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   // Live dropdown matches listed directly beneath the search bar without disturbing the interface or queue
   const searchDropdownMatches = useMemo(() => {
-    const q = searchQuery.trim();
+    const q = deferredSearchQuery.trim();
     if (!q) return [];
     if (activeTab === 'images') {
-      const imgs = catalog.filter((t) => t.mediaKind === 'image');
-      return searchTracksSmart(imgs, q, 60);
+      return searchTracksSmart(imageCatalogSearchPool, q, 60);
     }
-    const playableCatalog = catalog.filter((t) => t.mediaKind !== 'image');
-    const localHits = searchTracksSmart(playableCatalog, q, 60);
+    const localHits = searchTracksSmart(playableCatalogPool, q, 60);
     if (!searchResults || searchResults.length === 0) {
       return localHits;
     }
     const remotePlayable = searchResults.filter((t) => t.mediaKind !== 'image');
     return deduplicateTracks([...localHits, ...remotePlayable]).slice(0, 80);
-  }, [searchQuery, searchResults, activeTab, catalog]);
+  }, [deferredSearchQuery, searchResults, activeTab, playableCatalogPool, imageCatalogSearchPool]);
 
   const sourceFilterLabel = sourceFilterId
     ? player.getProvider(sourceFilterId)?.descriptor.name ?? null
@@ -6508,8 +6516,14 @@ export default function App() {
             ? 'fixed inset-x-0 bottom-0 w-full h-[60dvh] min-h-[340px] border-t border-[#E08E45]/50 shadow-2xl'
             : 'h-[100dvh] w-full max-w-full relative';
 
+  const mobileSplitVideoActive =
+    isMobileViewport &&
+    videoDetached &&
+    (ytSnap.active || audioSnap.bgVideoActive || audioSnap.hasVideo);
+
   return (
     <div
+      style={mobileSplitVideoActive ? { paddingTop: 'clamp(200px, 36dvh, 320px)' } : undefined}
       className={`${snapFrameClass} flex flex-col overflow-hidden fazer-app-shell text-[#F3F4F6] transition-all duration-200`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -11277,6 +11291,7 @@ export default function App() {
         fadeSeconds={player.getLastKnownFadeSeconds()}
         isPlaying={effectivePlaying}
         hasActiveTrack={Boolean(currentTrack || ytIsPrimary || audioSnap.playing || audioSnap.duration > 0)}
+        compactMode={compactChameleon}
         onFadeOutStop={() => {
           const dur = player.fadeOutCurrent();
           showNotice(`Fading out & stopping (${dur.toFixed(1)}s)`, 'info');
@@ -11296,35 +11311,6 @@ export default function App() {
             mode: 'blind',
             parti: true,
           }));
-        }}
-      />
-
-      {/* Application Tray Mouseover Media-Player-Style Transport Popup Widget */}
-      <TrayHoverWidget
-        currentTrack={currentTrack}
-        playing={effectivePlaying}
-        currentTime={timePos.currentTime}
-        duration={timePos.duration}
-        volume={audioSnap.volume}
-        muted={audioSnap.muted}
-        repeatMode={queueSnap.repeatMode}
-        onTogglePlayPause={() => taskbarTransportRef.current.togglePlayPause()}
-        onBack={() => void player.prev()}
-        onForward={() => void player.next()}
-        onSeek={(sec) => player.seek(sec)}
-        onVolumeChange={(v) => {
-          player.setVolume(v);
-          saveSettings({ volume: v });
-        }}
-        onToggleMute={() => player.setMuted(!audioSnap.muted)}
-        onCycleRepeat={() => {
-          const nextMode: RepeatMode =
-            queueSnap.repeatMode === 'off'
-              ? 'all'
-              : queueSnap.repeatMode === 'all'
-                ? 'one'
-                : 'off';
-          handleSetRepeatMode(nextMode);
         }}
       />
 

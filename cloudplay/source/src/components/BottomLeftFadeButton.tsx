@@ -8,6 +8,8 @@ interface BottomLeftFadeButtonProps {
   isPlaying: boolean;
   /** Whether there is any active loaded track that can be faded/stopped */
   hasActiveTrack: boolean;
+  /** Whether compact/chameleon mode is hiding the mobile bottom nav bar */
+  compactMode?: boolean;
   /** Invokes fade-out and stop using the last known fade time; returns actual fade seconds */
   onFadeOutStop: () => number;
 }
@@ -15,12 +17,13 @@ interface BottomLeftFadeButtonProps {
 /**
  * Compact always-reachable Fade-Out & Stop button anchored bottom-left across all UI modes
  * (Classic, Split, Glass, Chameleon, Reduced Chameleon, Pass-Through, and Fullscreen).
- * Fades out and stops active playback using the last known fade duration.
+ * Smoothly fades out and stops active playback using the default / last-known fade duration.
  */
 export const BottomLeftFadeButton: React.FC<BottomLeftFadeButtonProps> = ({
   fadeSeconds,
   isPlaying,
   hasActiveTrack,
+  compactMode = false,
   onFadeOutStop,
 }) => {
   const [fadingActive, setFadingActive] = useState(false);
@@ -36,7 +39,7 @@ export const BottomLeftFadeButton: React.FC<BottomLeftFadeButtonProps> = ({
   }, []);
 
   const handleClick = () => {
-    if (!hasActiveTrack && !isPlaying) return;
+    if (fadingActive || (!hasActiveTrack && !isPlaying)) return;
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -86,13 +89,15 @@ export const BottomLeftFadeButton: React.FC<BottomLeftFadeButtonProps> = ({
         fadingActive
           ? `Fading out & stopping (${formattedSec})…`
           : isPlaying
-            ? `Fade out & stop music (${formattedSec} — last known fade time)`
+            ? `Fade out & stop music (${formattedSec})`
             : hasActiveTrack
               ? `Stop track with ${formattedSec} fade`
               : `Fade Out & Stop (${formattedSec}) — play a track to use`
       }
       aria-label={`Fade out and stop music over ${formattedSec}`}
-      className={`fixed bottom-2 left-2 z-[78] h-7 px-2.5 rounded-full overflow-hidden select-none inline-flex items-center gap-1.5 text-[11px] font-medium backdrop-blur-md border transition-all duration-150 ${
+      className={`fixed ${
+        compactMode ? 'bottom-2 left-2' : 'bottom-[118px] left-2 md:bottom-2 md:left-2'
+      } z-[78] h-7 px-2.5 rounded-full overflow-hidden select-none inline-flex items-center gap-1.5 text-[11px] font-medium backdrop-blur-md border transition-all duration-150 ${
         fadingActive
           ? 'bg-[#2B1D0E]/95 border-[#E08E45] text-[#FDE6C4] shadow-[0_0_18px_rgba(224,142,69,0.5)] cursor-wait'
           : isPlaying

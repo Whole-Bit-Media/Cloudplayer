@@ -29,9 +29,11 @@ import { AudioStateSnapshot } from '../audio/types';
 import { RepeatMode } from '../queue/queue';
 import { Track } from '../sources/types';
 import {
+  type FloatingCorner,
   openDocumentPipWindow,
   supportsDocumentPip,
   useFloatingWindow,
+  useIsMobileViewport,
 } from '../utils/useFloatingWindow';
 
 interface MediaViewerDockProps {
@@ -171,18 +173,20 @@ export function MediaViewerDock({
     wasBgVideoRef.current = isBgVideo;
   }, [videoVisible, isBgVideo, audioSnap.loading, imageVisible, onVideoEnded]);
 
+  const isMobileViewport = useIsMobileViewport();
   // While detached, always keep Video prioritized if video is playing
   const showingImage = imageVisible && !detached && (preferMode === 'image' || !videoVisible);
   const showingVideo = videoVisible && !showingImage;
   const visible = showingVideo || showingImage;
-  const isDetachedWindow = showingVideo && detached && sizeMode !== 'full' && !pipWindow;
+  const isMobileSplit = showingVideo && detached && isMobileViewport && !pipWindow;
+  const isDetachedWindow = showingVideo && detached && !isMobileSplit && sizeMode !== 'full' && !pipWindow;
 
   const floating = useFloatingWindow({
     storageKey: 'cloudplay_detached_video_rect_v1',
     defaultWidth: 500,
     defaultHeight: 356,
-    minWidth: 320,
-    minHeight: 240,
+    minWidth: 300,
+    minHeight: 224,
     active: isDetachedWindow,
     onGeometryChange: onInteractiveGeometryChange,
   });
@@ -350,17 +354,21 @@ export function MediaViewerDock({
   const panelContent = (
     <div
       data-glass-interactive="true"
-      className={`rounded-xl bg-[#111318]/96 backdrop-blur-md border shadow-2xl overflow-hidden flex flex-col relative ${
-        pipWindow
-          ? 'w-full h-full rounded-none border-0'
-          : isFull || isDetachedWindow
-            ? 'h-full'
-            : ''
-      } ${
-        detached && showingVideo
-          ? 'border-[#E08E45]/55 shadow-[0_24px_60px_rgba(0,0,0,0.82)]'
-          : 'border-white/15'
-      }`}
+      className={`${
+        isMobileSplit
+          ? 'w-full h-full rounded-none border-x-0 border-t-0 border-b-2 border-[#E08E45]/60'
+          : `rounded-xl border shadow-2xl ${
+              pipWindow
+                ? 'w-full h-full rounded-none border-0'
+                : isFull || isDetachedWindow
+                  ? 'h-full'
+                  : ''
+            } ${
+              detached && showingVideo
+                ? 'border-[#E08E45]/55 shadow-[0_24px_60px_rgba(0,0,0,0.82)]'
+                : 'border-white/15'
+            }`
+      } bg-[#111318]/96 backdrop-blur-md overflow-hidden flex flex-col relative`}
     >
       {/* Dock Header — drag anywhere when detached, or click title to cycle sizes */}
       <div
@@ -459,6 +467,38 @@ export function MediaViewerDock({
             </button>
           )}
 
+          {isDetachedWindow && (
+            <div
+              className="hidden sm:inline-flex items-center gap-0.5 bg-[#0B0C0E] border border-white/10 rounded p-0.5 shrink-0"
+              role="group"
+              aria-label="Mount video to screen corner"
+            >
+              {(
+                [
+                  ['tl', '↖', 'Mount Top-Left'],
+                  ['tr', '↗', 'Mount Top-Right'],
+                  ['bl', '↙', 'Mount Bottom-Left'],
+                  ['br', '↘', 'Mount Bottom-Right'],
+                ] as Array<[FloatingCorner, string, string]>
+              ).map(([corner, glyph, label]) => (
+                <button
+                  key={corner}
+                  type="button"
+                  onClick={() => floating.mountToCorner(corner)}
+                  title={label}
+                  aria-label={label}
+                  className={`w-5 h-5 rounded text-[10px] leading-none flex items-center justify-center transition-colors ${
+                    floating.mountedCorner === corner
+                      ? 'bg-[#E08E45] text-[#0B0C0E] font-bold'
+                      : 'text-[#9CA3AF] hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  {glyph}
+                </button>
+              ))}
+            </div>
+          )}
+
           {showingVideo && onToggleDetached && !pipWindow && (
             <button
               type="button"
@@ -475,7 +515,9 @@ export function MediaViewerDock({
               title={
                 detached
                   ? 'Re-dock video back into the main UI'
-                  : 'Pull video out as a separate movable window across all UI modes'
+                  : isMobileViewport
+                    ? 'Split mobile screen with video pinned on top'
+                    : 'Detach video into a movable, corner-mountable window across all modes (including Chameleon)'
               }
             >
               {detached ? (
@@ -486,7 +528,7 @@ export function MediaViewerDock({
               ) : (
                 <>
                   <ExternalLink className="w-3 h-3 shrink-0" />
-                  <span>Pull Out</span>
+                  <span>{isMobileViewport ? 'Split' : 'Detach'}</span>
                 </>
               )}
             </button>
@@ -561,10 +603,6 @@ export function MediaViewerDock({
               if (showingImage) {
                 setSlideshow(false);
                 onCloseImage();
-              } else if (isBgVideo) {
-                manualStopRef.current = true;
-                setSizeMode('compact');
-                engine.stopBackgroundVideo();
               } else {
                 manualStopRef.current = true;
                 setSizeMode('compact');
@@ -577,8 +615,9 @@ export function MediaViewerDock({
                 ? 'Close Image Viewer'
                 : isBgVideo
                   ? 'Close Video (Music Continues)'
-                  : 'Stop Video Playback'
+                  : 'Stop & Close Video'
             }
+            aria-label={showingImage ? 'Close Image Viewer' : 'Close Video'}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -588,10 +627,10 @@ export function MediaViewerDock({
       {/* Media Viewport */}
       <div
         className={`w-full bg-black transition-[height] duration-200 overflow-hidden relative flex items-center justify-center ${
-          minimized
+          minimized && !isMobileSplit
             ? 'h-0'
-            : pipWindow || isFull || isDetachedWindow
-              ? 'flex-1 min-h-[120px]'
+            : pipWindow || isFull || isDetachedWindow || isMobileSplit
+              ? 'flex-1 min-h-[110px]'
               : sizeMode === 'expanded'
                 ? 'h-[340px]'
                 : 'h-[210px]'
@@ -811,19 +850,26 @@ export function MediaViewerDock({
   return (
     <div
       style={
-        isDetachedWindow
+        isMobileSplit
           ? {
-              left: floating.rect.x,
-              top: floating.rect.y,
-              width: floating.rect.width,
-              height: minimized ? undefined : floating.rect.height,
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 'clamp(200px, 36dvh, 320px)',
             }
-          : undefined
+          : isDetachedWindow
+            ? {
+                left: floating.rect.x,
+                top: floating.rect.y,
+                width: floating.rect.width,
+                height: minimized ? undefined : floating.rect.height,
+              }
+            : undefined
       }
       className={`fixed ${detached && showingVideo ? 'z-[76]' : 'z-30'} ${
-        isDetachedWindow ? '' : 'transition-all duration-200'
+        isDetachedWindow || isMobileSplit ? '' : 'transition-all duration-200'
       } ${
-        isDetachedWindow
+        isDetachedWindow || isMobileSplit
           ? ''
           : isFull
             ? 'inset-x-3 md:inset-x-6 top-16 bottom-32 md:bottom-24'

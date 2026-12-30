@@ -953,6 +953,7 @@ export class WebAudioEngine implements IAudioEngine {
 
   fadeOutAndStop(fadeSeconds: number): void {
     const deck = this.decks[this.activeIdx];
+    const otherDeck = this.decks[this.activeIdx === 0 ? 1 : 0];
     if (!deck.url || deck.el.paused || !deck.gain || !this.ctx || fadeSeconds <= 0.1) {
       this.stop();
       return;
@@ -961,13 +962,25 @@ export class WebAudioEngine implements IAudioEngine {
     const myGen = ++this.playGeneration;
     this.clearFadeTimer();
     const now = this.ctx.currentTime;
-    const steps = 24;
-    const curve = new Float32Array(steps);
-    for (let i = 0; i < steps; i++) {
-      curve[i] = Math.cos((i / (steps - 1)) * Math.PI * 0.5);
+    const steps = 32;
+
+    const applySmoothFade = (d: Deck) => {
+      if (!d.url || !d.gain || !this.ctx) return;
+      const startGain = Math.max(0.01, Math.min(1, Number.isFinite(d.gain.gain.value) ? d.gain.gain.value : 1));
+      const curve = new Float32Array(steps);
+      for (let i = 0; i < steps; i++) {
+        curve[i] = startGain * Math.cos((i / (steps - 1)) * Math.PI * 0.5);
+      }
+      d.gain.gain.cancelScheduledValues(now);
+      d.gain.gain.setValueAtTime(startGain, now);
+      d.gain.gain.setValueCurveAtTime(curve, now, fadeSeconds);
+    };
+
+    applySmoothFade(deck);
+    if (otherDeck.url && !otherDeck.el.paused) {
+      applySmoothFade(otherDeck);
     }
-    deck.gain.gain.cancelScheduledValues(now);
-    deck.gain.gain.setValueCurveAtTime(curve, now, fadeSeconds);
+
     this.isCrossfading = true;
     this.emitState();
 
@@ -979,7 +992,7 @@ export class WebAudioEngine implements IAudioEngine {
       this.isCrossfading = false;
       this.fadeTimer = null;
       this.emitState();
-    }, fadeSeconds * 1000 + 60);
+    }, fadeSeconds * 1000 + 80);
   }
 
   seek(seconds: number): void {
